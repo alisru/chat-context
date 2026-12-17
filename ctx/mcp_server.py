@@ -2363,6 +2363,7 @@ def _call_tool(name: str, args: dict):
                 start_line=int(args.get("start_line") or 0),
                 end_line=int(args.get("end_line") or 0),
                 expected_sha256=str(args.get("expected_sha256") or ""),
+                create_if_missing=bool(args.get("create_if_missing", False)),
                 reason=str(args.get("reason") or ""),
             )
 
