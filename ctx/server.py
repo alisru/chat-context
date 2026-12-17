@@ -457,6 +457,64 @@ def mcp_readonly_http(request: Request, payload: dict = Body(...)):
     return JSONResponse(content=resp, headers={"Mcp-Session-Id": sid})
 
 
+def _register_scoped_mcp_routes(tier: str):
+    route_path = f"/mcp/{tier}"
+
+    @app.head(route_path, name=f"mcp_{tier}_head")
+    def _scoped_head():
+        return Response(status_code=200)
+
+    @app.get(route_path, name=f"mcp_{tier}_info")
+    async def _scoped_info(request: Request):
+        if getattr(request.state, "auth_role", "") != "admin":
+            raise HTTPException(403, f"Admin or local access required for {route_path}")
+        if "text/event-stream" in (request.headers.get("accept") or "").lower():
+            sid = request.headers.get("mcp-session-id") or f"chat-context-{tier}-1"
+
+            async def _sse_keepalive():
+                yield ": connected\n\n"
+                for _ in range(20):
+                    if await request.is_disconnected():
+                        break
+                    await asyncio.sleep(15)
+                    yield ": ping\n\n"
+
+            return StreamingResponse(
+                _sse_keepalive(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Mcp-Session-Id": sid},
+            )
+        from .mcp_server import get_scoped_tools
+        tool_list = get_scoped_tools(tier)
+        return {
+            "name": f"chat-context-{tier}",
+            "protocolVersion": "2025-11-25",
+            "transport": "streamable-http",
+            "endpoint": route_path,
+            "tier": tier,
+            "tools": [t["name"] for t in tool_list],
+        }
+
+    @app.post(route_path, name=f"mcp_{tier}_http")
+    def _scoped_http(request: Request, payload: dict = Body(...)):
+        if getattr(request.state, "auth_role", "") != "admin":
+            raise HTTPException(403, f"Admin or local access required for {route_path}")
+        from .mcp_server import handle_scoped_jsonrpc
+        t0 = time.perf_counter()
+        method = payload.get("method", "") if isinstance(payload, dict) else ""
+        resp = handle_scoped_jsonrpc(payload, tier)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[mcp/{tier}] method={method} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+        sid = request.headers.get("mcp-session-id") or f"chat-context-{tier}-1"
+        if resp is None:
+            return Response(status_code=202, headers={"Mcp-Session-Id": sid})
+        return JSONResponse(content=resp, headers={"Mcp-Session-Id": sid})
+
+
+for _mcp_tier in ("chats", "canvases", "files", "git"):
+    _register_scoped_mcp_routes(_mcp_tier)
+
+
 # ── Admin Share Key Management (local / full admin token only) ─────────────
 
 def _normalize_public_url(raw: str) -> str:
