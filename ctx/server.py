@@ -2838,38 +2838,84 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     if not is_local:
         raise HTTPException(403, "Open Folder is local-only")
 
-    row = con.execute("SELECT id, title, file_path FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+    row = con.execute(
+        "SELECT id, chat_id, title, content, type, file_path, updated FROM canvases WHERE id = ?",
+        (canvas_id,),
+    ).fetchone()
     if not row:
         raise HTTPException(404, f"Canvas not found: {canvas_id}")
 
     root_dir = Path(__file__).resolve().parent.parent
     raw_fp = str(row["file_path"] or "").strip()
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, str]] = []
     if raw_fp:
         p = Path(raw_fp)
-        candidates.append(p)
+        candidates.append((p, "original"))
         if not p.is_absolute():
-            candidates.append(root_dir / p)
-    for sub in ("data/canvases", "data/apps", "data/uploads", "data"):
+            candidates.append((root_dir / p, "original"))
+            candidates.append((CANVASES_DIR / p, "original"))
+    for sub, kind in (
+        ("data/canvases", "exported"),
+        ("data/apps", "original"),
+        ("data/uploads", "original"),
+        ("data/working_cache", "working_cache"),
+        ("data", "original"),
+    ):
         base_dir = root_dir / sub
         if base_dir.is_dir():
             for match in base_dir.glob(f"{canvas_id}*"):
-                candidates.append(match)
+                candidates.append((match, kind))
 
     target: Optional[Path] = None
-    for cand in candidates:
+    source_kind = "original"
+    for cand, kind in candidates:
         try:
             if cand.exists():
                 target = cand.resolve()
+                source_kind = kind
                 break
         except OSError:
             continue
 
     if target is None:
-        return JSONResponse(
-            status_code=404,
-            content={"ok": False, "error": "No backing local file found on disk for this canvas."},
-        )
+        from .app_harness import detect_artifact_type
+
+        raw_content = row["content"]
+        try:
+            body = decompress_text(raw_content) if raw_content is not None else ""
+        except Exception:
+            body = str(raw_content or "")
+        title_str = str(row["title"] or canvas_id)
+        atype = detect_artifact_type(body, title_str, str(row["type"] or ""))
+        ext_map = {"html": ".html", "markdown": ".md", "text": ".txt"}
+        ext = ext_map.get(atype, "")
+        if not ext:
+            title_suffix = Path(title_str).suffix.lower()
+            ext = title_suffix if (1 < len(title_suffix) <= 10 and title_suffix[1:].isalnum()) else ".txt"
+        safe_id = re.sub(r'[\\/*?:"<>|]', "_", str(canvas_id)).strip(" .") or "canvas"
+        env_db = os.environ.get("CHAT_CONTEXT_DB", "").strip()
+        export_dir = (Path(env_db).resolve().parent / "canvases") if env_db else (root_dir / "data" / "canvases")
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+            export_path = (export_dir / f"{safe_id}{ext}").resolve()
+            if not export_path.is_file() or export_path.read_text(encoding="utf-8", errors="replace") != body:
+                export_path.write_text(body, encoding="utf-8")
+            target = export_path
+            source_kind = "exported"
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"ok": False, "error": f"Failed to export local copy for canvas: {exc}"},
+            )
+    elif source_kind == "exported" and target.is_file():
+        # Keep previously materialized local copy in sync with the latest DB content.
+        raw_content = row["content"]
+        try:
+            body = decompress_text(raw_content) if raw_content is not None else ""
+            if target.read_text(encoding="utf-8", errors="replace") != body:
+                target.write_text(body, encoding="utf-8")
+        except Exception:
+            pass
 
     try:
         if os.name == "nt":
@@ -2885,7 +2931,13 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
         else:
             folder = target.parent if target.is_file() else target
             subprocess.Popen(["xdg-open", str(folder)])
-        return {"ok": True, "path": str(target), "is_file": target.is_file()}
+        return {
+            "ok": True,
+            "path": str(target),
+            "is_file": target.is_file(),
+            "source": source_kind,
+            "exported": source_kind == "exported",
+        }
     except Exception as exc:
         return JSONResponse(
             status_code=500,
