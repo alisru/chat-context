@@ -206,6 +206,80 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertFalse(_check_tier_permission("canvases", "git_push", {})[0])
         self.assertFalse(_check_tier_permission("chats", "git_push", {})[0])
 
+    def test_create_if_missing_atomic_and_guards(self):
+        from ctx.self_dev import patch_local_file, save_self_dev_config
+
+        save_self_dev_config(
+            {
+                "allow_local_write": True,
+                "auto_git_checkpoint": True,
+                "writable_folders": [str(self.repo)],
+            },
+            root_dir=self.repo,
+        )
+
+        # Missing file is still rejected by default
+        rej = patch_local_file(
+            path="sub/new_mod.py",
+            new_text="VALUE = 1\n",
+            root_dir=self.repo,
+        )
+        self.assertFalse(rej["ok"])
+        self.assertIn("not found", rej["error"].lower())
+
+        # old_text or expected_sha256 rejected when creating a missing file
+        bad_arg = patch_local_file(
+            path="sub/new_mod.py",
+            old_text="foo",
+            new_text="VALUE = 1\n",
+            create_if_missing=True,
+            root_dir=self.repo,
+        )
+        self.assertFalse(bad_arg["ok"])
+
+        # Bad syntax on new file rolls back by removing the created file
+        bad_syn = patch_local_file(
+            path="sub/bad_new.py",
+            new_text="def broken(:\n",
+            create_if_missing=True,
+            root_dir=self.repo,
+        )
+        self.assertFalse(bad_syn["ok"])
+        self.assertTrue(bad_syn.get("rolled_back"))
+        self.assertFalse((self.repo / "sub" / "bad_new.py").exists())
+
+        # Valid new file creation succeeds inside nested directory with checkpoint
+        ok = patch_local_file(
+            path="sub/new_mod.py",
+            new_text="VALUE = 42\n",
+            create_if_missing=True,
+            reason="add new module",
+            root_dir=self.repo,
+        )
+        self.assertTrue(ok["ok"], ok)
+        self.assertTrue(ok.get("created"))
+        self.assertTrue(ok["new_sha256"])
+        self.assertEqual((self.repo / "sub" / "new_mod.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+
+        # Path traversal and sensitive data/ paths stay blocked
+        esc = patch_local_file(
+            path="../escape_new.py",
+            new_text="x = 1\n",
+            create_if_missing=True,
+            root_dir=self.repo,
+        )
+        self.assertFalse(esc["ok"])
+        self.assertIn("outside", esc["error"].lower())
+
+        prot = patch_local_file(
+            path="data/new_secret.txt",
+            new_text="secret\n",
+            create_if_missing=True,
+            root_dir=self.repo,
+        )
+        self.assertFalse(prot["ok"])
+        self.assertIn("protected", prot["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
