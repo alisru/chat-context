@@ -579,6 +579,38 @@ def _list_local_branches(repo: Path) -> list[str]:
     return [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
 
 
+def _list_remotes(repo: Path) -> list[str]:
+    r = _run_git(repo, ["remote"])
+    if r.returncode != 0:
+        return []
+    return [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
+
+
+def _branch_upstream(repo: Path, branch: str = "") -> str:
+    ref = f"{branch}@{{u}}" if branch else "@{u}"
+    r = _run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", ref])
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def _ahead_behind(repo: Path, branch: str = "") -> tuple[int, int, str]:
+    upstream = _branch_upstream(repo, branch)
+    if not upstream:
+        return 0, 0, ""
+    head_ref = branch if branch else "HEAD"
+    r = _run_git(repo, ["rev-list", "--left-right", "--count", f"{upstream}...{head_ref}"])
+    if r.returncode != 0:
+        return 0, 0, upstream
+    parts = (r.stdout or "").strip().split()
+    if len(parts) >= 2:
+        try:
+            return int(parts[1]), int(parts[0]), upstream
+        except ValueError:
+            pass
+    return 0, 0, upstream
+
+
 def git_repo_info(path: str | Path | None = None) -> dict[str, Any]:
     """Return compact metadata for the enclosing git repository of `path`."""
     repo, err = _resolve_git_repo(path)
@@ -594,14 +626,24 @@ def git_repo_info(path: str | Path | None = None) -> dict[str, Any]:
             "dirty_count": 0,
             "branches": [],
             "remote_url": "",
+            "has_remote": False,
+            "remotes": [],
+            "upstream": "",
+            "ahead": 0,
+            "behind": 0,
         }
     files, st_err = _parse_porcelain_status(repo)
     if st_err:
         return {"ok": False, "is_repo": True, "repo_root": str(repo), "error": st_err}
     branch = _current_branch(repo)
     branches = _list_local_branches(repo)
-    rem_r = _run_git(repo, ["remote", "get-url", "origin"])
-    remote_url = (rem_r.stdout or "").strip() if rem_r.returncode == 0 else ""
+    remotes = _list_remotes(repo)
+    primary_remote = "origin" if "origin" in remotes else (remotes[0] if remotes else "")
+    remote_url = ""
+    if primary_remote:
+        rem_r = _run_git(repo, ["remote", "get-url", primary_remote])
+        remote_url = (rem_r.stdout or "").strip() if rem_r.returncode == 0 else ""
+    ahead, behind, upstream = _ahead_behind(repo, branch if branch and branch != "HEAD" else "")
     return {
         "ok": True,
         "is_repo": True,
@@ -611,6 +653,11 @@ def git_repo_info(path: str | Path | None = None) -> dict[str, Any]:
         "dirty_count": len(files),
         "branches": branches,
         "remote_url": remote_url,
+        "has_remote": bool(remotes),
+        "remotes": remotes,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
     }
 
 
@@ -620,18 +667,26 @@ def git_status(path: str | Path | None = None) -> dict[str, Any]:
     if err:
         return {"ok": False, "error": err}
     if repo is None:
-        return {"ok": True, "is_repo": False, "branch": "", "dirty_count": 0, "files": []}
+        return {"ok": True, "is_repo": False, "branch": "", "dirty_count": 0, "files": [], "has_remote": False, "ahead": 0, "behind": 0, "upstream": ""}
     files, st_err = _parse_porcelain_status(repo)
     if st_err:
         return {"ok": False, "error": st_err}
+    branch = _current_branch(repo)
+    remotes = _list_remotes(repo)
+    ahead, behind, upstream = _ahead_behind(repo, branch if branch and branch != "HEAD" else "")
     return {
         "ok": True,
         "is_repo": True,
         "repo_root": str(repo),
         "repo_name": repo.name,
-        "branch": _current_branch(repo),
+        "branch": branch,
         "dirty_count": len(files),
         "files": files[:200],
+        "has_remote": bool(remotes),
+        "remotes": remotes,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
     }
 
 
