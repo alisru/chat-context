@@ -4184,7 +4184,7 @@ def handle_scoped_jsonrpc(req: dict, tier: str):
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
                 "serverInfo": {
                     "name": f"chat-context-{t}",
-                    "version": "2.10.0",
+                    "version": _read_app_version() if "_read_app_version" in globals() else "2.11.6",
                 },
             },
         }
