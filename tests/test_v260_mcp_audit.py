@@ -88,7 +88,7 @@ class TestMCPProtocolHandling(unittest.TestCase):
 
         full_list = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}, compact=False, full=True)["result"]["tools"]
         comp_list = _rpc("tools/list", req_id=5, compact=True)["result"]["tools"]
-        self.assertEqual(len(full_list), 63)
+        self.assertEqual(len(full_list), 64)
         self.assertEqual(len(comp_list), 15)
 
     def test_protocol_errors_invalid_requests_and_unknown_tools(self):
