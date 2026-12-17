@@ -3891,7 +3891,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
                 "serverInfo": {
                     "name": "chat-context-readonly",
-                    "version": "2.10.0",
+                    "version": _read_app_version(),
                 },
             },
         }
