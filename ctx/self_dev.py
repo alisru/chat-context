@@ -332,9 +332,10 @@ def patch_local_file(
     # 1. Auto Git checkpoint BEFORE touching the file
     checkpoint_info: dict[str, Any] = {}
     if cfg.get("auto_git_checkpoint", True):
-        rel = str(target.relative_to(matched_root))
+        git_root = _find_enclosing_git_repo(target.parent) or matched_root
+        rel = str(target.relative_to(git_root))
         msg = f"chore(checkpoint): pre-MCP edit {rel}" + (f" ({reason.strip()[:60]})" if reason.strip() else "")
-        checkpoint_info = git_checkpoint(matched_root, msg)
+        checkpoint_info = git_checkpoint(git_root, msg)
 
     # 2. Timestamped backup in data/backups/
     backup_dir = repo / "data" / "backups"

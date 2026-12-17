@@ -21,6 +21,8 @@ chat_context_mcp_pack_*/
 tools/
 html base/
 drafts/
+dev_archive/
+benchmarks/
 
 # --- Exports & Temp Directories ---
 exports/
