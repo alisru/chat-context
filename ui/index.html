@@ -5017,7 +5017,21 @@ if (_skillsBtn) {
       const dt = document.createElement('small');
       dt.textContent = (c.updated || '').slice(5, 10);
       row.append(tag, t, dt);
-      row.onclick = () => window.open('/app/' + encodeURIComponent(c.id), '_blank');
+      row.onclick = async () => {
+        const fallbackUrl = '/app/' + encodeURIComponent(c.id);
+        try {
+          const res = await fetch('/api/app/' + encodeURIComponent(c.id) + '/open-popup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          if (res.ok) {
+            const j = await res.json();
+            if (j && j.ok) return;
+          }
+        } catch (_) {}
+        window.open(fallbackUrl, '_blank');
+      };
       box.append(row);
     });
   }
