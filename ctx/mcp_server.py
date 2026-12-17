@@ -510,6 +510,7 @@ TOOLS = [
                 "start_line": {"type": "integer", "default": 0, "description": "1-based start line (if not using old_text)"},
                 "end_line": {"type": "integer", "default": 0, "description": "1-based inclusive end line (if not using old_text)"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional optimistic concurrency SHA-256 guard"},
+                "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet"},
                 "reason": {"type": "string", "default": "", "description": "Short reason included in the automatic Git checkpoint commit message"},
             },
             "required": ["path"],
