@@ -1424,6 +1424,28 @@ CORE_TOOLS = [
         },
     },
     {
+        "name": "git",
+        "description": "Local-only Git controls for configured source folders & enclosing repos ('info', 'status', 'diff', 'log', 'branches', 'create_branch', 'switch_branch', 'commit', 'merge'). Strictly local: no push, no force-delete, no hard reset.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["info", "status", "diff", "log", "branches", "create_branch", "switch_branch", "commit", "merge"],
+                    "default": "status",
+                },
+                "path": {"type": "string", "default": "", "description": "Folder or file path inside allowed_folders or repo root"},
+                "name": {"type": "string", "default": "", "description": "Branch name for create_branch / switch_branch"},
+                "source_branch": {"type": "string", "default": "", "description": "Source branch to merge into current branch"},
+                "message": {"type": "string", "default": "", "description": "Commit message for mode='commit'"},
+                "ref": {"type": "string", "default": "", "description": "Optional git ref for mode='diff'"},
+                "checkout": {"type": "boolean", "default": True, "description": "Whether to checkout newly created branch"},
+                "limit": {"type": "integer", "default": 15, "description": "Max commits for mode='log'"},
+            },
+        },
+    },
+    {
         "name": "memory_notes",
         "description": "Persistent bi-temporal memory notes & Trello/Semantic-Gluon project task board ('list', 'save', 'update', 'supersede', 'board', 'ready').",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
