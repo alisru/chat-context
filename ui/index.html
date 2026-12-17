@@ -2987,11 +2987,11 @@ load().then(() => {
 
   function mkTargetRow(name, pathText, badgeText, badgeBg, badgeColor, extraBtn) {
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;background:#161b26;border:1px solid #1e293b;border-radius:5px;';
+    row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;background:#161b26;border:1px solid #1e293b;border-radius:5px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
     const left = document.createElement('div');
-    left.style.cssText = 'min-width:0;flex:1;';
+    left.style.cssText = 'min-width:0;flex:1 1 0%;overflow:hidden;';
     const nm = document.createElement('div');
-    nm.style.cssText = 'font-weight:600;color:#e2e8f0;';
+    nm.style.cssText = 'font-weight:600;color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
     nm.textContent = name;
     const pt = document.createElement('div');
     pt.style.cssText = 'color:#64748b;font-family:ui-monospace,monospace;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
@@ -2999,9 +2999,9 @@ load().then(() => {
     pt.textContent = pathText || '';
     left.append(nm, pt);
     const right = document.createElement('div');
-    right.style.cssText = 'display:flex;align-items:center;gap:5px;flex-shrink:0;';
+    right.style.cssText = 'display:flex;align-items:center;gap:5px;flex-shrink:0;white-space:nowrap;';
     const b = document.createElement('span');
-    b.style.cssText = `padding:2px 6px;border-radius:4px;font-size:10px;background:${badgeBg};color:${badgeColor};`;
+    b.style.cssText = `padding:2px 6px;border-radius:4px;font-size:10px;flex-shrink:0;white-space:nowrap;background:${badgeBg};color:${badgeColor};`;
     b.textContent = badgeText;
     right.append(b);
     if (extraBtn) right.append(extraBtn);
