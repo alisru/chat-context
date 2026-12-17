@@ -1,3 +1,9 @@
+## v2.11.6 (2026-12-17) — Native Control Panel, Multi-Account Drive Hydration & Git/Folder Pickers
+- **Native Desktop Control Panel (`ctx/control_panel.py`)**: Added native desktop Control Panel with live log console, Start/Restart/Stop, ngrok tunnel controls, MCP safety toggles, Git checkpoint/rollback, and clean server + tunnel shutdown on close (`keep_running_var` defaults to `False`).
+- **Multi-Account Google Drive Hydration (`ctx/sync_setup_helper.py`, `ctx/ingest.py`, `ctx/server.py`)**: Added `try_hydrate_gdrive_content()` at ingest time and parallelized `hydrate_gdrive_stubs()` across all connected `rclone` Drive accounts, plus UI controls to add, reconnect, or remove extra Drive remotes and detect expired OAuth tokens.
+- **Remote Git Repo & Folder Browser (`ctx/sync_setup_helper.py`, `ctx/server.py`, `ui/index.html`)**: Added `🌐 Browse Git` (`/api/sync/git-repos`, `/api/sync/git-tree`) to switch repos, branches, and target subfolders without overwriting unsaved inputs, plus `core.quotepath=false` for UTF-8 folder names.
+- **Direct OS Source Folder Picker (`ctx/server.py`, `ui/index.html`)**: `📂 Browse` now opens the native OS folder picker and immediately adds the selected folder (fixing `_validate_safe_dir` restriction on non-home drives like `E:\`).
+
 ## [2.9.8] - 2026-12-13
 ### Added
 - **Separate `scribe.sqlite` Database & Unified Search/Read (`ctx/db.py`, `ctx/server.py`, `ctx/mcp_server.py`)**: Isolated Auto-Scribe web captures into a dedicated `scribe.sqlite` database (configurable via `CHAT_CONTEXT_SCRIBE_DB` env var or `scribe_db_path` in `config.json`, defaulting alongside `chats.sqlite`) with synchronous FTS5 chunk indexing (`chunk_messages_with_spans` + `IndexProvenanceGuard`) and transparent unified search/read fallback across `/api/search`, `/api/chat/{cid}`, `/api/chat/{cid}/details`, and MCP `search_chats` / `get_chat`.

@@ -1,10 +1,14 @@
-# Chat Context `v2.10.0`
+# Chat Context `v2.11.6`
 
 **Local-first AI memory, cross-platform chat & Canvas archive, Gen-7 Fractal vector search, surgical Canvas tree patching, read-only public share keys, and a 12-tool MCP server** for Gemini, Claude, ChatGPT, Antigravity, Cursor, Windsurf, and NotebookLM.
 
 Everything runs on your own machine in SQLite + compact local indexes — zero cloud lock-in, zero surveillance daemons, zero background API bills.
 
-## Highlights in `v2.10.0`
+## Highlights in `v2.11.6`
+
+- **Native Desktop Control Panel (`ctx/control_panel.py`)**: Dedicated desktop window with live server/MCP logs, Start/Restart/Stop, ngrok tunnel management, MCP dev safety toggles, Git checkpoint/rollback, and clean shutdown on close.
+- **Multi-Account Google Drive Stub Hydration (`ctx/sync_setup_helper.py`, `ctx/ingest.py`)**: Automatically hydrates `gdrive_link` stubs at ingest time (plus parallel bulk hydration across all linked `rclone` Drive accounts).
+- **Remote Git Repo & Folder Browser + Direct OS Source Picker (`ui/index.html`, `ctx/server.py`)**: Browse GitHub repos, branches, and remote folders directly in Settings, and add local Source Folders in one click via the OS folder picker.
 
 - **AI-Driven Delta Summarization & General Tagging (`canvases`)**: Connected AIs pull only unsummarized chats or canvases via `queue_unsummarized` (with embedded 1-step instructions) and write concise summaries, general tags, and project buckets straight back into SQLite via `save_annotation` — no copy-paste loops, no offline API keys.
 - **Live Summary & Tag Visibility + Auto-Refresh**: Side Drawer cards (Canvases, Related, Search) display `✓ Summarized` / `○ No summary` badges, `📁` project pills, `#tag` pills, and inline summaries, and auto-refresh via `/api/organize/stamp` the moment an AI saves an annotation over MCP.
