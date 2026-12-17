@@ -909,7 +909,13 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                             else:
                                 open_app_popup(f"{ctrl.base_url}/app/{cid}")
             else:
-                counts_lbl.configure(text="Server offline")
+                if st in ("running", "external", "starting"):
+                    # Keep last good counts/disk on transient status timeout while PID is still live
+                    if counts_lbl.cget("text") in ("—", "Server offline"):
+                        counts_lbl.configure(text="Status pending...")
+                else:
+                    counts_lbl.configure(text="Server offline")
+                    disk_lbl.configure(text="Disk: —")
                 if ng:
                     tunnel_lbl.configure(text=f"Tunnel: {ng.replace('https://', '')}", fg=AMBER)
                     state_cache["mcp_url"] = ng.rstrip("/") + "/mcp"

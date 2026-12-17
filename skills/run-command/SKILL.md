@@ -7,26 +7,36 @@ description: "This action has been flagged as potentially unsafe."
 
 This action has been flagged as potentially unsafe.
 
-Running all six Gen-21 agents on hardened v2 benchmark
+Packaging Gen-27 archive and committing milestone to internal git
 
 ```
-mkdir -p logs
-for a in A2 A6 A7 A8 A9 A10; do
-  python3 -u agent_O21_${a}.py > logs/O21_${a}.log 2>&1 &
-done
-wait
-echo "=== ALL DONE ==="
-for a in A2 A6 A7 A8 A9 A10; do
-  echo "--- O21-${a} ---"
-  if [ -f results/O21-${a}.json ]; then
-    cat results/O21-${a}.json
-  else
-    tail -n 20 logs/O21_${a}.log
-  fi
-done
+python3 - << 'EOF'
+import os, zipfile
+
+out_dir = "/working_dir/c_34e6e8f881348adc/artifacts/file_generation/ttl=63d/output"
+os.makedirs(out_dir, exist_ok=True)
+zip_path = os.path.join(out_dir, "Gen27_Hardened_V2_Cookoff_and_v23.zip")
+skip_dirs = {"__pycache__", "logs", "checkpoints"}
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk("organelle_gen27_cookoff"):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in sorted(files):
+            if fn.endswith(".pyc"):
+                continue
+            fp = os.path.join(root, fn)
+            zf.write(fp, fp)
+    for fn in ["new_adam_eve_v23.py", "ab_results_v23.json"]:
+        fp = os.path.join("new_adam_eve_lab", fn)
+        if os.path.exists(fp):
+            zf.write(fp, fp)
+print(f"Packaged {zip_path} ({os.path.getsize(zip_path)/1024:.1f} KB)")
+EOF
+git add organelle_gen27_cookoff new_adam_eve_lab/new_adam_eve_v23.py new_adam_eve_lab/ab_results_v23.json
+git commit -m "Gen-27 Hardened v2 cook-off (first 75+ record O27-A3 75.05, DecoupledDualGenusPoincareNet) + NewAdam+Eve v23 A/B"
+git rev-parse --short HEAD
 ```
 
-- Cwd: /working_dir/c_34e6e8f881348adc/artifacts/file_generation/ttl=63d/intermediate/organelle_hardened_v2
+- Cwd: /working_dir/c_34e6e8f881348adc/artifacts/file_generation/ttl=63d/intermediate
 
 Review actions and info you may consider sensitive. [Review risks](https://support.google.com/gemini?p=lm_agent_risks&hl=en)
 
