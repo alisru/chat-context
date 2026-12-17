@@ -31,8 +31,8 @@ def _call_rpc(name, arguments=None, req_id=1, compact=False):
 class TestMCPFullAndCompactCatalog(unittest.TestCase):
     def test_full_and_compact_tool_counts_and_bijection(self):
         full_names = [t["name"] for t in mcp_server.TOOLS]
-        self.assertEqual(len(full_names), 63)
-        self.assertEqual(len(set(full_names)), 63)
+        self.assertEqual(len(full_names), 64)
+        self.assertEqual(len(set(full_names)), 64)
 
         compact_tools = mcp_server.get_compact_tools()
         compact_names = [t["name"] for t in compact_tools]
