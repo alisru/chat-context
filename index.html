@@ -317,42 +317,42 @@
     const REAL_DASHBOARD_SRCDOC = [
       '<!doctype html><html><head><meta charset="utf-8"/>',
       '<style>:root{--bg:#14161a;--panel:#1b1e24;--line:#2c313a;--text:#d8dce3;--dim:#8a919e;--acc:#6aa9ff;}*{box-sizing:border-box;}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,sans-serif;height:100vh;display:grid;grid-template-rows:auto 1fr auto;}header{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--panel);align-items:center;}header input{flex:1;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:6px 10px;border-radius:6px;}button,.pill{background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 10px;border-radius:6px;font-size:12px;}main{display:grid;grid-template-columns:280px 1fr 240px;min-height:0;}aside,section{overflow:auto;padding:10px;}aside{border-right:1px solid var(--line);background:var(--panel);}#rel{border-left:1px solid var(--line);border-right:0;}.bar{margin-bottom:12px;padding:10px 12px;border:1px solid #1e3a5f;border-radius:8px;background:#0f172a;}.r1{display:flex;justify-content:space-between;align-items:center;}.r2{margin-top:6px;font-size:11px;color:#94a3b8;font-family:ui-monospace,monospace;display:flex;gap:12px;flex-wrap:wrap;}.msg{margin-bottom:10px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:#1e2733;}footer{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel);font-size:12px;color:var(--dim);}</style></head><body>',
-      '<header><input placeholder="Search all chats by meaning (FTS5 + ONNX PDX-74)"/><span class="pill" style="color:#6aa9ff">Command Center</span><span class="pill">v2.11.6</span><span style="color:#34d399;font-size:11px">&#9679; running</span></header>',
-      '<main><aside><div style="padding:6px 8px;background:#262b34;border-radius:6px;margin-bottom:6px"><strong style="color:#67e8f9">AGT</strong> Gemini /agent Capture</div><div style="padding:6px 8px"><strong>GEM</strong> Auto-Spawn Console</div><div style="padding:6px 8px"><strong>CLD</strong> v2.11.6 Parity</div></aside>',
-      '<section><div class="bar"><div class="r1"><strong>Native Control Panel &bull; Zero-Clip Header</strong><div style="display:flex;gap:5px"><button style="color:#6ee7b7;border-color:#059669">Start</button><button style="color:#bae6fd;border-color:#0284c7">Restart</button><button style="color:#fecaca;border-color:#991b1b">Stop</button></div></div><div class="r2"><span>status: running</span><span>chats: 412</span><span>chunks: 18,940</span><span>disk: 668.7 MB</span><span>ext: v2.11.6</span></div></div>',
-      '<div class="msg"><strong>Gemini Agent Mode (/agent)</strong><br/>Decoded BardVeMetadataKey from jslog + Vega React turn extraction ([data-testid="user-prompt-content"], [data-testid="vega-user-bubble"], [data-testid="vega-response-bubble"], data-vega-quote-text, [data-chat-scrollport], [data-test-id="prompt-input"]).</div>',
-      '<div class="msg" style="background:#141821"><strong>Auto-Spawn Native Console</strong><br/>show_console checks data/control_panel.pid and spawns pythonw.exe -m ctx.control_panel --console --no-autostart automatically.</div></section>',
-      '<aside id="rel"><strong>Related</strong><div style="margin-top:8px;font-size:11.5px;color:#93c5fd">Taskbar Minimize (root.iconify())</div><div style="margin-top:6px;font-size:11.5px;color:#93c5fd">Workspace-First Launch (.bat)</div></aside></main>',
-      '<footer><span>Local SQLite WAL &bull; Zero Docker &bull; 12 Core / 60 Full MCP Tools</span></footer></body></html>'
+      '<header><input placeholder="Search all chats by meaning or exact phrase..."/><span class="pill" style="color:#6aa9ff">Workspace</span><span class="pill">Local</span><span style="color:#34d399;font-size:11px">&#9679; running</span></header>',
+      '<main><aside><div style="padding:6px 8px;background:#262b34;border-radius:6px;margin-bottom:6px"><strong style="color:#67e8f9">GEM</strong> Product Launch Plan</div><div style="padding:6px 8px"><strong>CLD</strong> Landing Page Copy</div><div style="padding:6px 8px"><strong>GPT</strong> API Pricing Notes</div></aside>',
+      '<section><div class="bar"><div class="r1"><strong>Chat Context Desktop Workspace</strong><div style="display:flex;gap:5px"><button style="color:#6ee7b7;border-color:#059669">Start</button><button style="color:#bae6fd;border-color:#0284c7">Restart</button><button style="color:#fecaca;border-color:#991b1b">Stop</button></div></div><div class="r2"><span>status: running</span><span>chats: 412</span><span>canvases: 38</span><span>local db: private</span><span>sync: ready</span></div></div>',
+      '<div class="msg"><strong>Automatic Capture Across Every AI</strong><br/>Saves your Gemini (including Agent Mode), Claude, ChatGPT, and NotebookLM threads as you chat — ready to search or hand off to another model in one click.</div>',
+      '<div class="msg" style="background:#141821"><strong>Smart Summaries &amp; Secret Protection</strong><br/>Organizes new conversations into projects with tags and summaries while blocking API keys and private tokens automatically.</div></section>',
+      '<aside id="rel"><strong>Related Memory</strong><div style="margin-top:8px;font-size:11.5px;color:#93c5fd">Launch Checklist Canvas</div><div style="margin-top:6px;font-size:11.5px;color:#93c5fd">Past Design Decisions</div></aside></main>',
+      '<footer><span>100% Local SQLite &bull; Zero Cloud Lock-In &bull; Zero Subscriptions</span></footer></body></html>'
     ].join("");
 
     const REAL_DRAWER_SRCDOC = [
       '<!doctype html><html><head><meta charset="utf-8"/>',
       '<style>body{margin:0;background:#111419;color:#d1d5db;font:12.5px/1.4 system-ui,sans-serif;padding:12px;}.hdr{display:flex;justify-content:space-between;align-items:center;padding-bottom:10px;border-bottom:1px solid #232936;margin-bottom:12px;}.badge{font:600 10px ui-monospace,monospace;padding:2px 6px;border-radius:999px;background:#083344;color:#67e8f9;border:1px solid #06b6d4;}.card{background:#171b24;border:1px solid #232a38;border-radius:8px;padding:10px;margin-bottom:10px;}</style></head><body>',
-      '<div class="hdr"><strong style="color:#f1f5f9">Chat Context &amp; Knowledge</strong><span class="badge">ext v2.11.6</span></div>',
-      '<div class="card"><strong style="color:#f8fafc">Gemini /agent Capture</strong><div style="color:#94a3b8;margin-top:4px">Vega React turn extraction + BardVeMetadataKey decoding.</div></div>',
-      '<div class="card"><strong style="color:#f8fafc">Auto-Spawn Native Console</strong><div style="color:#94a3b8;margin-top:4px">data/control_panel.pid check + auto-spawn via pythonw.exe.</div></div>',
-      '<div class="card"><strong style="color:#f8fafc">Workspace-First Launch</strong><div style="color:#94a3b8;margin-top:4px">start_chat_context.bat delegates to start_control_panel.bat.</div></div></body></html>'
+      '<div class="hdr"><strong style="color:#f1f5f9">Chat Context</strong><span class="badge">Connected</span></div>',
+      '<div class="card"><strong style="color:#f8fafc">Related Conversations</strong><div style="color:#94a3b8;margin-top:4px">See matching threads from Gemini, Claude &amp; ChatGPT right beside your chat.</div></div>',
+      '<div class="card"><strong style="color:#f8fafc">Saved Canvases</strong><div style="color:#94a3b8;margin-top:4px">Jump straight into drafts, notes, and docs captured from earlier sessions.</div></div>',
+      '<div class="card"><strong style="color:#f8fafc">Instant Handoff</strong><div style="color:#94a3b8;margin-top:4px">Send a concise context pack to any AI without repeating yourself.</div></div></body></html>'
     ].join("");
 
     const FEATURE_PILLARS = {
       recall: [
-        { icon: "bot", badge: "NEW IN v2.11.6", title: "Gemini Agent Mode (/agent) Capture", desc: "/agent route support, BardVeMetadataKey decoding from jslog, and Vega React turn extraction with [data-testid=\"user-prompt-content\"], [data-testid=\"vega-user-bubble\"], [data-testid=\"vega-response-bubble\"], data-vega-quote-text fallback, [data-chat-scrollport], and [data-test-id=\"prompt-input\"]." },
-        { icon: "terminal-square", badge: "NEW IN v2.11.6", title: "Auto-Spawn Native Console", desc: "show_console checks data/control_panel.pid and spawns pythonw.exe -m ctx.control_panel --console --no-autostart automatically so Console Offline never pops up." },
-        { icon: "panel-top", badge: "NEW IN v2.11.6", title: "Taskbar Minimize & Zero-Clip Console Header", desc: "root.iconify() keeps Console in the Windows taskbar while Main Workspace stays open; Start / Restart / Stop pinned right-aligned on row1 with status/counts/disk on a second row." },
-        { icon: "play-circle", badge: "NEW IN v2.11.6", title: "Workspace-First Launch Flow", desc: "start_chat_context.bat delegates directly to start_control_panel.bat so Main Workspace always opens first." },
-        { icon: "sparkles", badge: "Core Engine", title: "AI-Driven Delta Summaries & Tags", desc: "Pull only unsummarized chats/canvases via queue_unsummarized and save summaries, tags, and projects straight to SQLite." },
-        { icon: "layers", badge: "12 Core / 60 Full", title: "12-Tool Core Default + --full Mode", desc: "12 consolidated core MCP tools by default (or 60 via --full) with 1-click setup for 10 MCP clients." }
+        { icon: "bot", badge: "Automatic Capture", title: "Capture Every Conversation", desc: "Saves your Gemini (including Agent Mode), Claude, ChatGPT, and NotebookLM threads automatically as you chat so nothing gets lost when a tab closes." },
+        { icon: "terminal-square", badge: "Native App", title: "Clean Desktop Control Panel", desc: "A dedicated local workspace and taskbar console with one-click start, pause, restart, and reopen controls — no terminal juggling." },
+        { icon: "panel-top", badge: "Lightweight UX", title: "Minimizes Cleanly to Taskbar", desc: "A compact local window that stays neatly out of your way on the taskbar while your main workspace remains open and responsive." },
+        { icon: "play-circle", badge: "1-Click Setup", title: "Workspace-First Launch", desc: "Double-click once to open your workspace immediately. The launcher handles environment setup and background services for you automatically." },
+        { icon: "sparkles", badge: "Smart Organization", title: "AI Summaries, Tags & Projects", desc: "Let your AI summarize new chats and Canvases, add helpful tags, and group related work into projects without copying and pasting." },
+        { icon: "layers", badge: "Lean Context", title: "Works With Your Favorite AI Clients", desc: "Connects cleanly to Claude Desktop, Cursor, Windsurf, VS Code, Gemini CLI, and web AIs via 12 focused MCP tools that stay light on tokens." }
       ],
       intel: [
-        { icon: "git-compare", badge: "Cross-Model", title: "Multi-AI Council Diff", desc: "Compare parallel Gemini, Claude, and ChatGPT threads into Consensus, Unique Insights, and Divergences." },
-        { icon: "history", badge: "TF-IDF Drift", title: "Concept Time-Machine", desc: "Trace how any idea evolved across months of chats via idea_and_lineage." },
-        { icon: "search", badge: "Gen-7 Fractal", title: "C-SIMD PDX-74 + Ion Gates", desc: "Hybrid FTS5 + local ONNX embeddings with 74 B/vec sidecar and zero external vector DB." }
+        { icon: "git-compare", badge: "Cross-Model", title: "Compare AI Perspectives", desc: "Line up parallel threads from Gemini, Claude, and ChatGPT to spot where models agree, where they diverge, and unique insights from each." },
+        { icon: "history", badge: "Concept Lineage", title: "Trace Ideas Over Time", desc: "See how a project, plan, or decision evolved across weeks and months of conversations without digging through endless chat histories." },
+        { icon: "search", badge: "Instant Search", title: "Fast Offline Hybrid Search", desc: "Combines exact keyword matching with local semantic embeddings to surface the exact chat, quote, or Canvas you meant in milliseconds." }
       ],
       security: [
-        { icon: "check-check", badge: "v2.11.6 Parity", title: "Server & Extension Version Parity", desc: "Unified v2.11.6 across VERSION and extension/chrome_extension/manifest.json." },
-        { icon: "shield-alert", badge: "Pre-Write Hook", title: "Built-In Secret Scanner", desc: "Blocks API keys (sk-, AIza, ghp_) and private keys before they ever enter memory." },
-        { icon: "key-round", badge: "Read-Only MCP", title: "Scoped Public Share Keys", desc: "Issue ctx_ro_... keys limited to specific Canvases or Chats over /mcp/readonly." }
+        { icon: "shield-alert", badge: "Privacy First", title: "Built-In Secret Protection", desc: "Automatically scans and blocks API keys, tokens, and private keys before they can ever be saved into your local memory." },
+        { icon: "key-round", badge: "Safe Sharing", title: "Read-Only Share Links", desc: "Share specific Canvases or chats with collaborators using revocable read-only links that never expose your local file paths or write access." },
+        { icon: "hard-drive", badge: "You Own It", title: "Portable Archive & Optional Sync", desc: "Everything lives in a single portable local database. Back up or sync across your own devices using Google Drive or Git whenever you want." }
       ]
     };
 
@@ -364,10 +364,10 @@
     };
 
     const FAQS = [
-      { q: "Does v2.11.6 capture Gemini Agent Mode (/agent) sessions?", a: "Yes. It supports /agent routes, decodes BardVeMetadataKey from jslog, and extracts Vega React turns using resilient selectors including data-vega-quote-text fallback." },
-      { q: "How does Auto-Spawn Console work?", a: "show_console checks data/control_panel.pid and spawns pythonw.exe -m ctx.control_panel --console --no-autostart automatically so Console Offline never appears." },
-      { q: "How do I verify extension version parity?", a: "Open chrome://extensions and click Reload on Chat Context Sync to confirm version 2.11.6." },
-      { q: "What is the difference between Core (12 tools) and Full (60 tools)?", a: "Core mode exposes 12 consolidated tools by default for lean context overhead. Pass --full or set CHAT_CONTEXT_MCP_FULL=1 to expose all 60 individual tools." }
+      { q: "Which AI platforms does Chat Context work with?", a: "The browser extension captures Gemini (including Agent Mode), Claude, ChatGPT, and NotebookLM automatically. You can also connect local AI tools like Claude Desktop, Cursor, Windsurf, VS Code, and Gemini CLI in one click." },
+      { q: "Does my chat history leave my computer?", a: "No. Everything is stored locally on your machine in a portable SQLite database with offline search. Your chats only leave your computer if you explicitly connect a web AI tunnel or create a read-only share link." },
+      { q: "Do I need Docker, paid API keys, or a subscription?", a: "None of them. Chat Context is free, MIT-licensed, runs in plain Python on your machine, and uses local embeddings so you never pay per-message API bills." },
+      { q: "Can I import my existing chats?", a: "Yes. Drop Google Takeout archives, ChatGPT exports, Claude exports, or Markdown/text notes into the importer from your workspace to make past conversations searchable immediately." }
     ];
 
     const df = document.getElementById("real-dashboard-frame");
