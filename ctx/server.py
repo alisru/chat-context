@@ -3608,6 +3608,8 @@ def _get_chunk_index(con, return_abtt: bool = False, return_scales: bool = False
         max_abs = np.max(np.abs(abtt_f32), axis=1).astype(np.float32)
         scales_f32 = np.where(max_abs > 1e-12, max_abs / 127.0, 1.0 / 127.0).astype(np.float32)
         mat = np.clip(np.rint(abtt_f32 / scales_f32[:, None]), -127.0, 127.0).astype(np.int8)
+        del rows, blobs, f32, centered, abtt_f32
+        gc.collect()
 
         _chunk_index = (current_rev, ids, mat, abtt_mean, scales_f32)
         return _format_chunk_index_return(ids, mat, abtt_mean, scales_f32, return_abtt, return_scales)
