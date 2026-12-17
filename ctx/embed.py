@@ -13,7 +13,7 @@ from .storage_codec import (
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
 RERANKER_MODEL_NAME = "BAAI/bge-reranker-base"
 CHUNK_CHARS = 1500
-MODEL_IDLE_SECONDS = 900.0
+MODEL_IDLE_SECONDS = 180.0
 
 _model = None
 _reranker = None

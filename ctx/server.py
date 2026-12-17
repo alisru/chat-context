@@ -4908,6 +4908,7 @@ def _run_once():
 
         STATUS["state"] = "embedding"
         embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
+        unload_model()
 
         has_topics = bool(con.execute("SELECT 1 FROM topics LIMIT 1").fetchone())
         unassigned_count = con.execute("SELECT count(*) FROM chats WHERE topic_id IS NULL AND emb IS NOT NULL").fetchone()[0]
