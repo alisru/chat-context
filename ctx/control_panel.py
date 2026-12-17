@@ -522,8 +522,40 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     ver_file = ctrl.root_dir / "VERSION"
     app_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.0.0"
 
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if platform.system().lower() == "windows":
+            try:
+                out = subprocess.check_output(
+                    ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                    text=True,
+                    errors="ignore",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return str(pid) in out and "no tasks are running" not in out.lower()
+            except Exception:
+                return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
     pid_path = ctrl.root_dir / "data" / "control_panel.pid"
     try:
+        if pid_path.is_file():
+            existing_raw = pid_path.read_text(encoding="utf-8").strip()
+            if existing_raw.isdigit():
+                existing_pid = int(existing_raw)
+                if existing_pid != os.getpid() and _is_pid_alive(existing_pid):
+                    cmd_path = ctrl.root_dir / "data" / "supervisor_cmd.json"
+                    cmd_path.parent.mkdir(parents=True, exist_ok=True)
+                    cmd_path.write_text(
+                        json.dumps({"action": "show_console", "ts": time.time()}),
+                        encoding="utf-8",
+                    )
+                    return 0
         pid_path.parent.mkdir(parents=True, exist_ok=True)
         pid_path.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
