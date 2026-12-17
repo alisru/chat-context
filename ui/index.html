@@ -3605,11 +3605,27 @@ load().then(() => {
       if (sfList) {
         sfList.replaceChildren();
         sfList.append(mkTargetRow('Default canvases/', d.default_canvases_dir || 'canvases/', d.default_canvases_exists ? '✅ Active' : '⚪ Empty', '#1e293b', '#cbd5e1'));
+        let gitInfoMap = {};
+        try {
+          const gr = await api('/api/folders/git/info');
+          const gd = await gr.json();
+          if (gd && gd.repos) gitInfoMap = gd.repos;
+        } catch (_) {}
+
+        const diffBox = document.getElementById('folder-git-diff-box');
+        const diffTitle = document.getElementById('folder-git-diff-title');
+        const diffPre = document.getElementById('folder-git-diff-pre');
+        const closeDiffBtn = document.getElementById('btn-close-folder-git-diff');
+        if (closeDiffBtn && diffBox && !closeDiffBtn._wired) {
+          closeDiffBtn._wired = true;
+          closeDiffBtn.onclick = () => { diffBox.style.display = 'none'; };
+        }
+
         (d.source_folders || []).forEach((sf) => {
           const rmBtn = document.createElement('button');
           rmBtn.textContent = '✕';
           rmBtn.title = 'Remove folder';
-          rmBtn.style.cssText = 'background:#450a0a;color:#fecaca;border:1px solid #7f1d1d;border-radius:4px;padding:1px 6px;cursor:pointer;font-size:10px;';
+          rmBtn.style.cssText = 'flex-shrink:0;background:#450a0a;color:#fecaca;border:1px solid #7f1d1d;border-radius:4px;padding:1px 6px;cursor:pointer;font-size:10px;';
           rmBtn.onclick = async () => {
             rmBtn.disabled = true;
             try {
@@ -3621,7 +3637,122 @@ load().then(() => {
               if (rmBtn.isConnected) rmBtn.disabled = false;
             }
           };
-          sfList.append(mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', rmBtn));
+
+          const row = mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', rmBtn);
+          const g = gitInfoMap[sf.path] || gitInfoMap[sf.resolved];
+          if (g && g.is_repo) {
+            const wrap = document.createElement('div');
+            wrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;background:#161b26;border:1px solid #1e293b;border-radius:5px;padding:5px 8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
+            row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
+            wrap.append(row);
+
+            const gitBar = document.createElement('div');
+            gitBar.style.cssText = 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0;padding-top:3px;border-top:1px solid #1e293b;font-size:10px;';
+
+            const gBadge = document.createElement('span');
+            const dirtyTxt = g.dirty_count > 0 ? ` · ${g.dirty_count} dirty` : '';
+            gBadge.style.cssText = `padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace;background:${g.dirty_count > 0 ? '#422006' : '#172554'};color:${g.dirty_count > 0 ? '#fde68a' : '#93c5fd'};white-space:nowrap;flex-shrink:0;`;
+            gBadge.textContent = `⎇ ${g.repo_name || 'repo'} (${g.branch || 'HEAD'})${dirtyTxt}`;
+            gitBar.append(gBadge);
+
+            const branches = Array.isArray(g.branches) ? g.branches : [];
+            if (branches.length > 0) {
+              const sel = document.createElement('select');
+              sel.title = 'Switch branch';
+              sel.style.cssText = 'background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:1px 4px;font-size:10px;max-width:130px;min-width:0;';
+              branches.forEach((br) => {
+                const opt = document.createElement('option');
+                opt.value = br;
+                opt.textContent = br;
+                if (br === g.branch) opt.selected = true;
+                sel.append(opt);
+              });
+              sel.onchange = async () => {
+                const targetBr = sel.value;
+                if (!targetBr || targetBr === g.branch) return;
+                sel.disabled = true;
+                try {
+                  const res = await post('/api/folders/git/branch', { action: 'switch', path: sf.path, name: targetBr });
+                  const out = await res.json();
+                  if (!out.ok) alert('Switch branch failed: ' + (out.error || 'unknown error'));
+                  await refreshSetupStatus();
+                } catch (e) {
+                  alert('Switch branch failed: ' + (e?.message || e));
+                } finally {
+                  if (sel.isConnected) sel.disabled = false;
+                }
+              };
+              gitBar.append(sel);
+            }
+
+            const btnNewBr = document.createElement('button');
+            btnNewBr.textContent = '+ Branch';
+            btnNewBr.style.cssText = 'flex-shrink:0;background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer;white-space:nowrap;';
+            btnNewBr.onclick = async () => {
+              const bname = prompt(`New branch name for ${g.repo_name || sf.path}:`);
+              if (!bname || !bname.trim()) return;
+              try {
+                const res = await post('/api/folders/git/branch', { action: 'create', path: sf.path, name: bname.trim(), checkout: true });
+                const out = await res.json();
+                if (!out.ok) alert('Create branch failed: ' + (out.error || 'unknown error'));
+                await refreshSetupStatus();
+              } catch (e) {
+                alert('Create branch failed: ' + (e?.message || e));
+              }
+            };
+            gitBar.append(btnNewBr);
+
+            const btnDiff = document.createElement('button');
+            btnDiff.textContent = 'Diff';
+            btnDiff.style.cssText = 'flex-shrink:0;background:#1e293b;color:#93c5fd;border:1px solid #334155;border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer;white-space:nowrap;';
+            btnDiff.onclick = async () => {
+              if (!diffBox || !diffPre || !diffTitle) return;
+              diffBox.style.display = 'block';
+              diffTitle.textContent = `Diff: ${g.repo_name || sf.path} (${g.branch || 'HEAD'})`;
+              diffPre.textContent = 'Loading diff...';
+              try {
+                const res = await api(`/api/folders/git/diff?path=${encodeURIComponent(sf.path)}`);
+                const out = await res.json();
+                if (!out.ok) {
+                  diffPre.textContent = 'Error: ' + (out.error || 'unknown error');
+                } else {
+                  diffPre.textContent = out.diff && out.diff.trim() ? out.diff : '(Working tree clean — no diff)';
+                }
+              } catch (e) {
+                diffPre.textContent = 'Error: ' + (e?.message || e);
+              }
+            };
+            gitBar.append(btnDiff);
+
+            if (branches.length > 1) {
+              const btnMerge = document.createElement('button');
+              btnMerge.textContent = 'Merge';
+              btnMerge.style.cssText = 'flex-shrink:0;background:#1e293b;color:#a7f3d0;border:1px solid #334155;border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer;white-space:nowrap;';
+              btnMerge.onclick = async () => {
+                const others = branches.filter((br) => br !== g.branch);
+                const src = prompt(`Merge which branch into '${g.branch}'?\nAvailable: ${others.join(', ')}`, others[0] || '');
+                if (!src || !src.trim()) return;
+                try {
+                  const res = await post('/api/folders/git/merge', { path: sf.path, source_branch: src.trim() });
+                  const out = await res.json();
+                  if (!out.ok) {
+                    alert((out.conflict ? 'Merge conflict detected! ' : 'Merge failed: ') + (out.error || 'unknown error'));
+                  } else {
+                    alert(`Merged '${src.trim()}' into '${g.branch}'${out.commit_hash ? ' (' + out.commit_hash + ')' : ''}`);
+                  }
+                  await refreshSetupStatus();
+                } catch (e) {
+                  alert('Merge failed: ' + (e?.message || e));
+                }
+              };
+              gitBar.append(btnMerge);
+            }
+
+            wrap.append(gitBar);
+            sfList.append(wrap);
+          } else {
+            sfList.append(row);
+          }
         });
       }
     } catch (_) {}
