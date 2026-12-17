@@ -1,0 +1,832 @@
+from functools import lru_cache
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+from .storage_codec import TEXT_ZLIB_MAGIC, decompress_text
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "data" / "chats.sqlite"
+
+CANVASES_DIR = ROOT / "canvases"
+DRAFTS_DIR = ROOT / "drafts"
+WORKSPACES_DIR = ROOT / "workspaces"
+
+FTS_TOKENIZER = "porter unicode61 remove_diacritics 1"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS topics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    user_named INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    title TEXT,
+    started TEXT,
+    updated TEXT,
+    n_msgs INTEGER DEFAULT 0,
+    src_mtime REAL DEFAULT 0,
+    topic_id INTEGER REFERENCES topics(id),
+    topic_locked INTEGER DEFAULT 0,
+    emb BLOB,
+    workspace TEXT DEFAULT 'default'
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    ts TEXT,
+    text TEXT NOT NULL,
+    PRIMARY KEY (chat_id, idx)
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    emb BLOB
+);
+CREATE INDEX IF NOT EXISTS chunks_chat ON chunks(chat_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_chat_idx ON chunks(chat_id, idx);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    text,
+    chat_id UNINDEXED,
+    content='chunks',
+    content_rowid='id',
+    tokenize="porter unicode61 remove_diacritics 1"
+);
+
+CREATE TABLE IF NOT EXISTS term_aliases (
+    acronym TEXT PRIMARY KEY,
+    expansion TEXT NOT NULL,
+    source_chat_id TEXT,
+    updated_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS memory_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags TEXT DEFAULT '',
+    category TEXT DEFAULT 'general',
+    entity_key TEXT DEFAULT '',
+    status TEXT DEFAULT 'active',
+    superseded_by INTEGER REFERENCES memory_notes(id),
+    valid_from TEXT,
+    valid_to TEXT,
+    expires_at TEXT,
+    workspace TEXT DEFAULT 'default',
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS canvases (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    type TEXT,
+    file_path TEXT,
+    workspace TEXT DEFAULT 'default',
+    updated TEXT NOT NULL,
+    FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_canvases_updated ON canvases(updated DESC);
+CREATE INDEX IF NOT EXISTS idx_canvases_chat ON canvases(chat_id);
+CREATE TABLE IF NOT EXISTS drafts (
+    id TEXT PRIMARY KEY,
+    site TEXT NOT NULL,
+    url TEXT NOT NULL,
+    page_title TEXT,
+    context_title TEXT,
+    text TEXT NOT NULL,
+    char_count INTEGER,
+    word_count INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    file_path TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_site ON drafts(site);
+CREATE INDEX IF NOT EXISTS idx_drafts_updated ON drafts(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS censored_chats (
+    chat_id TEXT PRIMARY KEY,
+    url TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_censored_url ON censored_chats(url);
+
+CREATE TABLE IF NOT EXISTS scribe_entries (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    site TEXT,
+    url TEXT,
+    title TEXT,
+    text TEXT,
+    status TEXT DEFAULT 'draft',
+    updated TEXT
+);
+"""
+
+V170_GRAPH_AND_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_notes_fts USING fts5(
+    title,
+    content,
+    tags,
+    content='memory_notes',
+    content_rowid='id',
+    tokenize="porter unicode61 remove_diacritics 1"
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_notes_ai AFTER INSERT ON memory_notes BEGIN
+    INSERT INTO memory_notes_fts(rowid, title, content, tags)
+    VALUES (new.id, new.title, new.content, new.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_notes_ad AFTER DELETE ON memory_notes BEGIN
+    INSERT INTO memory_notes_fts(memory_notes_fts, rowid, title, content, tags)
+    VALUES ('delete', old.id, old.title, old.content, old.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_notes_au AFTER UPDATE ON memory_notes BEGIN
+    INSERT INTO memory_notes_fts(memory_notes_fts, rowid, title, content, tags)
+    VALUES ('delete', old.id, old.title, old.content, old.tags);
+    INSERT INTO memory_notes_fts(rowid, title, content, tags)
+    VALUES (new.id, new.title, new.content, new.tags);
+END;
+
+CREATE TABLE IF NOT EXISTS kg_nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_type TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    access_count INTEGER DEFAULT 0,
+    last_accessed TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(node_type, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_ref ON kg_nodes(ref_id);
+
+CREATE TABLE IF NOT EXISTS kg_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_id INTEGER NOT NULL REFERENCES kg_nodes(id) ON DELETE CASCADE,
+    dst_id INTEGER NOT NULL REFERENCES kg_nodes(id) ON DELETE CASCADE,
+    rel_type TEXT NOT NULL,
+    base_weight REAL DEFAULT 1.0,
+    hebbian_weight REAL DEFAULT 0.0,
+    co_retrieval_count INTEGER DEFAULT 0,
+    last_fired_at TEXT,
+    valid_from TEXT DEFAULT '',
+    valid_to TEXT,
+    expired_at TEXT,
+    created_at TEXT NOT NULL,
+    provenance_chat_id TEXT,
+    provenance_msg_idx INTEGER,
+    UNIQUE(src_id, dst_id, rel_type, valid_from)
+);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src_id, valid_from, valid_to);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst_id, valid_from, valid_to);
+
+CREATE TABLE IF NOT EXISTS notebook_sources (
+    id TEXT PRIMARY KEY,
+    notebook_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    source_type TEXT DEFAULT '',
+    url TEXT DEFAULT '',
+    is_checked INTEGER DEFAULT 1,
+    matched_canvas_id TEXT DEFAULT '',
+    matched_chat_id TEXT DEFAULT '',
+    match_score REAL DEFAULT 0.0,
+    updated TEXT NOT NULL,
+    FOREIGN KEY (notebook_id) REFERENCES chats(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_nb_sources_nb ON notebook_sources(notebook_id);
+CREATE INDEX IF NOT EXISTS idx_nb_sources_chat ON notebook_sources(matched_chat_id);
+CREATE INDEX IF NOT EXISTS idx_nb_sources_canvas ON notebook_sources(matched_canvas_id);
+
+CREATE TABLE IF NOT EXISTS notebook_studio_items (
+    id TEXT PRIMARY KEY,
+    notebook_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    media_type TEXT DEFAULT '',
+    duration TEXT DEFAULT '',
+    source_count INTEGER DEFAULT 0,
+    age_label TEXT DEFAULT '',
+    media_url TEXT DEFAULT '',
+    transcript TEXT DEFAULT '',
+    correlated_sources_json TEXT DEFAULT '[]',
+    updated TEXT NOT NULL,
+    FOREIGN KEY (notebook_id) REFERENCES chats(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_nb_studio_nb ON notebook_studio_items(notebook_id);
+
+CREATE TABLE IF NOT EXISTS triage_state (
+    item_key TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'active',
+    snooze_until TEXT DEFAULT '',
+    updated TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_triage_state ON triage_state(state);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS canvases_fts USING fts5(
+    title,
+    content,
+    chat_id UNINDEXED,
+    content='canvases',
+    content_rowid='rowid',
+    tokenize="porter unicode61 remove_diacritics 1"
+);
+
+CREATE TRIGGER IF NOT EXISTS canvases_ai AFTER INSERT ON canvases BEGIN
+    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+    VALUES (new.rowid, new.title, new.content, new.chat_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS canvases_ad AFTER DELETE ON canvases BEGIN
+    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS canvases_au AFTER UPDATE ON canvases BEGIN
+    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+    VALUES (new.rowid, new.title, new.content, new.chat_id);
+END;
+"""
+
+
+def _exec_ddl_statements(con: sqlite3.Connection, sql_script: str) -> None:
+    """Execute multi-statement DDL scripts via individual con.execute() calls without implicit commits."""
+    buf = ""
+    for line in sql_script.splitlines(keepends=True):
+        buf += line
+        if buf.strip() and sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt:
+                con.execute(stmt)
+            buf = ""
+    if buf.strip():
+        con.execute(buf.strip())
+
+
+def _fts_indexed_count(con: sqlite3.Connection, fts_table: str) -> int:
+    """Return actual number of indexed documents in an external-content FTS5 table.
+
+    Querying `SELECT count(*) FROM <fts_table>` on an external-content FTS5 table
+    reads the backing content table rather than the FTS5 index, so `_docsize` must
+    be inspected instead.
+    """
+    docsize = f"{fts_table}_docsize"
+    has_docsize = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (docsize,),
+    ).fetchone()
+    if has_docsize:
+        return int(con.execute(f"SELECT count(*) FROM {docsize}").fetchone()[0])
+    return int(con.execute(f"SELECT count(*) FROM {fts_table}").fetchone()[0])
+
+
+def _rebuild_chunks_fts(con: sqlite3.Connection) -> None:
+    """Rebuild `chunks_fts`, reconstructing span-deduplicated chunks so FTS5 isn't wiped."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)")}
+    has_spans = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
+    has_deduped = False
+    if has_spans:
+        has_deduped = (
+            con.execute(
+                "SELECT 1 FROM chunks "
+                "WHERE (text IS NULL OR text = '') AND m_start IS NOT NULL "
+                "LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    if not has_deduped:
+        con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+        return
+
+    from .storage_codec import reconstruct_chunks
+
+    con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')")
+    last_id = -1
+    while True:
+        rows = con.execute(
+            "SELECT id, chat_id FROM chunks WHERE id > ? ORDER BY id LIMIT 1000",
+            (last_id,),
+        ).fetchall()
+        if not rows:
+            break
+        batch_ids = [int(r[0]) for r in rows]
+        last_id = batch_ids[-1]
+        texts = reconstruct_chunks(con, batch_ids)
+        con.executemany(
+            "INSERT INTO chunks_fts(rowid, text, chat_id) VALUES(?, ?, ?)",
+            [(int(r[0]), texts.get(int(r[0]), ""), r[1]) for r in rows],
+        )
+
+
+def migrate_fts_tokenizers(con: sqlite3.Connection) -> dict[str, bool]:
+    """Safely migrate legacy FTS5 tables using `tokenchars` (or missing porter) to `porter unicode61 remove_diacritics 1`.
+
+    Rebuilds each affected FTS5 virtual table cleanly from its external content table without losing data.
+    """
+    migrated: dict[str, bool] = {}
+
+    def _needs_migration(table_name: str) -> bool:
+        row = con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        if not row or not row[0]:
+            return False
+        sql_low = str(row[0]).lower()
+        return ("tokenchars" in sql_low) or ("porter unicode61" not in sql_low)
+
+    # 1. chunks_fts (content='chunks', content_rowid='id')
+    if _needs_migration("chunks_fts"):
+        try:
+            con.execute("DROP TRIGGER IF EXISTS chunks_ai")
+            con.execute("DROP TRIGGER IF EXISTS chunks_ad")
+            con.execute("DROP TRIGGER IF EXISTS chunks_au")
+            con.execute("DROP TABLE IF EXISTS chunks_fts")
+            con.execute(
+                """
+                CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                    text,
+                    chat_id UNINDEXED,
+                    content='chunks',
+                    content_rowid='id',
+                    tokenize="porter unicode61 remove_diacritics 1"
+                )
+                """
+            )
+            _rebuild_chunks_fts(con)
+            con.commit()
+            migrated["chunks_fts"] = True
+        except Exception as e:
+            if con.in_transaction:
+                con.rollback()
+            print(f"[db] chunks_fts tokenizer migration notice: {e}")
+            migrated["chunks_fts"] = False
+
+    # 2. canvases_fts (content='canvases', content_rowid='rowid')
+    if _needs_migration("canvases_fts"):
+        try:
+            con.execute("DROP TRIGGER IF EXISTS canvases_ai")
+            con.execute("DROP TRIGGER IF EXISTS canvases_ad")
+            con.execute("DROP TRIGGER IF EXISTS canvases_au")
+            con.execute("DROP TABLE IF EXISTS canvases_fts")
+            con.execute(
+                """
+                CREATE VIRTUAL TABLE canvases_fts USING fts5(
+                    title,
+                    content,
+                    chat_id UNINDEXED,
+                    content='canvases',
+                    content_rowid='rowid',
+                    tokenize="porter unicode61 remove_diacritics 1"
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER canvases_ai AFTER INSERT ON canvases BEGIN
+                    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+                    VALUES (new.rowid, new.title, new.content, new.chat_id);
+                END
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER canvases_ad AFTER DELETE ON canvases BEGIN
+                    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+                    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+                END
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER canvases_au AFTER UPDATE ON canvases BEGIN
+                    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+                    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+                    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+                    VALUES (new.rowid, new.title, new.content, new.chat_id);
+                END
+                """
+            )
+            con.execute("INSERT INTO canvases_fts(canvases_fts) VALUES('rebuild')")
+            con.commit()
+            migrated["canvases_fts"] = True
+        except Exception as e:
+            if con.in_transaction:
+                con.rollback()
+            print(f"[db] canvases_fts tokenizer migration notice: {e}")
+            migrated["canvases_fts"] = False
+
+    # 3. memory_notes_fts (content='memory_notes', content_rowid='id')
+    if _needs_migration("memory_notes_fts"):
+        try:
+            con.execute("DROP TRIGGER IF EXISTS memory_notes_ai")
+            con.execute("DROP TRIGGER IF EXISTS memory_notes_ad")
+            con.execute("DROP TRIGGER IF EXISTS memory_notes_au")
+            con.execute("DROP TABLE IF EXISTS memory_notes_fts")
+            con.execute(
+                """
+                CREATE VIRTUAL TABLE memory_notes_fts USING fts5(
+                    title,
+                    content,
+                    tags,
+                    content='memory_notes',
+                    content_rowid='id',
+                    tokenize="porter unicode61 remove_diacritics 1"
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER memory_notes_ai AFTER INSERT ON memory_notes BEGIN
+                    INSERT INTO memory_notes_fts(rowid, title, content, tags)
+                    VALUES (new.id, new.title, new.content, new.tags);
+                END
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER memory_notes_ad AFTER DELETE ON memory_notes BEGIN
+                    INSERT INTO memory_notes_fts(memory_notes_fts, rowid, title, content, tags)
+                    VALUES ('delete', old.id, old.title, old.content, old.tags);
+                END
+                """
+            )
+            con.execute(
+                """
+                CREATE TRIGGER memory_notes_au AFTER UPDATE ON memory_notes BEGIN
+                    INSERT INTO memory_notes_fts(memory_notes_fts, rowid, title, content, tags)
+                    VALUES ('delete', old.id, old.title, old.content, old.tags);
+                    INSERT INTO memory_notes_fts(rowid, title, content, tags)
+                    VALUES (new.id, new.title, new.content, new.tags);
+                END
+                """
+            )
+            con.execute("INSERT INTO memory_notes_fts(memory_notes_fts) VALUES('rebuild')")
+            con.commit()
+            migrated["memory_notes_fts"] = True
+        except Exception as e:
+            if con.in_transaction:
+                con.rollback()
+            print(f"[db] memory_notes_fts tokenizer migration notice: {e}")
+            migrated["memory_notes_fts"] = False
+
+    return migrated
+
+
+def apply_v170_schema(con: sqlite3.Connection) -> None:
+    """Apply v1.7.0 workspace columns, memory_notes_fts, and bi-temporal knowledge graph tables."""
+    for tbl in ("chats", "canvases", "memory_notes"):
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}
+        if "workspace" not in cols:
+            con.execute(f"ALTER TABLE {tbl} ADD COLUMN workspace TEXT DEFAULT 'default'")
+            con.execute(f"UPDATE {tbl} SET workspace = 'default' WHERE workspace IS NULL OR workspace = ''")
+
+    con.execute("CREATE INDEX IF NOT EXISTS idx_chats_workspace ON chats(workspace, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_workspace ON canvases(workspace, updated DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_memory_notes_workspace ON memory_notes(workspace, status, updated DESC)")
+
+    _exec_ddl_statements(con, V170_GRAPH_AND_FTS_SCHEMA)
+
+    try:
+        notes_cnt = con.execute("SELECT count(*) FROM memory_notes").fetchone()[0]
+        fts_cnt = _fts_indexed_count(con, "memory_notes_fts")
+        if notes_cnt > 0 and fts_cnt == 0:
+            con.execute("INSERT INTO memory_notes_fts(memory_notes_fts) VALUES('rebuild')")
+    except Exception as e:
+        print(f"[db] memory_notes_fts check notice: {e}")
+
+    try:
+        cv_cnt = con.execute("SELECT count(*) FROM canvases").fetchone()[0]
+        cv_fts_cnt = _fts_indexed_count(con, "canvases_fts")
+        if cv_cnt > 0 and cv_fts_cnt == 0:
+            con.execute("INSERT INTO canvases_fts(canvases_fts) VALUES('rebuild')")
+    except Exception as e:
+        print(f"[db] canvases_fts check notice: {e}")
+
+    con.commit()
+
+
+
+V230_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    emb BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS topic_tree_nodes (
+    node_id TEXT PRIMARY KEY,
+    parent_id TEXT,
+    depth INTEGER NOT NULL,
+    label TEXT DEFAULT '',
+    item_count INTEGER DEFAULT 0,
+    is_leaf INTEGER DEFAULT 1,
+    center_blob BLOB,
+    child_protos_blob BLOB
+);
+
+CREATE TABLE IF NOT EXISTS topic_tree_membership (
+    chat_id TEXT PRIMARY KEY,
+    leaf_node_id TEXT,
+    depth1_id TEXT,
+    depth2_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_topic_tree_leaf ON topic_tree_membership(leaf_node_id);
+CREATE INDEX IF NOT EXISTS idx_topic_tree_d1 ON topic_tree_membership(depth1_id);
+CREATE INDEX IF NOT EXISTS idx_topic_tree_d2 ON topic_tree_membership(depth2_id);
+
+CREATE TABLE IF NOT EXISTS chat_geo_edges (
+    src_chat_id TEXT NOT NULL,
+    dst_chat_id TEXT NOT NULL,
+    weight REAL NOT NULL,
+    edge_type TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (src_chat_id, dst_chat_id, edge_type)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_chat_geo_edges_type ON chat_geo_edges(edge_type, weight DESC);
+
+CREATE TABLE IF NOT EXISTS chat_geo_landmarks (
+    slot INTEGER PRIMARY KEY,
+    chat_id TEXT NOT NULL
+);
+"""
+
+
+def apply_v230_schema(con: sqlite3.Connection) -> None:
+    """Apply idempotent v2.3.0 tables and columns (chunk_embeddings, spans, 7x7x7 topic tree, geo graph, memory lifecycle)."""
+    _exec_ddl_statements(con, V230_SCHEMA)
+
+    # Safe idempotent ALTER TABLE additions
+    alter_specs = [
+        ("chunks", "m_start", "INTEGER"),
+        ("chunks", "c_start", "INTEGER"),
+        ("chunks", "m_end", "INTEGER"),
+        ("chunks", "c_end", "INTEGER"),
+        ("kg_edges", "mention_count", "INTEGER DEFAULT 1"),
+        ("memory_notes", "room_id", "INTEGER DEFAULT 0"),
+        ("memory_notes", "omega_tier", "INTEGER DEFAULT 3"),
+        ("memory_notes", "memory_tier", "TEXT DEFAULT 'active'"),
+    ]
+    cols_cache: dict[str, set[str]] = {}
+    for tbl, col_name, col_def in alter_specs:
+        if tbl not in cols_cache:
+            try:
+                cols_cache[tbl] = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}
+            except Exception:
+                cols_cache[tbl] = set()
+        if col_name not in cols_cache[tbl]:
+            try:
+                con.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+                cols_cache[tbl].add(col_name)
+            except sqlite3.OperationalError:
+                pass
+            except Exception as e:
+                print(f"[db] v2.3.0 alter notice ({tbl}.{col_name}): {e}")
+    con.commit()
+
+
+def _slug_workspace(ws: str | None) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (ws or "default").strip()).strip("_").lower()
+    return s or "default"
+
+
+def get_workspace_db_path(workspace: str | None = None) -> Path:
+    slug = _slug_workspace(workspace)
+    if slug == "default":
+        return DB_PATH
+    return WORKSPACES_DIR / slug / "chats.sqlite"
+
+
+def list_workspace_dbs() -> list[dict]:
+    out = [{"workspace": "default", "path": str(DB_PATH), "exists": DB_PATH.exists()}]
+    if WORKSPACES_DIR.exists():
+        for d in sorted(WORKSPACES_DIR.iterdir()):
+            p = d / "chats.sqlite"
+            if d.is_dir() and p.exists():
+                out.append({"workspace": d.name, "path": str(p), "exists": True})
+    return out
+
+
+def init_db(db_path: Path | None = None, workspace: str | None = None):
+    """Run once on startup to configure WAL mode, tables, and migrations."""
+    target_db = Path(db_path) if db_path is not None else (get_workspace_db_path(workspace) if workspace else DB_PATH)
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    CANVASES_DIR.mkdir(parents=True, exist_ok=True)
+    DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(target_db, timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout = 30000")
+        _exec_ddl_statements(con, SCHEMA)
+        con.commit()
+        cols = [r[1] for r in con.execute("PRAGMA table_info(chats)")]
+        if "url" not in cols:
+            con.execute("ALTER TABLE chats ADD COLUMN url TEXT")
+            con.commit()
+        if "src_path" not in cols:
+            con.execute("ALTER TABLE chats ADD COLUMN src_path TEXT")
+            con.commit()
+        if "served_files_json" not in cols:
+            con.execute("ALTER TABLE chats ADD COLUMN served_files_json TEXT DEFAULT '[]'")
+            con.commit()
+        from .arm_organize import ensure_organize_columns
+        ensure_organize_columns(con)
+        from .task_board import ensure_task_columns
+        ensure_task_columns(con)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_url ON chats(url)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_topic ON chats(topic_id, updated DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_updated ON chats(updated DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chunks_chat_idx ON chunks(chat_id, idx)")
+        # Ensure memory_notes has bi-temporal columns on existing DBs
+        note_cols = [r[1] for r in con.execute("PRAGMA table_info(memory_notes)")]
+        for col_name, col_def in [
+            ("category", "TEXT DEFAULT 'general'"),
+            ("entity_key", "TEXT DEFAULT ''"),
+            ("status", "TEXT DEFAULT 'active'"),
+            ("superseded_by", "INTEGER"),
+            ("valid_from", "TEXT"),
+            ("valid_to", "TEXT"),
+            ("expires_at", "TEXT"),
+            ("workspace", "TEXT DEFAULT 'default'"),
+        ]:
+            if col_name not in note_cols:
+                con.execute(f"ALTER TABLE memory_notes ADD COLUMN {col_name} {col_def}")
+                con.commit()
+
+        con.execute("CREATE INDEX IF NOT EXISTS idx_memory_notes_status ON memory_notes(status, updated DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_memory_notes_entity ON memory_notes(entity_key, status, valid_from DESC)")
+        has_active_entity_idx = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_memory_notes_active_entity'"
+            ).fetchone()
+            is not None
+        )
+        if not has_active_entity_idx:
+            # Normalize NULL/empty status and deduplicate before unique index creation
+            con.execute("UPDATE memory_notes SET status = 'active' WHERE status IS NULL OR status = ''")
+            con.execute("""
+                UPDATE memory_notes
+                SET status = 'superseded', valid_to = COALESCE(NULLIF(valid_to, ''), updated)
+                WHERE entity_key != '' AND status = 'active'
+                  AND id NOT IN (
+                      SELECT MAX(id) FROM memory_notes
+                      WHERE entity_key != '' AND status = 'active'
+                      GROUP BY entity_key
+                  )
+            """)
+            con.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_notes_active_entity
+                ON memory_notes(entity_key)
+                WHERE entity_key != '' AND status = 'active'
+            """)
+        con.commit()
+
+        # Apply v1.7.0 schema (workspace columns/indexes, memory_notes_fts, kg_nodes, kg_edges)
+        apply_v170_schema(con)
+
+        # Apply v2.3.0 schema (chunk_embeddings, spans, 7x7x7 topic tree, geo graph, memory lifecycle)
+        apply_v230_schema(con)
+
+        # v2.2.0: Migrate FTS5 virtual tables from tokenchars to porter unicode61 remove_diacritics 1
+        migrate_fts_tokenizers(con)
+
+        # Ensure fragile triggers that cause "database disk image is malformed" are dropped
+        con.execute("DROP TRIGGER IF EXISTS chunks_ai")
+        con.execute("DROP TRIGGER IF EXISTS chunks_ad")
+        con.execute("DROP TRIGGER IF EXISTS chunks_au")
+        con.commit()
+
+        # Verify chunks_fts is populated
+        try:
+            fts_count = _fts_indexed_count(con, "chunks_fts")
+            chunks_count = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+            if fts_count != chunks_count:
+                _rebuild_chunks_fts(con)
+                con.commit()
+        except Exception as e:
+            print(f"[db] FTS5 check notice: {e}")
+    finally:
+        con.close()
+
+
+
+def _maybe_decompress(val):
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        mv = memoryview(val)
+        if len(mv) >= 4 and mv[:4].tobytes() == TEXT_ZLIB_MAGIC:
+            return decompress_text(val, raw_on_error=True)
+    return val
+
+
+@lru_cache(maxsize=256)
+def _col_index_for(cols: tuple[str, ...]) -> dict[str, int]:
+    index: dict[str, int] = {}
+    for i, c in enumerate(cols):
+        cl = c.lower()
+        if cl not in index:
+            index[cl] = i
+    return index
+
+
+class DecompressingRow:
+    """Drop-in sqlite3.Row replacement that transparently decompresses Z6 zlib-compressed text BLOBs."""
+
+    __slots__ = ("_cols", "_vals", "_index")
+
+    def __init__(self, cursor, row):
+        cols = tuple(d[0] for d in cursor.description) if cursor.description else ()
+        self._cols = cols
+        self._vals = tuple(_maybe_decompress(v) for v in row)
+        self._index = _col_index_for(cols)
+
+    def keys(self):
+        return list(self._cols)
+
+    def __len__(self):
+        return len(self._vals)
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return self._vals[key]
+        if isinstance(key, str):
+            idx = self._index.get(key.lower())
+            if idx is None:
+                raise IndexError(f"No item with that key: {key!r}")
+            return self._vals[idx]
+        raise TypeError(f"Row indices must be integers, slices, or str, not {type(key).__name__}")
+
+    def __eq__(self, other):
+        if isinstance(other, DecompressingRow):
+            return self._vals == other._vals
+        if isinstance(other, tuple):
+            return self._vals == other
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self._vals)
+
+    def __repr__(self):
+        return f"DecompressingRow({dict(zip(self._cols, self._vals))!r})"
+
+
+def connect(db_path: Path | None = None, workspace: str | None = None):
+    """Fast connection factory for active queries."""
+    target_db = Path(db_path) if db_path is not None else (get_workspace_db_path(workspace) if workspace else DB_PATH)
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(target_db, timeout=60, check_same_thread=False)
+    try:
+        con.row_factory = DecompressingRow
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA busy_timeout = 60000")
+        con.execute("PRAGMA synchronous = NORMAL")
+        con.execute("PRAGMA temp_store = MEMORY")
+        return con
+    except Exception:
+        con.close()
+        raise
+
+
+def get_scribe_db_path() -> Path:
+    """Return the dedicated SQLite path for Auto-Scribe entries.
+
+    Order of precedence:
+      1. CHAT_CONTEXT_SCRIBE_DB environment variable
+      2. `scribe_db_path` in config.json (if non-empty)
+      3. `DB_PATH.parent / "scribe.sqlite"` (keeps chats.sqlite lean and tests isolated)
+    """
+    env_p = os.environ.get("CHAT_CONTEXT_SCRIBE_DB", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    cfg_file = ROOT / "config.json"
+    if cfg_file.exists():
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and str(cfg.get("scribe_db_path") or "").strip():
+                return Path(str(cfg["scribe_db_path"]).strip()).expanduser()
+        except Exception:
+            pass
+    return DB_PATH.parent / "scribe.sqlite"
+
+
+def connect_scribe(init: bool = False):
+    """Open a connection to the dedicated Auto-Scribe SQLite database."""
+    target_db = get_scribe_db_path()
+    if init or not target_db.exists():
+        init_db(db_path=target_db)
+    return connect(db_path=target_db)

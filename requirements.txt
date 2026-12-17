@@ -1,0 +1,17 @@
+# Chat Context Dependencies (v1.7.0)
+# Install with: pip install -r requirements.txt  (or: uv pip install -r requirements.txt)
+
+# Web Server & REST API
+fastapi>=0.110.0
+uvicorn>=0.28.0
+
+# Local AI Vector Embeddings & Optional Cross-Encoder Reranking (Offline ONNX)
+fastembed>=0.3.2
+numpy>=1.24.0
+
+# Document & Web Page Parsing (Offline HTML chat dumps)
+beautifulsoup4>=4.12.0
+
+# Optional System Tray Mode (ctx/tray.py)
+# pystray>=0.19.5
+# pillow>=10.0.0

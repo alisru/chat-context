@@ -1,0 +1,157 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class TestSelfDevAndGitCheckpoints(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name) / "repo"
+        self.repo.mkdir()
+        (self.repo / "hello.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+
+        self._orig_cfg = os.environ.get("CHAT_CONTEXT_SELF_DEV_CONFIG")
+        self._orig_sig = os.environ.get("CHAT_CONTEXT_RESTART_SIGNAL")
+        os.environ["CHAT_CONTEXT_SELF_DEV_CONFIG"] = str(self.repo / "data" / "self_dev_config.json")
+        os.environ["CHAT_CONTEXT_RESTART_SIGNAL"] = str(self.repo / "data" / "restart_request.json")
+
+    def tearDown(self):
+        if self._orig_cfg is None:
+            os.environ.pop("CHAT_CONTEXT_SELF_DEV_CONFIG", None)
+        else:
+            os.environ["CHAT_CONTEXT_SELF_DEV_CONFIG"] = self._orig_cfg
+        if self._orig_sig is None:
+            os.environ.pop("CHAT_CONTEXT_RESTART_SIGNAL", None)
+        else:
+            os.environ["CHAT_CONTEXT_RESTART_SIGNAL"] = self._orig_sig
+        self._tmp.cleanup()
+
+    def test_disabled_by_default(self):
+        from ctx.self_dev import patch_local_file, request_server_restart
+
+        r1 = patch_local_file(
+            path="hello.py",
+            old_text="return 'hello'",
+            new_text="return 'hi'",
+            root_dir=self.repo,
+        )
+        self.assertFalse(r1["ok"])
+        self.assertIn("disabled", r1["error"].lower())
+
+        r2 = request_server_restart(reason="test", root_dir=self.repo)
+        self.assertFalse(r2["ok"])
+        self.assertIn("disabled", r2["error"].lower())
+
+    def test_git_auto_checkpoint_patch_and_rollback(self):
+        from ctx.self_dev import git_rollback_to, patch_local_file, save_self_dev_config
+
+        save_self_dev_config(
+            {
+                "allow_local_write": True,
+                "auto_git_checkpoint": True,
+                "writable_folders": [str(self.repo)],
+            },
+            root_dir=self.repo,
+        )
+
+        # Patch hello.py -> should auto-init git, commit pre-MCP checkpoint, and apply edit
+        res = patch_local_file(
+            path="hello.py",
+            old_text="return 'hello'",
+            new_text="return 'updated'",
+            reason="improve greeting",
+            root_dir=self.repo,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["checkpoint"]["ok"])
+        self.assertTrue(res["checkpoint"]["committed"])
+        cp_hash = res["checkpoint"]["commit_hash"]
+        self.assertTrue(cp_hash)
+        self.assertIn("return 'updated'", (self.repo / "hello.py").read_text(encoding="utf-8"))
+
+        # Verify git log contains checkpoint and .gitignore excludes data/
+        log = subprocess.check_output(["git", "log", "--oneline", "-n", "3"], cwd=str(self.repo), text=True)
+        self.assertIn("chore(checkpoint): pre-MCP edit hello.py", log)
+
+        # Rollback restores original pre-MCP file cleanly
+        rb = git_rollback_to(self.repo, cp_hash)
+        self.assertTrue(rb["ok"], rb)
+        self.assertIn("return 'hello'", (self.repo / "hello.py").read_text(encoding="utf-8"))
+
+    def test_syntax_error_auto_rollback_and_path_guard(self):
+        from ctx.self_dev import patch_local_file, save_self_dev_config
+
+        save_self_dev_config(
+            {
+                "allow_local_write": True,
+                "auto_git_checkpoint": False,
+                "writable_folders": [str(self.repo)],
+            },
+            root_dir=self.repo,
+        )
+
+        # Bad Python syntax must roll back automatically
+        bad = patch_local_file(
+            path="hello.py",
+            old_text="return 'hello'",
+            new_text="return ((broken syntax",
+            root_dir=self.repo,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertTrue(bad.get("rolled_back"))
+        self.assertIn("return 'hello'", (self.repo / "hello.py").read_text(encoding="utf-8"))
+
+        # Path traversal outside writable_folders is rejected
+        esc = patch_local_file(
+            path="../outside.py",
+            old_text="a",
+            new_text="b",
+            root_dir=self.repo,
+        )
+        self.assertFalse(esc["ok"])
+        self.assertIn("outside", esc["error"].lower())
+
+        # Protected data/ path is rejected
+        (self.repo / "data").mkdir(exist_ok=True)
+        (self.repo / "data" / "secret.txt").write_text("secret", encoding="utf-8")
+        prot = patch_local_file(
+            path="data/secret.txt",
+            old_text="secret",
+            new_text="hacked",
+            root_dir=self.repo,
+        )
+        self.assertFalse(prot["ok"])
+        self.assertIn("protected", prot["error"].lower())
+
+    def test_restart_signal_and_readonly_block(self):
+        from ctx.mcp_server import handle_readonly_jsonrpc
+        from ctx.self_dev import read_restart_signal, request_server_restart, save_self_dev_config
+
+        save_self_dev_config(
+            {"allow_mcp_restart": True, "auto_git_checkpoint": True},
+            root_dir=self.repo,
+        )
+        r = request_server_restart(reason="apply hotfix", root_dir=self.repo)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["seq"], 1)
+
+        sig = read_restart_signal(self.repo)
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig["seq"], 1)
+        self.assertEqual(sig["reason"], "apply hotfix")
+
+        # Read-only MCP share keys MUST reject self-dev tools with -32003
+        fake_key = {"id": "k1", "label": "ro", "scopes": ["canvases"], "allowed_mcp_tools": ["list_canvases", "get_canvas"]}
+        for tool_name in ("patch_local_file", "request_server_restart"):
+            resp = handle_readonly_jsonrpc(
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool_name, "arguments": {}}},
+                fake_key,
+            )
+            self.assertIn("error", resp)
+            self.assertEqual(resp["error"]["code"], -32003)
+
+
+if __name__ == "__main__":
+    unittest.main()

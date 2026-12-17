@@ -1,0 +1,6825 @@
+import asyncio
+import datetime
+import gc
+import hashlib
+import html as _html
+import inspect
+import io
+import json
+import logging
+import math
+import os
+import queue
+import re
+import secrets
+import sqlite3
+import string
+import tempfile
+import threading
+import time
+import urllib.parse
+import zipfile
+from collections import Counter
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal, Optional, Union
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
+from .storage_codec import decompress_text, reconstruct_chunks
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .db import CANVASES_DIR, DB_PATH, DRAFTS_DIR, ROOT, connect, connect_scribe, get_scribe_db_path, init_db
+
+logger = logging.getLogger("ctx.server")
+from .embed import (
+    rerank_texts,
+    embed_pending,
+    embed_texts,
+    embed_query,
+    load_chat_vectors,
+    invalidate_vectors_cache,
+    unload_model,
+)
+from .export import (
+    chat_to_html,
+    chat_to_markdown,
+    chat_to_txt,
+    export_chats_to_zip,
+    fetch_all_chats,
+    fetch_full_chat,
+    sanitize_filename,
+)
+from .ingest import (
+    AI_LOGS_DIR,
+    INBOX,
+    canonicalize_chat_ref,
+    ingest_antigravity,
+    ingest_folder,
+    ingest_payload,
+    is_chat_censored,
+)
+from .topics import _words, recluster
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _start_worker()
+    yield
+
+
+app = FastAPI(title="Chat Context", version="2.10.0", lifespan=_lifespan)
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_fallback = re.sub(r"[^\x20-\x7E]", "_", filename).replace('"', "'").replace("\\", "_")
+    utf8_encoded = urllib.parse.quote(filename, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+
+def _parse_int(val, default: int, *, min_val: int | None = None, max_val: int | None = None, name: str = "parameter") -> int:
+    if val is None or val == "":
+        out = default
+    elif isinstance(val, bool):
+        raise HTTPException(400, detail=f"Invalid integer for {name}")
+    else:
+        try:
+            out = int(val)
+        except (TypeError, ValueError):
+            raise HTTPException(400, detail=f"Invalid integer for {name}")
+    if min_val is not None:
+        out = max(min_val, out)
+    if max_val is not None:
+        out = min(max_val, out)
+    return out
+
+
+def _validate_safe_dir(raw_path: str, *, allow_home: bool = False) -> Path:
+    if not raw_path or not str(raw_path).strip() or "\x00" in raw_path:
+        raise HTTPException(400, detail="Invalid directory path")
+    candidate = Path(raw_path.strip())
+    if ".." in candidate.parts:
+        raise HTTPException(400, detail="Path traversal ('..') is not allowed")
+    try:
+        resolved = candidate.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(400, detail="Invalid directory path")
+    allowed_roots: list[Path] = [CANVASES_DIR.resolve(), ROOT.resolve()]
+    try:
+        from .config import get_allowed_folders
+        allowed_roots.extend(p.resolve() for p in get_allowed_folders())
+    except (ImportError, OSError, ValueError) as exc:
+        logger.debug("Failed to load allowed_folders in _validate_safe_dir: %s", exc)
+    if allow_home:
+        allowed_roots.append(Path.home().resolve())
+    if not any(resolved == base or resolved.is_relative_to(base) for base in allowed_roots):
+        raise HTTPException(400, detail="Directory path must be within canvases or configured source folders")
+    return resolved
+
+
+def _load_or_create_api_token() -> str:
+    tok_path = DB_PATH.parent / "api_token.txt"
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    if tok_path.exists():
+        t = tok_path.read_text(encoding="utf-8").strip()
+        if t:
+            return t
+    t = secrets.token_urlsafe(24)
+    try:
+        fd = os.open(str(tok_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, t.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return t
+    except FileExistsError:
+        t2 = tok_path.read_text(encoding="utf-8").strip()
+        if t2:
+            return t2
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(tok_path.parent), prefix=".api_token_", suffix=".tmp")
+        try:
+            os.write(tmp_fd, t.encode("utf-8"))
+        finally:
+            os.close(tmp_fd)
+        os.replace(tmp_name, str(tok_path))
+        return t
+
+
+API_TOKEN = _load_or_create_api_token()
+
+
+def _is_https_request(request: Request) -> bool:
+    return request.url.scheme == "https" or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+
+
+@app.middleware("http")
+async def _remote_auth_guard(request, call_next):
+    # Allow direct local requests (dashboard & Chrome extension); require Bearer/session cookie for tunneled/remote traffic
+    client_host = request.client.host if request.client else ""
+    forwarded = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("forwarded")
+    )
+    is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
+    path = request.url.path
+    is_unlock_post = request.method == "POST" and path == "/api/auth/unlock"
+    is_public_viewer = request.method == "GET" and path == "/public"
+    is_public_api = path.startswith("/api/public/") or path == "/api/public"
+    is_app_harness_read = request.method == "GET" and (path.startswith("/app/") or path.startswith("/api/app/"))
+    is_mcp_path = path in ("/mcp", "/mcp/readonly")
+    allow_query_tok = is_mcp_path or is_public_api or is_public_viewer or is_app_harness_read
+
+    auth_hdr = request.headers.get("authorization") or ""
+    bearer_tok = auth_hdr[7:].strip() if auth_hdr[:7].lower() == "bearer " else ""
+    q_tok = (request.query_params.get("token") or "").strip() if allow_query_tok else ""
+    c_tok = request.cookies.get("ctx_session") or ""
+
+    c_ok = bool(c_tok) and secrets.compare_digest(c_tok, API_TOKEN)
+    bearer_admin_ok = bool(bearer_tok) and secrets.compare_digest(bearer_tok, API_TOKEN)
+    q_admin_ok = bool(q_tok) and secrets.compare_digest(q_tok, API_TOKEN)
+
+    request.state.auth_role = "admin" if (is_local or c_ok or bearer_admin_ok or q_admin_ok) else "anonymous"
+    request.state.share_key = None
+
+    # Check if a read-only share key (ctx_ro_...) was presented via Bearer or ?token=
+    candidate_ro_tok = bearer_tok if bearer_tok.startswith("ctx_ro_") else (q_tok if q_tok.startswith("ctx_ro_") else "")
+    if candidate_ro_tok and request.method != "OPTIONS":
+        from .share_keys import verify_share_key
+        key_rec = verify_share_key(candidate_ro_tok, touch=(request.method != "HEAD"))
+        if not key_rec:
+            return Response(status_code=401, content="Unauthorized: invalid, revoked, or expired read-only share key")
+        request.state.auth_role = "readonly"
+        request.state.share_key = key_rec
+        # Strict allowlist: read-only keys can ONLY access /mcp, /mcp/readonly, GET /api/public/*, and GET /public
+        allowed_ro = (
+            (is_mcp_path and request.method in ("HEAD", "GET", "POST"))
+            or (is_public_api and request.method == "GET")
+            or is_public_viewer
+            or is_app_harness_read
+        )
+        if not allowed_ro:
+            return Response(
+                status_code=403,
+                content="Forbidden: read-only share key cannot access this endpoint or perform write operations",
+            )
+        return await call_next(request)
+
+    # /mcp/readonly and /api/public/* ALWAYS require a valid share key (even locally, never fall back to admin)
+    if (path == "/mcp/readonly" or is_public_api) and request.method != "OPTIONS":
+        return Response(status_code=401, content="Unauthorized: valid read-only share key (ctx_ro_...) required")
+
+    if not is_local and request.method != "OPTIONS" and not is_unlock_post and not is_public_viewer:
+        if not (bearer_admin_ok or q_admin_ok or c_ok):
+            accept = (request.headers.get("accept") or "").lower()
+            if request.method == "GET" and "text/html" in accept:
+                unlock_html = (
+                    "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
+                    "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+                    "<title>Chat Context — Unlock Remote Access</title>"
+                    "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+                    "background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px}"
+                    ".card{max-width:400px;width:100%;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px}"
+                    "h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#8b949e;margin:0 0 16px;line-height:1.45}"
+                    "input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #30363d;"
+                    "background:#0d1117;color:#e6edf3;font-size:14px;margin-bottom:12px}"
+                    "button{width:100%;padding:10px 14px;border:0;border-radius:8px;background:#2f81f7;color:#fff;"
+                    "font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class='card'>"
+                    "<h1>Chat Context Remote Access</h1>"
+                    "<p>Enter the token from <code>api_token.txt</code> on your host machine.</p>"
+                    "<form method='POST' action='/api/auth/unlock'>"
+                    "<input type='password' name='token' placeholder='Paste API token...' required autofocus/>"
+                    "<button type='submit'>Unlock Dashboard</button></form></div></body></html>"
+                )
+                return Response(status_code=401, content=unlock_html, media_type="text/html")
+            return Response(status_code=401, content="Unauthorized: valid Bearer token required")
+    return await call_next(request)
+
+
+@app.post("/api/auth/unlock")
+async def auth_unlock(request: Request):
+    raw_body = await request.body()
+    ctype = (request.headers.get("content-type") or "").lower()
+    tok = ""
+    if "application/json" in ctype:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8", errors="replace") or "{}")
+            if isinstance(parsed, dict):
+                tok = str(parsed.get("token") or "").strip()
+        except (json.JSONDecodeError, TypeError):
+            tok = ""
+    else:
+        form = urllib.parse.parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
+        tok = str((form.get("token") or [""])[0]).strip()
+    if not tok or not secrets.compare_digest(tok, API_TOKEN):
+        raise HTTPException(status_code=401, detail="Invalid API token")
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.set_cookie(
+        key="ctx_session",
+        value=API_TOKEN,
+        httponly=True,
+        samesite="strict",
+        secure=_is_https_request(request),
+        path="/",
+        max_age=86400 * 30,
+    )
+    return resp
+
+
+# Register CORSMiddleware AFTER _remote_auth_guard so Starlette wraps auth responses (including 401s) with CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://gemini.google.com",
+        "https://claude.ai",
+        "https://chatgpt.com",
+        "https://chat.openai.com",
+        "https://notebooklm.google.com",
+        "https://notebook.google.com",
+    ],
+    allow_origin_regex=r"^(chrome-extension://[a-z0-9]+|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com)|http://(127\.0\.0\.1|localhost)(:\d+)?)$",
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+UI = ROOT / "ui"
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return Response(status_code=204)
+
+
+def get_con():
+    con = connect()
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def get_scribe_con():
+    con = connect_scribe(init=True)
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+@app.get("/")
+def index():
+    return FileResponse(UI / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/timeline")
+def timeline_page():
+    tl_file = UI / "timeline.html"
+    if not tl_file.exists():
+        raise HTTPException(status_code=404, detail="timeline.html not found")
+    return FileResponse(tl_file)
+
+
+@app.get("/api/vft-timeline")
+def api_vft_timeline(force_refresh: bool = False):
+    from .timeline import build_vft_timeline
+    con = connect()
+    try:
+        return build_vft_timeline(con, force_refresh=bool(force_refresh))
+    finally:
+        con.close()
+
+
+
+
+@app.get("/api/insights/orphaned-canvases")
+def api_orphaned_canvases(limit: int = 80, canvases_dir: str | None = None, con=Depends(get_con)):
+    from .insights import find_orphaned_canvases
+    safe_dir = str(_validate_safe_dir(canvases_dir)) if canvases_dir else None
+    limit = max(1, min(int(limit), 500))
+    return {"items": find_orphaned_canvases(con, limit=limit, canvases_dir=safe_dir)}
+
+
+@app.get("/api/insights/concept-evolution")
+def api_concept_evolution(term: str = "", limit: int = 50, con=Depends(get_con)):
+    from .insights import trace_concept_evolution
+    limit = max(1, min(int(limit), 500))
+    return {"term": term, "items": trace_concept_evolution(con, term=term, limit=limit)}
+
+
+@app.get("/api/insights/unfinished-ideas")
+def api_unfinished_ideas(limit: int = 50, con=Depends(get_con)):
+    from .insights import find_unfinished_ideas
+    limit = max(1, min(int(limit), 500))
+    return {"items": find_unfinished_ideas(con, limit=limit)}
+
+
+@app.head("/mcp")
+def mcp_head():
+    return Response(status_code=200)
+
+
+@app.get("/mcp")
+async def mcp_info(request: Request):
+    # If client requests an SSE stream on GET /mcp, hold a lightweight keepalive stream per MCP Streamable HTTP spec
+    if "text/event-stream" in (request.headers.get("accept") or "").lower():
+        sid = request.headers.get("mcp-session-id") or "chat-context-session-1"
+
+        async def _sse_keepalive():
+            yield ": connected\n\n"
+            for _ in range(20):
+                if await request.is_disconnected():
+                    break
+                await asyncio.sleep(15)
+                yield ": ping\n\n"
+
+        return StreamingResponse(
+            _sse_keepalive(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Mcp-Session-Id": sid},
+        )
+    share_key = getattr(request.state, "share_key", None)
+    if share_key:
+        from .mcp_server import get_readonly_tools
+        tool_list = get_readonly_tools(share_key)
+        return {
+            "name": "chat-context-readonly",
+            "protocolVersion": "2025-11-25",
+            "transport": "streamable-http",
+            "endpoint": "/mcp/readonly",
+            "mode": "readonly",
+            "label": share_key.get("label"),
+            "scopes": share_key.get("scopes", ["canvases"]),
+            "tools": [t["name"] for t in tool_list],
+        }
+    from .mcp_server import TOOLS, get_compact_tools
+    compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
+    tool_list = get_compact_tools() if compact else TOOLS
+    return {
+        "name": "chat-context-compact" if compact else "chat-context",
+        "protocolVersion": "2025-11-25",
+        "transport": "streamable-http",
+        "endpoint": "/mcp",
+        "mode": "compact" if compact else "full",
+        "tools": [t["name"] for t in tool_list],
+    }
+
+
+@app.post("/mcp")
+def mcp_http(request: Request, payload: dict = Body(...)):
+    """Streamable HTTP MCP JSON-RPC 2.0 endpoint so any local or tunneled AI client can connect."""
+    share_key = getattr(request.state, "share_key", None)
+    t0 = time.perf_counter()
+    method = payload.get("method", "")
+    if share_key:
+        from .mcp_server import handle_readonly_jsonrpc
+        resp = handle_readonly_jsonrpc(payload, share_key)
+    else:
+        from .mcp_server import handle_jsonrpc
+        compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
+        resp = handle_jsonrpc(payload, compact=compact)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[mcp] method={method} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+    sid = request.headers.get("mcp-session-id") or "chat-context-session-1"
+    if resp is None:
+        return Response(status_code=202, headers={"Mcp-Session-Id": sid})
+    return JSONResponse(content=resp, headers={"Mcp-Session-Id": sid})
+
+
+@app.head("/mcp/readonly")
+def mcp_readonly_head():
+    return Response(status_code=200)
+
+
+@app.get("/mcp/readonly")
+async def mcp_readonly_info(request: Request):
+    share_key = getattr(request.state, "share_key", None)
+    if not share_key:
+        raise HTTPException(401, "Valid read-only share key required")
+    return await mcp_info(request)
+
+
+@app.post("/mcp/readonly")
+def mcp_readonly_http(request: Request, payload: dict = Body(...)):
+    """Dedicated read-only MCP endpoint; strictly requires a valid share key and never permits writes."""
+    share_key = getattr(request.state, "share_key", None)
+    if not share_key:
+        raise HTTPException(401, "Valid read-only share key required")
+    from .mcp_server import handle_readonly_jsonrpc
+    resp = handle_readonly_jsonrpc(payload, share_key)
+    sid = request.headers.get("mcp-session-id") or "chat-context-ro-1"
+    if resp is None:
+        return Response(status_code=202, headers={"Mcp-Session-Id": sid})
+    return JSONResponse(content=resp, headers={"Mcp-Session-Id": sid})
+
+
+# ── Admin Share Key Management (local / full admin token only) ─────────────
+
+def _normalize_public_url(raw: str) -> str:
+    s = str(raw or "").strip().rstrip("/")
+    if not s:
+        return ""
+    if not s.startswith(("http://", "https://")):
+        s = "https://" + s
+    return s
+
+
+def _resolve_public_base_url(request: Request) -> tuple[str, bool, str]:
+    """Detect the active public tunnel URL (forwarded host -> live ngrok API -> data/ngrok_url.txt / data/tunnel_url.txt -> config -> localhost).
+    Returns (base_url, is_public_tunnel, source_label).
+    """
+    # 1. Request already came through a reverse proxy / tunnel
+    xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if xf_host and not xf_host.startswith(("127.0.0.1", "localhost", "[::1]")):
+        xf_proto = (request.headers.get("x-forwarded-proto") or "https").split(",")[0].strip()
+        return f"{xf_proto}://{xf_host}".rstrip("/"), True, "forwarded_header"
+
+    req_host = (request.url.hostname or "").lower()
+    if req_host and req_host not in ("127.0.0.1", "localhost", "::1", "testserver"):
+        return str(request.base_url).rstrip("/"), True, "request_host"
+
+    # 2. Live ngrok local inspector API (http://127.0.0.1:4040/api/tunnels)
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.35) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                tunnels = data.get("tunnels") or []
+                for t in tunnels:
+                    pub = str(t.get("public_url") or "").strip()
+                    if pub.startswith("https://"):
+                        return pub.rstrip("/"), True, "ngrok_live_api"
+                for t in tunnels:
+                    pub = str(t.get("public_url") or "").strip()
+                    if pub:
+                        return pub.rstrip("/"), True, "ngrok_live_api"
+    except Exception:
+        pass
+
+    # 3. Saved tunnel domain files (data/tunnel_url.txt, data/ngrok_url.txt)
+    data_dir = DB_PATH.parent
+    for fname in ("tunnel_url.txt", "ngrok_url.txt"):
+        fpath = data_dir / fname
+        try:
+            if fpath.exists():
+                for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        norm = _normalize_public_url(line)
+                        if norm:
+                            return norm, True, fname
+        except Exception:
+            pass
+
+    # 4. config.json public_base_url / tunnel_url
+    try:
+        from .config import load_config
+        cfg = load_config()
+        for k in ("public_base_url", "tunnel_url"):
+            val = _normalize_public_url(cfg.get(k) or "")
+            if val:
+                return val, True, f"config.{k}"
+    except Exception:
+        pass
+
+    # 5. Fallback to local request base URL
+    return str(request.base_url).rstrip("/"), False, "localhost"
+
+
+@app.get("/api/share-keys")
+def api_list_share_keys(request: Request):
+    from .share_keys import list_share_keys
+    base, is_tunnel, base_src = _resolve_public_base_url(request)
+    keys = list_share_keys()
+    for k in keys:
+        tok = k.get("token", "")
+        k["mcp_url"] = f"{base}/mcp/readonly?token={tok}"
+        k["api_canvases_url"] = f"{base}/api/public/canvases?token={tok}"
+        k["viewer_url"] = f"{base}/public?token={tok}"
+    return {
+        "keys": keys,
+        "public_base_url": base,
+        "tunnel_detected": is_tunnel,
+        "base_url_source": base_src,
+    }
+
+
+@app.post("/api/share-keys")
+def api_create_share_key(request: Request, body: dict = Body(default={})):
+    from .share_keys import create_share_key
+    b = body or {}
+    rec = create_share_key(
+        label=str(b.get("label") or "Shared Canvases (Read-Only)"),
+        scopes=b.get("scopes") or ["canvases"],
+        canvas_ids=b.get("canvas_ids") or [],
+        topic_ids=b.get("topic_ids") or [],
+        workspace=str(b.get("workspace") or "default"),
+        expires_days=b.get("expires_days"),
+    )
+    base, is_tunnel, base_src = _resolve_public_base_url(request)
+    tok = rec["token"]
+    rec["mcp_url"] = f"{base}/mcp/readonly?token={tok}"
+    rec["api_canvases_url"] = f"{base}/api/public/canvases?token={tok}"
+    rec["viewer_url"] = f"{base}/public?token={tok}"
+    return {
+        "ok": True,
+        "key": rec,
+        "public_base_url": base,
+        "tunnel_detected": is_tunnel,
+        "base_url_source": base_src,
+    }
+
+
+@app.post("/api/share-keys/{key_id}/revoke")
+def api_revoke_share_key(key_id: str):
+    from .share_keys import revoke_share_key
+    if not revoke_share_key(key_id):
+        raise HTTPException(404, "Share key not found")
+    return {"ok": True, "id": key_id, "revoked": True}
+
+
+@app.delete("/api/share-keys/{key_id}")
+def api_delete_share_key(key_id: str):
+    from .share_keys import delete_share_key
+    if not delete_share_key(key_id):
+        raise HTTPException(404, "Share key not found")
+    return {"ok": True, "id": key_id, "deleted": True}
+
+
+# ── Public Read-Only REST API (strictly scoped by share key) ───────────────
+
+def _require_share_key(request: Request, required_scope: Optional[str] = None) -> dict:
+    key_rec = getattr(request.state, "share_key", None)
+    if not key_rec:
+        raise HTTPException(401, "Valid read-only share key required")
+    if required_scope and required_scope not in (key_rec.get("scopes") or []):
+        raise HTTPException(403, f"Read-only share key does not include '{required_scope}' scope")
+    return key_rec
+
+
+@app.get("/api/public/info")
+def api_public_info(request: Request, con=Depends(get_con)):
+    key_rec = _require_share_key(request)
+    from .mcp_server import _readonly_list_canvases
+    canvases_count = 0
+    if "canvases" in (key_rec.get("scopes") or []):
+        canvases_count = _readonly_list_canvases(con, key_rec, limit=200).get("count", 0)
+    return {
+        "readonly": True,
+        "label": key_rec.get("label"),
+        "scopes": key_rec.get("scopes", []),
+        "allowed_mcp_tools": key_rec.get("allowed_mcp_tools", []),
+        "workspace": key_rec.get("workspace", "default"),
+        "canvases_count": canvases_count,
+        "expires_at": key_rec.get("expires_at"),
+    }
+
+
+@app.get("/api/public/canvases")
+def api_public_canvases(request: Request, q: str = "", limit: int = 50, con=Depends(get_con)):
+    key_rec = _require_share_key(request, "canvases")
+    from .mcp_server import _readonly_list_canvases
+    return _readonly_list_canvases(con, key_rec, query=q, limit=limit)
+
+
+@app.get("/api/public/canvases/{canvas_id}")
+def api_public_canvas_detail(canvas_id: str, request: Request, con=Depends(get_con)):
+    key_rec = _require_share_key(request, "canvases")
+    from .mcp_server import _readonly_get_canvas
+    res = _readonly_get_canvas(con, key_rec, canvas_id=canvas_id)
+    if res.get("error"):
+        raise HTTPException(404, res["error"])
+    return res
+
+
+@app.get("/api/public/chats")
+def api_public_chats(request: Request, q: str = "", limit: int = 30, con=Depends(get_con)):
+    key_rec = _require_share_key(request, "chats")
+    limit = max(1, min(int(limit or 30), 100))
+    clauses = ["COALESCE(workspace, 'default') = ?"]
+    params: list = [str(key_rec.get("workspace") or "default")]
+    topic_ids = [int(t) for t in (key_rec.get("topic_ids") or []) if str(t).strip().isdigit()]
+    if topic_ids:
+        ph = ",".join("?" for _ in topic_ids)
+        clauses.append(f"topic_id IN ({ph})")
+        params.extend(topic_ids)
+    if q.strip():
+        clauses.append("title LIKE ?")
+        params.append(f"%{q.strip()}%")
+    rows = con.execute(
+        f"SELECT id, title, source, updated, n_msgs, topic_id FROM chats WHERE {' AND '.join(clauses)} ORDER BY updated DESC LIMIT ?",
+        tuple(params) + (limit,),
+    ).fetchall()
+    return {"readonly": True, "count": len(rows), "chats": [dict(r) for r in rows]}
+
+
+@app.get("/api/public/chats/{chat_id}")
+def api_public_chat_detail(chat_id: str, request: Request, con=Depends(get_con)):
+    key_rec = _require_share_key(request, "chats")
+    clauses = ["id = ?", "COALESCE(workspace, 'default') = ?"]
+    params: list = [chat_id, str(key_rec.get("workspace") or "default")]
+    topic_ids = [int(t) for t in (key_rec.get("topic_ids") or []) if str(t).strip().isdigit()]
+    if topic_ids:
+        ph = ",".join("?" for _ in topic_ids)
+        clauses.append(f"topic_id IN ({ph})")
+        params.extend(topic_ids)
+    row = con.execute(
+        f"SELECT id, title, source, updated, n_msgs, topic_id FROM chats WHERE {' AND '.join(clauses)}",
+        tuple(params),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Chat not found or not permitted by this share key")
+    msgs = con.execute(
+        "SELECT idx, role, text, ts FROM messages WHERE chat_id = ? ORDER BY idx",
+        (chat_id,),
+    ).fetchall()
+    return {
+        "readonly": True,
+        "chat": dict(row),
+        "messages": [
+            {"idx": m["idx"], "role": m["role"], "ts": m["ts"], "text": decompress_text(m["text"] or "")}
+            for m in msgs
+        ],
+    }
+
+
+@app.get("/api/public/memory")
+def api_public_memory(request: Request, limit: int = 50, con=Depends(get_con)):
+    key_rec = _require_share_key(request, "memory")
+    limit = max(1, min(int(limit or 50), 200))
+    rows = con.execute(
+        "SELECT id, title, content, tags, category, status, updated FROM memory_notes "
+        "WHERE COALESCE(workspace, 'default') = ? AND COALESCE(status, 'active') = 'active' "
+        "ORDER BY updated DESC LIMIT ?",
+        (str(key_rec.get("workspace") or "default"), limit),
+    ).fetchall()
+    return {"readonly": True, "count": len(rows), "notes": [dict(r) for r in rows]}
+
+
+@app.get("/api/public/skills")
+def api_public_skills(request: Request):
+    _require_share_key(request, "skills")
+    from . import skills_library
+    listing = skills_library.list_skills(include_local_agents=False)
+    return {"readonly": True, "skills": listing.get("skills", [])}
+
+
+@app.get("/api/public/skills/{skill_name}")
+def api_public_skill_detail(skill_name: str, request: Request):
+    _require_share_key(request, "skills")
+    from . import skills_library
+    res = skills_library.get_skill(skill_name, include_resources=False)
+    if not res.get("ok"):
+        raise HTTPException(404, res.get("error", "Skill not found"))
+    return {"readonly": True, "name": res.get("name"), "content": res.get("content")}
+
+
+@app.get("/public")
+def public_readonly_viewer():
+    """Lightweight, self-contained Read-Only Canvas Viewer for shared public links."""
+    html = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Chat Context — Shared Read-Only View</title>
+<style>
+  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--panel)}
+  .badge{font-size:11px;padding:3px 8px;border-radius:999px;background:#1f6feb22;border:1px solid #388bfd55;color:#79c0ff;font-weight:600}
+  .wrap{display:flex;flex:1;min-height:0}
+  aside{width:320px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--panel)}
+  .search{padding:10px;border-bottom:1px solid var(--border)}
+  .search input{width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:13px}
+  .list{flex:1;overflow:auto;padding:8px}
+  .item{padding:10px;border-radius:8px;cursor:pointer;border:1px solid transparent;margin-bottom:6px}
+  .item:hover{background:#21262d}.item.active{background:#1f6feb22;border-color:#388bfd66}
+  .item-title{font-size:13px;font-weight:600;margin-bottom:3px}.item-meta{font-size:11px;color:var(--muted)}
+  main{flex:1;overflow:auto;padding:24px 32px;max-width:960px}
+  pre.doc{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.6;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:18px}
+  button{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer}
+  button:hover{background:#30363d}
+  .err{color:#f85149;padding:16px}
+</style></head><body>
+<header>
+  <strong id="hdr-label">Shared Canvases</strong>
+  <span class="badge">READ-ONLY</span>
+  <span id="hdr-meta" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
+</header>
+<div class="wrap">
+  <aside>
+    <div class="search"><input id="q" placeholder="Filter shared canvases..."/></div>
+    <div id="list" class="list"></div>
+  </aside>
+  <main id="main"><p style="color:var(--muted)">Select a canvas on the left to read.</p></main>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const tok = params.get('token') || '';
+const listEl = document.getElementById('list');
+const mainEl = document.getElementById('main');
+const qEl = document.getElementById('q');
+let items = [];
+function esc(s){return String(s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+async function api(path){
+  const sep = path.includes('?') ? '&' : '?';
+  const r = await fetch(path + sep + 'token=' + encodeURIComponent(tok));
+  if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status));
+  return r.json();
+}
+async function loadCanvas(id){
+  document.querySelectorAll('.item').forEach(el=>el.classList.toggle('active', el.dataset.id===id));
+  mainEl.innerHTML = '<p style="color:var(--muted)">Loading...</p>';
+  try{
+    const d = await api('/api/public/canvases/' + encodeURIComponent(id));
+    mainEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px"><h2 style="margin:0;font-size:19px">${esc(d.title)}</h2><button id="btn-copy" style="margin-left:auto">Copy Markdown</button></div>`
+      + `<div style="font-size:12px;color:var(--muted);margin-bottom:14px">${esc(d.type||'markdown')} · Updated ${esc((d.updated||'').slice(0,19).replace('T',' '))}</div>`
+      + `<pre class="doc">${esc(d.content||'')}</pre>`;
+    document.getElementById('btn-copy').onclick = () => navigator.clipboard.writeText(d.content||'');
+  }catch(e){ mainEl.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+function renderList(){
+  const q = (qEl.value||'').toLowerCase();
+  const filtered = items.filter(it => !q || (it.title||'').toLowerCase().includes(q) || (it.preview||'').toLowerCase().includes(q));
+  listEl.innerHTML = filtered.length ? filtered.map(it =>
+    `<div class="item" data-id="${esc(it.id)}"><div class="item-title">${esc(it.title)}</div><div class="item-meta">${esc(it.type||'markdown')} · ${it.chars||0} chars</div></div>`
+  ).join('') : '<p style="color:var(--muted);padding:10px;font-size:12px">No matching canvases.</p>';
+  listEl.querySelectorAll('.item').forEach(el => el.onclick = () => loadCanvas(el.dataset.id));
+}
+async function init(){
+  if (!tok){ mainEl.innerHTML = '<div class="err">Missing ?token=ctx_ro_... in URL.</div>'; return; }
+  try{
+    const info = await api('/api/public/info');
+    document.getElementById('hdr-label').textContent = info.label || 'Shared Canvases';
+    document.getElementById('hdr-meta').textContent = `Scopes: ${(info.scopes||[]).join(', ')} · ${info.canvases_count||0} canvases`;
+    const data = await api('/api/public/canvases?limit=200');
+    items = data.canvases || [];
+    renderList();
+    if (items.length) loadCanvas(items[0].id);
+  }catch(e){ mainEl.innerHTML = `<div class="err">Access denied: ${esc(e.message)}</div>`; }
+}
+qEl.addEventListener('input', renderList);
+init();
+</script></body></html>"""
+    return Response(content=html, media_type="text/html")
+
+
+@app.get("/api/tree")
+def tree(include_canvas_containers: bool = False, con=Depends(get_con)):
+    topics = [dict(r) for r in con.execute("SELECT id, name, user_named FROM topics ORDER BY name")]
+    where_sql = "" if include_canvas_containers else "WHERE LOWER(COALESCE(c.source, '')) != 'local-canvas'"
+    chats = [
+        dict(r)
+        for r in con.execute(
+            f"""SELECT c.id, c.title, c.source, c.updated, c.n_msgs, c.topic_id, c.url,
+                      (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) as n_canvases
+               FROM chats c
+               {where_sql}
+               ORDER BY COALESCE(c.updated, datetime(c.src_mtime, 'unixepoch'), c.started) DESC"""
+        )
+    ]
+    by = {}
+    for c in chats:
+        by.setdefault(c["topic_id"], []).append(c)
+    for t in topics:
+        member_chats = by.get(t["id"], [])
+        t["chats"] = member_chats
+        t["count"] = len(member_chats)
+        t["updated"] = member_chats[0]["updated"] if member_chats else ""
+    unsorted_chats = by.get(None, [])
+    unsorted_updated = unsorted_chats[0]["updated"] if unsorted_chats else ""
+    return {
+        "topics": [t for t in topics if t["chats"]],
+        "unsorted": unsorted_chats,
+        "unsorted_updated": unsorted_updated,
+        "recent": chats[:30],
+        "all": chats,
+    }
+
+
+_RECORDED_URL_PATTERNS = (
+    re.compile(r"/(?:app|share|task|tasks|prompt|gem/[^/]+)/([a-zA-Z0-9_-]+)"),
+    re.compile(r"claude\.ai/chat/([a-zA-Z0-9_-]+)"),
+    re.compile(r"(?:chatgpt\.com|chat\.openai\.com)/(?:c|share)/([a-zA-Z0-9_-]+)"),
+    re.compile(r"(?:notebooklm|notebook)\.google\.com/notebook/([a-zA-Z0-9_-]+)"),
+)
+
+
+@app.get("/api/chats/recorded-ids")
+def recorded_chat_ids(con=Depends(get_con)):
+    """Fast index-only lookup of all synced chat IDs and normalized titles for backfill."""
+    rows = con.execute(
+        "SELECT id, url, title FROM chats WHERE COALESCE(n_msgs, 0) > 0"
+    ).fetchall()
+    ids = set()
+    titles = set()
+    for r in rows:
+        cid = (r["id"] or "").strip()
+        if cid:
+            ids.add(cid)
+            for prefix in ("gemini-", "claude-", "chatgpt-", "notebooklm-"):
+                if cid.startswith(prefix):
+                    ids.add(cid[len(prefix):])
+        u = (r["url"] or "").strip()
+        if u:
+            for pat in _RECORDED_URL_PATTERNS:
+                m = pat.search(u)
+                if m:
+                    raw_id = m.group(1)
+                    ids.add(raw_id)
+                    if "claude.ai" in u:
+                        ids.add("claude-" + raw_id)
+                    elif "chatgpt.com" in u or "chat.openai.com" in u:
+                        ids.add("chatgpt-" + raw_id)
+                    elif "notebook" in u:
+                        ids.add("notebooklm-" + raw_id)
+                    else:
+                        ids.add("gemini-" + raw_id)
+        t = (r["title"] or "").strip().lower()
+        if t and t not in ("new chat", "untitled", "untitled chat"):
+            titles.add(" ".join(t.split()))
+    id_list = sorted(ids)
+    return {"ok": True, "ids": id_list, "titles": sorted(titles), "count": len(id_list)}
+
+
+def _chunked(seq, size: int = 900):
+    for start in range(0, len(seq), size):
+        yield seq[start : start + size]
+
+
+def _escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _resolve_chat_row(con, cid: str, *, allow_tail_like: bool = False):
+    candidates = [cid]
+    if not any(cid.startswith(p) for p in ("gemini-", "claude-", "chatgpt-", "notebooklm-")):
+        candidates.extend([f"gemini-{cid}", f"claude-{cid}", f"chatgpt-{cid}"])
+    for cand in candidates:
+        try:
+            row = con.execute(
+                "SELECT id, served_files_json FROM chats WHERE id=?", (cand,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            row = con.execute("SELECT id FROM chats WHERE id=?", (cand,)).fetchone()
+        if row:
+            return row
+    if allow_tail_like:
+        raw_tail = cid.split("-", 1)[-1] if "-" in cid else cid
+        if len(raw_tail) >= 6:
+            esc_tail = _escape_like(raw_tail)
+            try:
+                return con.execute(
+                    "SELECT id, served_files_json FROM chats WHERE url LIKE ? ESCAPE '\\' ORDER BY updated DESC LIMIT 1",
+                    (f"%{esc_tail}%",),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                logger.debug("_resolve_chat_row tail lookup failed for %s: %s", cid, exc)
+    return None
+
+
+def _normalize_served_files(items: list, *, seen: set[str] | None = None) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen_set = seen if seen is not None else set()
+    for sf in items:
+        fn = str(sf.get("filename") if isinstance(sf, dict) else sf).strip()
+        ft = str(sf.get("type") if isinstance(sf, dict) else "").strip()
+        if fn and fn.lower() not in seen_set:
+            seen_set.add(fn.lower())
+            out.append({"filename": fn, "type": ft})
+    return out
+
+
+def _attach_chat_artifacts_summary(con, items: list[dict]) -> None:
+    """Attach lightweight served_files and canvas_titles summaries to chat result items."""
+    if not items:
+        return
+    cids = []
+    seen = set()
+    for it in items:
+        cid = str(it.get("chat_id") or it.get("id") or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            cids.append(cid)
+    if not cids:
+        return
+    sf_map: dict[str, list[dict]] = {}
+    for batch in _chunked(cids, 900):
+        ph = ",".join("?" for _ in batch)
+        try:
+            for r in con.execute(f"SELECT id, served_files_json FROM chats WHERE id IN ({ph})", tuple(batch)):
+                rid, raw = r[0], r[1]
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, list) and parsed:
+                            sf_map[rid] = parsed
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        logger.warning("Corrupt served_files_json for chat %s: %s", rid, exc)
+        except sqlite3.Error as exc:
+            logger.debug("served_files_json batch lookup skipped: %s", exc)
+    cv_map: dict[str, list[str]] = {}
+    for batch in _chunked(cids, 900):
+        ph = ",".join("?" for _ in batch)
+        try:
+            for r in con.execute(
+                f"SELECT chat_id, title FROM canvases WHERE chat_id IN ({ph}) ORDER BY updated DESC",
+                tuple(batch),
+            ):
+                rcid, rtitle = r[0], (r[1] or "Untitled")
+                lst = cv_map.setdefault(rcid, [])
+                if rtitle not in lst:
+                    lst.append(rtitle)
+        except sqlite3.Error as exc:
+            logger.debug("canvases batch lookup skipped: %s", exc)
+    for it in items:
+        cid = str(it.get("chat_id") or it.get("id") or "").strip()
+        if cid in sf_map and "served_files" not in it:
+            it["served_files"] = sf_map[cid]
+        if cid in cv_map and "canvas_titles" not in it:
+            it["canvas_titles"] = cv_map[cid]
+
+
+@app.get("/api/chat/{cid}/artifacts")
+def chat_artifacts(cid: str, con=Depends(get_con)):
+    """Return remembered served_files and canvases for a chat."""
+    row = _resolve_chat_row(con, cid, allow_tail_like=True)
+    if not row:
+        return {"ok": True, "chat_id": cid, "served_files": [], "canvases": []}
+    real_id = row["id"]
+    served_files = []
+    try:
+        raw_sf = row["served_files_json"] if "served_files_json" in row.keys() else None
+        if raw_sf:
+            served_files = json.loads(raw_sf) or []
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.warning("Corrupt served_files_json for chat %s: %s", real_id, exc)
+        served_files = []
+    canvases = [
+        dict(r)
+        for r in con.execute(
+            "SELECT id, title, type, updated, LENGTH(COALESCE(content,'')) AS char_len FROM canvases WHERE chat_id=? ORDER BY updated DESC",
+            (real_id,),
+        )
+    ]
+    return {"ok": True, "chat_id": real_id, "served_files": served_files, "canvases": canvases}
+
+
+@app.post("/api/chat/{cid}/served-files")
+def save_chat_served_files(cid: str, body: dict = Body(...), con=Depends(get_con)):
+    """Merge and persist served_files metadata directly on a chat row."""
+    files = (body or {}).get("served_files") or []
+    if not isinstance(files, list):
+        raise HTTPException(400, detail="served_files must be a list")
+    row = _resolve_chat_row(con, cid, allow_tail_like=False)
+    if not row:
+        return {"ok": False, "saved": 0}
+    real_id = row["id"]
+    seen: set[str] = set()
+    merged: list[dict[str, str]] = []
+    raw_sf = row["served_files_json"] if "served_files_json" in row.keys() else None
+    if raw_sf:
+        try:
+            prev = json.loads(raw_sf)
+            if not isinstance(prev, list):
+                raise TypeError("served_files_json is not a JSON list")
+            merged.extend(_normalize_served_files(prev, seen=seen))
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Corrupt served_files_json on chat %s; refusing to overwrite: %s", real_id, exc)
+            raise HTTPException(status_code=409, detail="Existing served_files_json is corrupt; refusing to overwrite")
+    merged.extend(_normalize_served_files(files, seen=seen))
+    payload_json = json.dumps(merged)
+    for _attempt, _delay in enumerate((0.2, 0.5, 1.0, 2.0, 3.0, 0.0)):
+        try:
+            con.execute("UPDATE chats SET served_files_json=? WHERE id=?", (payload_json, real_id))
+            con.commit()
+            break
+        except sqlite3.OperationalError as _lock_err:
+            if ("locked" in str(_lock_err).lower() or "busy" in str(_lock_err).lower()) and _delay > 0:
+                time.sleep(_delay)
+                continue
+            raise
+    return {"ok": True, "chat_id": real_id, "served_files": merged, "saved": len(merged)}
+
+
+@app.get("/api/chat/is-censored")
+def check_is_censored(chat_id: Optional[str] = None, url: Optional[str] = None, con=Depends(get_con)):
+    """Check if a chat or URL is currently censored."""
+    return {"censored": is_chat_censored(con, chat_id=chat_id or "", url=url or "")}
+
+
+@app.get("/api/chat/{cid}")
+def chat(cid: str, con=Depends(get_con)):
+    try:
+        c = con.execute("SELECT id, title, source, started, updated, topic_id, url, served_files_json FROM chats WHERE id=?", (cid,)).fetchone()
+    except sqlite3.OperationalError:
+        c = con.execute("SELECT id, title, source, started, updated, topic_id, url FROM chats WHERE id=?", (cid,)).fetchone()
+    if not c:
+        sp = get_scribe_db_path()
+        if sp.exists() and sp != DB_PATH:
+            s_con = connect_scribe(init=False)
+            try:
+                try:
+                    sc = s_con.execute("SELECT id, title, source, started, updated, topic_id, url, served_files_json FROM chats WHERE id=?", (cid,)).fetchone()
+                except sqlite3.OperationalError:
+                    sc = s_con.execute("SELECT id, title, source, started, updated, topic_id, url FROM chats WHERE id=?", (cid,)).fetchone()
+                if sc:
+                    return chat(cid, con=s_con)
+            finally:
+                s_con.close()
+        raise HTTPException(404)
+    served_files = []
+    try:
+        raw_sf = c["served_files_json"] if "served_files_json" in c.keys() else None
+        if raw_sf:
+            served_files = json.loads(raw_sf) or []
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.warning("Corrupt served_files_json for chat %s: %s", cid, exc)
+        served_files = []
+    msgs = [
+        {**dict(r), "text": decompress_text(r["text"])}
+        for r in con.execute("SELECT idx, role, ts, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,))
+    ]
+    canvases = [
+        dict(r)
+        for r in con.execute(
+            "SELECT id, title, type, file_path, updated, content FROM canvases WHERE chat_id=? ORDER BY updated DESC",
+            (cid,),
+        )
+    ]
+    notebook_sources = [
+        dict(r)
+        for r in con.execute(
+            """SELECT s.*, cv.title AS matched_canvas_title, c2.title AS matched_chat_title
+               FROM notebook_sources s
+               LEFT JOIN canvases cv ON cv.id = s.matched_canvas_id
+               LEFT JOIN chats c2 ON c2.id = s.matched_chat_id
+               WHERE s.notebook_id=? ORDER BY s.is_checked DESC, s.match_score DESC, s.title ASC""",
+            (cid,),
+        )
+    ]
+    notebook_studio_items = []
+    for r in con.execute(
+        "SELECT * FROM notebook_studio_items WHERE notebook_id=? ORDER BY updated DESC, title ASC",
+        (cid,),
+    ):
+        d = dict(r)
+        try:
+            d["correlated_sources"] = json.loads(d.pop("correlated_sources_json", "[]") or "[]")
+        except (json.JSONDecodeError, TypeError):
+            d["correlated_sources"] = []
+        notebook_studio_items.append(d)
+
+    # Reverse correlation: which NotebookLM notebooks/sources/studio items reference this chat or its canvases
+    canvas_ids = [cv["id"] for cv in canvases]
+    used_in_notebooks = []
+    if c["source"] != "notebooklm":
+        nb_clauses = ["s.matched_chat_id = ?"]
+        nb_params = [cid]
+        for batch in _chunked(canvas_ids, 900):
+            ph = ",".join("?" for _ in batch)
+            nb_clauses.append(f"s.matched_canvas_id IN ({ph})")
+            nb_params.extend(batch)
+        nb_rows = con.execute(
+            f"""SELECT s.id AS source_id, s.notebook_id, s.title AS source_title, s.match_score,
+                       s.matched_canvas_id, nb.title AS notebook_title
+                FROM notebook_sources s
+                JOIN chats nb ON nb.id = s.notebook_id
+                WHERE {' OR '.join(nb_clauses)}
+                ORDER BY s.match_score DESC""",
+            tuple(nb_params),
+        ).fetchall()
+        nb_ids = list(dict.fromkeys(nr["notebook_id"] for nr in nb_rows if nr["notebook_id"]))
+        studio_by_nb: dict[str, list[tuple[dict, set[str]]]] = {}
+        for batch in _chunked(nb_ids, 900):
+            ph = ",".join("?" for _ in batch)
+            for st in con.execute(
+                f"SELECT id, notebook_id, title, media_type, duration, correlated_sources_json FROM notebook_studio_items WHERE notebook_id IN ({ph})",
+                tuple(batch),
+            ):
+                corr_ids: set[str] = set()
+                raw_corr = st["correlated_sources_json"]
+                if raw_corr:
+                    try:
+                        parsed_corr = json.loads(raw_corr)
+                        if isinstance(parsed_corr, list):
+                            for item in parsed_corr:
+                                if isinstance(item, dict):
+                                    sid = item.get("id") or item.get("source_id")
+                                    if sid is not None:
+                                        corr_ids.add(str(sid))
+                                elif item is not None:
+                                    corr_ids.add(str(item))
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        logger.warning("Corrupt correlated_sources_json in studio item %s: %s", st["id"], exc)
+                st_info = {"id": st["id"], "title": st["title"], "media_type": st["media_type"], "duration": st["duration"]}
+                studio_by_nb.setdefault(st["notebook_id"], []).append((st_info, corr_ids))
+        for nr in nb_rows:
+            nd = dict(nr)
+            src_id_str = str(nr["source_id"])
+            nd["studio_items"] = [
+                st_info
+                for st_info, corr_ids in studio_by_nb.get(nr["notebook_id"], ())
+                if src_id_str in corr_ids
+            ]
+            used_in_notebooks.append(nd)
+
+    c_dict = {k: v for k, v in dict(c).items() if k != "served_files_json"}
+    return {
+        **c_dict,
+        "messages": msgs,
+        "canvases": canvases,
+        "served_files": served_files,
+        "notebook_sources": notebook_sources,
+        "notebook_studio_items": notebook_studio_items,
+        "used_in_notebooks": used_in_notebooks,
+    }
+
+
+@app.get("/api/chat/{chat_id}/details")
+def api_chat_details(
+    chat_id: str,
+    include_related_sessions: bool = True,
+    related_limit: str | int | None = 4,
+    token_budget: str | int | None = 3500,
+    workspace: str | None = None,
+):
+    """Return structured Expanded Chat Details for the main Dashboard."""
+    clean_chat_id = (chat_id or "").strip()
+    if not clean_chat_id:
+        raise HTTPException(status_code=400, detail="chat_id is required")
+    clean_related_limit = _parse_int(related_limit, 4, min_val=0, max_val=20, name="related_limit")
+    clean_budget = _parse_int(token_budget, 3500, min_val=256, max_val=32000, name="token_budget")
+    clean_workspace = (workspace or "").strip() or None
+    if clean_workspace and clean_workspace.lower() == "all":
+        clean_workspace = None
+
+    from .chat_continuation import ChatContinuationEngine
+    con = connect()
+    try:
+        if not _resolve_chat_row(con, clean_chat_id, allow_tail_like=False):
+            sp = get_scribe_db_path()
+            if sp.exists() and sp != DB_PATH:
+                s_con = connect_scribe(init=False)
+                if _resolve_chat_row(s_con, clean_chat_id, allow_tail_like=False):
+                    con.close()
+                    con = s_con
+                else:
+                    s_con.close()
+                    raise HTTPException(status_code=404, detail=f"Chat not found: {clean_chat_id}")
+            else:
+                raise HTTPException(status_code=404, detail=f"Chat not found: {clean_chat_id}")
+        res = ChatContinuationEngine(con).continue_chat(
+            chat_name=clean_chat_id,
+            include_related_sessions=bool(include_related_sessions),
+            related_limit=clean_related_limit,
+            token_budget=clean_budget,
+            workspace=clean_workspace,
+        )
+        if not isinstance(res, dict) or not res.get("found"):
+            raise HTTPException(
+                status_code=404,
+                detail=(res.get("error") if isinstance(res, dict) else None) or f"Chat '{clean_chat_id}' not found",
+            )
+        chat_meta = res.get("chat") or {}
+        reflection = res.get("cross_session_reflection")
+        if not isinstance(reflection, dict):
+            reflection = {"related_sessions": [], "memory_notes": []}
+        return {
+            "ok": True,
+            "chat_id": str(chat_meta.get("chat_id") or clean_chat_id),
+            "chat": chat_meta,
+            "original_goal": res.get("original_goal") or "",
+            "locked_decisions": list(res.get("locked_decisions") or []),
+            "open_loops": list(res.get("open_loops") or []),
+            "linked_canvases": list(res.get("linked_canvases") or []),
+            "cross_session_reflection": reflection,
+            "estimated_tokens": int(res.get("estimated_tokens") or 0),
+            "continuation_brief": str(res.get("continuation_brief") or ""),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("api_chat_details failed for %s: %s", clean_chat_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to load chat details")
+    finally:
+        con.close()
+
+
+@app.post("/api/notebook/{cid}/correlate")
+def api_correlate_notebook(cid: str, con=Depends(get_con)):
+    from .ingest import correlate_notebook_data
+    res = correlate_notebook_data(con, cid)
+    con.commit()
+    _bump_rev()
+    return {"ok": True, **res}
+
+
+@app.get("/api/notebook/{cid}/suggestions")
+def api_notebook_suggestions(
+    cid: str,
+    limit: int = 15,
+    include_canvases: bool = True,
+    include_chats: bool = True,
+    con=Depends(get_con),
+):
+    from .notebook_suggester import suggest_notebook_sources
+    res = suggest_notebook_sources(
+        con,
+        notebook_id=cid,
+        limit=max(1, min(int(limit), 50)),
+        include_canvases=include_canvases,
+        include_chats=include_chats,
+        rev=STATUS.get("rev", 1),
+    )
+    if not res.get("ok"):
+        raise HTTPException(404, detail=res.get("error", "Notebook not found"))
+    return res
+
+
+@app.get("/api/export/chat/{cid}")
+def export_single_chat(cid: str, format: str = "markdown", con=Depends(get_con)):
+    """Export a single conversation in Markdown, HTML, JSON, TXT, or ZIP format."""
+    c = fetch_full_chat(con, cid)
+    if not c:
+        raise HTTPException(404, detail="Chat not found")
+
+    fmt = format.lower()
+    base_name = sanitize_filename(c.get("title") or c["id"], max_len=60)
+
+    if fmt in ("md", "markdown"):
+        content = chat_to_markdown(c)
+        return Response(
+            content=content,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": _content_disposition(f"{base_name}.md")}
+        )
+    elif fmt == "html":
+        content = chat_to_html(c)
+        return Response(
+            content=content,
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": _content_disposition(f"{base_name}.html")}
+        )
+    elif fmt == "json":
+        content = json.dumps(c, ensure_ascii=False, indent=2)
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": _content_disposition(f"{base_name}.json")}
+        )
+    elif fmt in ("txt", "text"):
+        content = chat_to_txt(c)
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": _content_disposition(f"{base_name}.txt")}
+        )
+    elif fmt == "zip":
+        zip_bytes = export_chats_to_zip([c], format_type="markdown", group_by_topic=False)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": _content_disposition(f"{base_name}.zip")}
+        )
+    else:
+        raise HTTPException(400, detail=f"Unsupported format: {format}")
+
+
+@app.get("/api/export/all")
+def export_all(
+    format: str = "zip",
+    group_by: str = "topic",
+    ids: Optional[str] = None,
+    con=Depends(get_con)
+):
+    """Export all conversations (or comma-separated list of IDs) as ZIP or JSON bundle."""
+    chat_ids = [i.strip() for i in ids.split(",") if i.strip()] if ids else None
+    chats = fetch_all_chats(con, chat_ids=chat_ids)
+    if not chats:
+        raise HTTPException(404, detail="No chats found to export")
+
+    fmt = format.lower()
+    now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    group_topic = (group_by.lower() != "flat")
+
+    if fmt == "zip":
+        zip_bytes = export_chats_to_zip(chats, format_type="markdown", group_by_topic=group_topic)
+        prefix = "chat_context_selected" if chat_ids else "chat_context_all_chats"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{prefix}_{now_str}.zip"'}
+        )
+    elif fmt == "json":
+        content = json.dumps(chats, ensure_ascii=False, indent=2)
+        prefix = "chat_context_selected" if chat_ids else "chat_context_all_chats"
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{prefix}_{now_str}.json"'}
+        )
+    else:
+        raise HTTPException(400, detail=f"Bulk export only supports 'zip' or 'json' (got {format})")
+
+
+@app.post("/api/export/selected")
+def export_selected(body: dict = Body(...), con=Depends(get_con)):
+    """Export an array of selected chat IDs as a ZIP or JSON bundle."""
+    raw_ids = body.get("ids")
+    if not isinstance(raw_ids, list):
+        raise HTTPException(400, detail="ids must be a non-empty list of chat IDs")
+    ids = [str(i).strip() for i in raw_ids if i is not None and str(i).strip()]
+    if not ids:
+        raise HTTPException(400, detail="No chat IDs provided")
+    chats = fetch_all_chats(con, chat_ids=ids)
+    if not chats:
+        raise HTTPException(404, detail="No matching chats found")
+
+    fmt = str(body.get("format") or "zip").lower()
+    group_topic = str(body.get("group_by") or "topic").lower() != "flat"
+    now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if fmt == "zip":
+        zip_bytes = export_chats_to_zip(chats, format_type="markdown", group_by_topic=group_topic)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="chat_context_selected_{now_str}.zip"'}
+        )
+    elif fmt == "json":
+        content = json.dumps(chats, ensure_ascii=False, indent=2)
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="chat_context_selected_{now_str}.json"'}
+        )
+    else:
+        raise HTTPException(400, detail=f"Unsupported format: {fmt}")
+
+
+@app.post("/api/export/sync-git")
+def api_sync_chats_git():
+    """Trigger on-demand export and push of all chats to Git."""
+    from .export import sync_chats_to_git
+    res = sync_chats_to_git()
+    if not res.get("ok"):
+        raise HTTPException(status_code=500, detail=res.get("message"))
+    return res
+
+
+@app.post("/api/export/sync-gdrive")
+def api_sync_chats_gdrive():
+    """Trigger on-demand export and sync of all chats to Google Drive via rclone."""
+    from .export import sync_chats_to_gdrive
+    res = sync_chats_to_gdrive()
+    if not res.get("ok"):
+        raise HTTPException(status_code=500, detail=res.get("message"))
+    return res
+
+
+@app.post("/api/chat/censor")
+def censor_chat(body: dict = Body(...), con=Depends(get_con)):
+    """Censors a chat: deletes it completely from database & canvases, and blacklists it from future ingestion."""
+    chat_id = str(body.get("chat_id") or "").strip()
+    raw_url = str(body.get("url") or "").strip()
+    canon_id, norm_url, convo_id = canonicalize_chat_ref(chat_id, raw_url)
+    url = norm_url or raw_url
+    chat_id = chat_id or canon_id
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    # If chat_id not provided, try resolving from url or convo_id
+    if not chat_id and url:
+        row = con.execute("SELECT id FROM chats WHERE url=?", (url,)).fetchone()
+        if row:
+            chat_id = row["id"]
+    if not chat_id and convo_id:
+        esc_convo = _escape_like(convo_id)
+        row = con.execute(
+            "SELECT id FROM chats WHERE url LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'",
+            (f"%{esc_convo}%", f"%{esc_convo}"),
+        ).fetchone()
+        if row:
+            chat_id = row["id"]
+
+    if not chat_id and not url:
+        raise HTTPException(400, detail="Must provide chat_id or url to censor")
+
+    # 1. Fetch canvas file paths to delete physical markdown files (only within app/canvases root)
+    if chat_id:
+        safe_roots = (CANVASES_DIR.resolve(), ROOT.resolve())
+        canvas_rows = con.execute("SELECT file_path FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()
+        for cr in canvas_rows:
+            fp = cr["file_path"]
+            if fp:
+                try:
+                    p = Path(fp).resolve()
+                    if not any(p.is_relative_to(base) for base in safe_roots):
+                        continue
+                    if p.is_file():
+                        p.unlink()
+                    meta_p = p.with_name(p.stem + ".meta.json")
+                    if meta_p.is_file():
+                        meta_p.unlink()
+                except OSError as exc:
+                    logger.warning("Failed to unlink canvas file %s during censor: %s", fp, exc)
+
+        # 2. Delete all records from database tables
+        con.execute("DELETE FROM canvases WHERE chat_id=?", (chat_id,))
+        con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+        con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
+        con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+
+    # 3. Add to censored_chats blacklist
+    resolved_id = chat_id or f"censored-{hashlib.sha1(url.encode()).hexdigest()[:16]}"
+    con.execute(
+        """INSERT INTO censored_chats(chat_id, url, created_at)
+           VALUES(?,?,?)
+           ON CONFLICT(chat_id) DO UPDATE SET url=COALESCE(excluded.url, censored_chats.url)""",
+        (resolved_id, url, now_iso)
+    )
+    con.commit()
+    _bump_rev()
+    return {"ok": True, "chat_id": resolved_id, "censored": True}
+
+
+
+def _ensure_scribe_table(con):
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scribe_entries (
+            id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            site TEXT,
+            url TEXT,
+            title TEXT,
+            text TEXT,
+            status TEXT DEFAULT 'draft',
+            updated TEXT
+        )
+        """
+    )
+
+
+def _sync_scribe_chat(con, chat_id: str, site: str, url: str, page_title: str, workspace: str = "default"):
+    rows = con.execute(
+        "SELECT id, site, url, title, text, status, updated FROM scribe_entries WHERE chat_id=? ORDER BY updated ASC",
+        (chat_id,),
+    ).fetchall()
+    if not rows:
+        try:
+            from .index_guard import IndexProvenanceGuard
+            IndexProvenanceGuard(con).atomic_replace_chat_chunks(chat_id, [])
+        except Exception:
+            con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
+        con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+        con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+        con.commit()
+        return {"ok": True, "deleted": True, "chat_id": chat_id}
+
+    msgs = []
+    best_title = page_title or url or site or "Web Note"
+    for r in rows:
+        if r["title"]:
+            best_title = r["title"]
+        st = (r["status"] or "draft").lower()
+        tag = "Posted" if st == "posted" else "Draft"
+        ts = (r["updated"] or "")[:19].replace("T", " ")
+        msgs.append({
+            "role": "user",
+            "text": f"[{tag} on {r['site'] or site} — {ts}]\n{r['text'] or ''}",
+            "ts": r["updated"] or "",
+        })
+
+    clean_title = f"[{site or 'web'}] {best_title}" if site and not best_title.lower().startswith(f"[{site.lower()}]") else best_title
+    payload = {
+        "id": chat_id,
+        "source": "scribe",
+        "title": clean_title[:180],
+        "url": url,
+        "workspace": workspace or "default",
+        "messages": msgs,
+        "is_manual": False,
+    }
+    ok, cid = ingest_payload(con, payload)
+    try:
+        from .embed import chunk_messages_with_spans
+        from .index_guard import IndexProvenanceGuard
+        spans = chunk_messages_with_spans([(m["role"], m["text"]) for m in msgs], chat_title=clean_title[:180])
+        chunk_rows = [(i, sp[0], None) for i, sp in enumerate(spans)]
+        IndexProvenanceGuard(con).atomic_replace_chat_chunks(cid, chunk_rows)
+    except Exception:
+        pass
+    con.commit()
+    return {"ok": ok, "chat_id": cid, "entries": len(rows)}
+
+
+_DEFAULT_SCRIBE_SETTINGS = {
+    "enabled": False,
+    "captureMode": "all",
+    "minChars": 30,
+    "ignoredDomains": ["mail.google.com", "docs.google.com"],
+    "updatedAt": 0,
+}
+_scribe_settings_lock = threading.Lock()
+
+
+class ScribeSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: Optional[bool] = None
+    captureMode: Optional[Literal["all", "posted"]] = None
+    minChars: Optional[int] = None
+    ignoredDomains: Optional[Union[list[str], str]] = None
+    updatedAt: Optional[int] = None
+
+
+def _load_scribe_settings_unlocked() -> dict:
+    p_cfg = DB_PATH.parent / "scribe_settings.json"
+    out = dict(_DEFAULT_SCRIBE_SETTINGS)
+    if p_cfg.exists():
+        try:
+            loaded = json.loads(p_cfg.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                out.update({k: v for k, v in loaded.items() if k in _DEFAULT_SCRIBE_SETTINGS})
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Failed to load scribe_settings.json: %s", exc)
+    return out
+
+
+def _load_scribe_settings() -> dict:
+    with _scribe_settings_lock:
+        return _load_scribe_settings_unlocked()
+
+
+def _save_scribe_settings(patch: dict) -> dict:
+    with _scribe_settings_lock:
+        cur = _load_scribe_settings_unlocked()
+        if "enabled" in patch and patch["enabled"] is not None:
+            cur["enabled"] = bool(patch["enabled"])
+        if "captureMode" in patch and patch["captureMode"] is not None:
+            cur["captureMode"] = str(patch["captureMode"])
+        if "minChars" in patch and patch["minChars"] is not None:
+            cur["minChars"] = max(10, min(500, int(patch["minChars"])))
+        if "ignoredDomains" in patch and patch["ignoredDomains"] is not None:
+            raw_doms = patch["ignoredDomains"]
+            if isinstance(raw_doms, str):
+                cur["ignoredDomains"] = [x.strip().lower() for x in raw_doms.split(",") if x.strip()]
+            elif isinstance(raw_doms, list):
+                cur["ignoredDomains"] = [str(x).strip().lower() for x in raw_doms if str(x).strip()]
+        if "updatedAt" in patch and patch["updatedAt"] is not None:
+            cur["updatedAt"] = int(patch["updatedAt"])
+        else:
+            cur["updatedAt"] = int(time.time() * 1000)
+        p_cfg = DB_PATH.parent / "scribe_settings.json"
+        p_cfg.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(p_cfg.parent), prefix=".scribe_settings_", suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(cur, indent=2))
+            os.replace(tmp_name, str(p_cfg))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return cur
+
+
+@app.get("/api/scribe/settings")
+def api_get_scribe_settings(con=Depends(get_scribe_con)):
+    cnt = 0
+    try:
+        cnt = int(con.execute("SELECT COUNT(*) FROM scribe_entries").fetchone()[0] or 0)
+    except sqlite3.OperationalError:
+        cnt = 0
+    return {"ok": True, "settings": _load_scribe_settings(), "entries_count": cnt}
+
+
+@app.post("/api/scribe/settings")
+def api_save_scribe_settings(body: Union[ScribeSettingsPatch, dict] = Body(default_factory=ScribeSettingsPatch)):
+    if isinstance(body, dict):
+        validated = ScribeSettingsPatch.model_validate(body)
+        patch = validated.model_dump(exclude_unset=True)
+    else:
+        patch = body.model_dump(exclude_unset=True)
+    saved = _save_scribe_settings(patch)
+    return {"ok": True, "settings": saved}
+
+
+@app.post("/api/scribe/ingest")
+def api_scribe_ingest(body: dict = Body(default={}), con=Depends(get_scribe_con)):
+    _ensure_scribe_table(con)
+    entry_id = str(body.get("id") or "").strip()
+    text = str(body.get("text") or "").strip()
+    url = str(body.get("url") or "").strip()
+    site = str(body.get("site") or "").strip().lower()
+    if not entry_id or not text:
+        raise HTTPException(400, "Missing id or text")
+    norm_url = url.split("#")[0].strip() or f"https://{site or 'web'}/{entry_id}"
+    chat_id = f"scribe:{hashlib.sha1(norm_url.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    title = str(body.get("context_title") or body.get("page_title") or norm_url).strip()[:180]
+    status = str(body.get("status") or "draft").strip().lower()
+    if status not in ("draft", "posted"):
+        status = "draft"
+    updated = str(body.get("posted_at") or body.get("updated_at") or datetime.datetime.now(datetime.timezone.utc).isoformat())
+    try:
+        con.execute(
+            """
+            INSERT INTO scribe_entries(id, chat_id, site, url, title, text, status, updated)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+                chat_id=excluded.chat_id,
+                site=excluded.site,
+                url=excluded.url,
+                title=excluded.title,
+                text=excluded.text,
+                status=excluded.status,
+                updated=excluded.updated
+            """,
+            (entry_id, chat_id, site, norm_url, title, text, status, updated),
+        )
+        res = _sync_scribe_chat(con, chat_id, site, norm_url, title, workspace=str(body.get("workspace") or "default"))
+    except Exception:
+        con.rollback()
+        raise
+    return {"ok": True, "id": entry_id, **res}
+
+
+@app.get("/api/scribe/entries")
+def api_scribe_entries(
+    q: str = "",
+    site: str = "",
+    status: str = "",
+    limit: int = 200,
+    offset: int = 0,
+    con=Depends(get_scribe_con),
+):
+    """List and search Auto-Scribe entries from the single scribe.sqlite database."""
+    _ensure_scribe_table(con)
+    limit = max(1, min(500, int(limit)))
+    offset = max(0, int(offset))
+    where = []
+    params: list = []
+    if site and site.lower() != "all":
+        where.append("LOWER(COALESCE(site, '')) = ?")
+        params.append(site.strip().lower())
+    if status and status.lower() != "all":
+        where.append("LOWER(COALESCE(status, '')) = ?")
+        params.append(status.strip().lower())
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        where.append("(title LIKE ? OR text LIKE ? OR url LIKE ? OR site LIKE ?)")
+        params.extend([like, like, like, like])
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    total = int(con.execute(f"SELECT COUNT(*) FROM scribe_entries {where_sql}", params).fetchone()[0] or 0)
+    rows = con.execute(
+        f"""
+        SELECT id, chat_id, site, url, title, text, status, updated
+        FROM scribe_entries
+        {where_sql}
+        ORDER BY COALESCE(updated, '') DESC
+        LIMIT ? OFFSET ?
+        """,
+        params + [limit, offset],
+    ).fetchall()
+    sites_rows = con.execute(
+        "SELECT LOWER(COALESCE(site, 'web')), COUNT(*) FROM scribe_entries GROUP BY 1 ORDER BY 2 DESC"
+    ).fetchall()
+    return {
+        "ok": True,
+        "total": total,
+        "sites": [{"site": r[0], "count": int(r[1])} for r in sites_rows if r[0]],
+        "entries": [
+            {
+                "id": str(r["id"] or ""),
+                "chat_id": str(r["chat_id"] or ""),
+                "site": str(r["site"] or "web"),
+                "url": str(r["url"] or ""),
+                "title": str(r["title"] or r["url"] or r["id"] or "Untitled Note"),
+                "text": str(r["text"] or ""),
+                "status": str(r["status"] or "draft"),
+                "updated": str(r["updated"] or ""),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/scribe/delete")
+def api_scribe_delete(body: dict = Body(default={}), con=Depends(get_scribe_con)):
+    _ensure_scribe_table(con)
+    entry_id = str(body.get("id") or "").strip()
+    if not entry_id:
+        return {"ok": False}
+    row = con.execute("SELECT chat_id, site, url, title FROM scribe_entries WHERE id=?", (entry_id,)).fetchone()
+    if not row:
+        return {"ok": True, "deleted": False}
+    try:
+        con.execute("DELETE FROM scribe_entries WHERE id=?", (entry_id,))
+        return _sync_scribe_chat(con, row["chat_id"], row["site"] or "", row["url"] or "", row["title"] or "")
+    except Exception:
+        con.rollback()
+        raise
+
+
+@app.post("/api/canvases/remediate")
+def api_remediate_canvases(con=Depends(get_con)):
+    from .ingest import remediate_legacy_canvas_extensions
+    from .arm_organize import hydrate_gdrive_stubs
+    res = remediate_legacy_canvas_extensions(con)
+    hyd = hydrate_gdrive_stubs(con, ROOT, limit=50)
+    res["gdrive_hydration"] = hyd
+    if res.get("remediated") or hyd.get("hydrated"):
+        _bump_rev()
+    return res
+
+
+@app.post("/api/canvases/hydrate-gdrive")
+def api_hydrate_gdrive_canvases(payload: dict = Body(default={}), con=Depends(get_con)):
+    from .arm_organize import hydrate_gdrive_stubs
+    limit = int((payload or {}).get("limit") or 50)
+    canvas_id = str((payload or {}).get("canvas_id") or "").strip()
+    res = hydrate_gdrive_stubs(con, ROOT, limit=limit, canvas_id=canvas_id)
+    if res.get("hydrated"):
+        _bump_rev()
+    return res
+
+
+@app.get("/api/sync/gdrive/accounts")
+def api_list_gdrive_accounts():
+    from .arm_organize import list_rclone_gdrive_remotes
+    remotes = list_rclone_gdrive_remotes()
+    return {"ok": True, "remotes": remotes, "count": len(remotes)}
+
+
+@app.post("/api/sync/gdrive/add-account")
+def api_add_gdrive_account(payload: dict = Body(default={})):
+    import re as _re
+    import subprocess as _sp
+    import sys as _sys
+    from .arm_organize import list_rclone_gdrive_remotes
+    from .sync_setup_helper import resolve_tool
+
+    rclone_bin = resolve_tool("rclone")
+    if not rclone_bin:
+        return {"ok": False, "detail": "rclone is not installed. Run Setup -> Cloud Sync first to install rclone."}
+
+    existing = list_rclone_gdrive_remotes()
+    raw_name = str((payload or {}).get("remote_name") or "").strip().rstrip(":")
+    if not raw_name:
+        idx = 2
+        while f"drive{idx}" in existing:
+            idx += 1
+        remote_name = f"drive{idx}"
+    else:
+        remote_name = _re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_")[:40]
+        if not remote_name:
+            raise HTTPException(400, detail="Invalid remote_name")
+
+    # Launch `rclone config create <remote_name> drive` asynchronously so browser OAuth sign-in opens cleanly
+    def _launch_oauth():
+        try:
+            kwargs = {"stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL}
+            if _sys.platform == "win32":
+                kwargs["creationflags"] = getattr(_sp, "CREATE_NO_WINDOW", 0)
+            _sp.Popen([rclone_bin, "config", "create", remote_name, "drive"], **kwargs)
+        except Exception:
+            pass
+
+    threading.Thread(target=_launch_oauth, daemon=True).start()
+    return {
+        "ok": True,
+        "remote_name": remote_name,
+        "existing_remotes": existing,
+        "message": (
+            f"Launched browser OAuth sign-in for new Google Drive remote '{remote_name}'. "
+            "Complete the Google sign-in in your browser, then click 'Hydrate Drive Stub Canvases'."
+        ),
+    }
+
+
+@app.get("/api/canvas/{canvas_id}")
+def canvas_detail(canvas_id: str, con=Depends(get_con)):
+    row = con.execute(
+        """
+        SELECT cv.id, cv.chat_id, cv.title, cv.content, cv.type, cv.file_path, cv.updated,
+               c.title AS chat_title, c.url AS chat_url, c.source AS chat_source
+        FROM canvases cv
+        LEFT JOIN chats c ON cv.chat_id = c.id
+        WHERE cv.id=?
+        """,
+        (canvas_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return dict(row)
+
+
+@app.get("/api/canvas/{canvas_id}/outline")
+def api_canvas_outline(canvas_id: str, con=Depends(get_con)):
+    from .canvas_tree import get_canvas_outline
+    res = get_canvas_outline(con, canvas_id=canvas_id)
+    if res.get("error"):
+        raise HTTPException(404, res["error"])
+    return res
+
+
+@app.get("/api/canvas/{canvas_id}/node/{node_id}")
+def api_canvas_node(canvas_id: str, node_id: str, con=Depends(get_con)):
+    from .canvas_tree import get_canvas_node
+    res = get_canvas_node(con, canvas_id=canvas_id, node_id=node_id)
+    if res.get("error"):
+        raise HTTPException(404, res["error"])
+    return res
+
+
+@app.post("/api/canvas/{canvas_id}/patch-node")
+def api_canvas_patch_node(canvas_id: str, body: dict = Body(default={}), con=Depends(get_con)):
+    from .canvas_tree import patch_canvas_node
+    b = body or {}
+    res = patch_canvas_node(
+        con,
+        canvas_id=canvas_id,
+        node_id=str(b.get("node_id") or ""),
+        node_title=str(b.get("node_title") or ""),
+        new_content=str(b.get("new_content") or ""),
+        mode=str(b.get("mode") or "replace"),
+        expected_hash=str(b.get("expected_hash") or ""),
+        start_line=int(b.get("start_line") or 0),
+        end_line=int(b.get("end_line") or 0),
+        push_live=bool(b.get("push_live", True)),
+    )
+    if res.get("error"):
+        raise HTTPException(409 if "Hash mismatch" in str(res["error"]) else 404, res["error"])
+    _bump_rev()
+    return res
+
+
+@app.get("/api/canvas-patches/pending")
+def api_canvas_patches_pending(since_seq: int = 0, limit: int = 20, con=Depends(get_con)):
+    """Lightweight poll endpoint for the Chrome extension CanvasPatchBridge to receive surgical MCP patches."""
+    from .canvas_tree import list_pending_canvas_patches
+    return list_pending_canvas_patches(con, since_seq=since_seq, limit=limit)
+
+
+_GENERIC_REL_STOPWORDS: frozenset[str] = frozenset({
+    "chat", "chats", "context", "application", "app", "project", "projects",
+    "server", "client", "code", "file", "files", "folder", "doc", "docs",
+    "document", "documents", "mode", "agent", "agents", "model", "models",
+    "prompt", "prompts", "system", "update", "updated", "create", "created",
+    "write", "build", "review", "patch", "patches", "test", "fix", "issue",
+    "problem", "question", "research", "analysis", "guide", "summary",
+    "gemini", "claude", "chatgpt", "antigravity", "google", "web", "ui",
+    "api", "data", "using", "make", "work", "section", "version",
+})
+_SEARCH_STOPWORDS: frozenset[str] = frozenset({
+    "about", "the", "and", "for", "with", "from", "that", "this", "what",
+    "which", "when", "where", "how", "why", "who", "please", "lets", "let",
+    "make", "update", "find", "list", "show", "give", "draw", "write", "tell",
+    "explain", "can", "you", "your", "are", "was", "were", "have", "has",
+    "had", "not", "but", "into", "some", "like", "just", "want", "need",
+})
+_CODING_HINT_TOKENS: frozenset[str] = frozenset({
+    "code", "python", "javascript", "typescript", "bug", "error", "server",
+    "api", "sql", "sqlite", "css", "html", "extension", "function", "class",
+    "script", "refactor", "pytest", "fastapi",
+})
+_WEB_SOURCES: tuple[str, ...] = ("gemini", "claude", "chatgpt", "notebooklm")
+_CODING_SOURCES: tuple[str, ...] = ("antigravity", "claude-code", "codex-cli", "cursor", "gemini-cli")
+
+
+def _extract_smart_canvas_preview(raw_content: str, ctype: str, title_low: str, q_clean: str, domain_tokens: list[str], fts_snip: str) -> str:
+    """Extract readable preview for canvases: explicit summary/meta tag for HTML/code (else empty), clean prose for Markdown."""
+    from .text_hygiene import clean_display_snippet
+
+    ct_low = (ctype or "").lower()
+    raw_str = str(raw_content or "")
+    stripped_head = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw_str[:24576].strip())
+
+    if ct_low == "gdrive_link" or stripped_head.startswith("Google Workspace Artifact ("):
+        return ""
+
+    is_html_or_code = ct_low in ("html", "code") or bool(
+        re.match(r"^(<!doctype|<html|<head|<style|<script|<div|<span|/\*|\{\s*\")", stripped_head, re.I)
+    )
+
+    if is_html_or_code:
+        for pat in (
+            r'<meta\s+[^>]*name=["\']description["\'][^>]*content=["\']([^"\']{8,320})["\']',
+            r'<meta\s+[^>]*content=["\']([^"\']{8,320})["\'][^>]*name=["\']description["\']',
+            r'<!--\s*summary:\s*([^-]{8,320}?)\s*-->',
+            r'data-summary=["\']([^"\']{8,320})["\']',
+            r'<summary[^>]*>([^<]{8,320})</summary>',
+        ):
+            m = re.search(pat, stripped_head, re.I)
+            if m:
+                return _html.unescape(" ".join(m.group(1).split()))[:260]
+        return ""
+
+    if q_clean and fts_snip:
+        cand = _html.unescape(clean_display_snippet(fts_snip))[:260].strip()
+        cand = re.sub(r"<[^>]*$", "", re.sub(r"<[^>]+>", " ", cand)).strip()
+        if cand and not re.search(r"(:root\s*\{|--[a-z0-9-]+:|<!doctype|<meta\s+name=|items-center\s+justify-center|bg-gradient)", cand, re.I):
+            return cand
+
+    lines = stripped_head[:2000].splitlines()
+    if lines and lines[0].lstrip("# ").strip().lower() == title_low:
+        preview_src = "\n".join(lines[1:]).strip()
+    else:
+        preview_src = stripped_head[:2000]
+    clean_prev = clean_display_snippet(preview_src)
+    text_out = (clean_prev or preview_src)[:400]
+    text_out = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text_out)
+    text_out = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text_out)
+    text_out = re.sub(r"^\s{0,3}#{1,6}\s+", "", text_out, flags=re.M)
+    text_out = re.sub(r"(\*\*|__|`|\\)", "", text_out)
+    text_out = " ".join(text_out.split()).strip()
+    if q_clean and domain_tokens:
+        return _query_centered_snippet(text_out, domain_tokens, max_chars=260)
+    return text_out[:260].strip()
+
+
+def _query_canvases(
+    con,
+    q: str = "",
+    sort: str = "related",
+    chat_url: str = "",
+    context_text: str = "",
+    k: int = 40,
+) -> list[dict]:
+    """Return non-empty Canvases ranked by relevance via canvases_fts (zero full-body LIKE scans)."""
+    from .text_hygiene import clean_bridge_tokens, clean_display_snippet, sanitize_title
+
+    limit_k = max(1, min(100, int(k or 40)))
+    q_clean = (q or "").strip()
+    sort_mode = (sort or "related").strip().lower()
+
+    active_chat_id = ""
+    active_chat_title = ""
+    if chat_url:
+        try:
+            canon_id, norm_url, _ = canonicalize_chat_ref(url=chat_url)
+            row_a = con.execute(
+                "SELECT id, title FROM chats WHERE id=? OR url=? OR url=? LIMIT 1",
+                (canon_id, norm_url, chat_url),
+            ).fetchone()
+            if row_a:
+                active_chat_id = str(row_a["id"] or "")
+                active_chat_title = str(row_a["title"] or "")
+            elif canon_id:
+                active_chat_id = canon_id
+        except (sqlite3.Error, ValueError) as exc:
+            logger.debug("_query_canvases active chat lookup failed: %s", exc)
+
+    _CANVAS_NOISE = {"notebooklm", "notebook", "untitled", "chat", "sources", "studio", "media"}
+    clean_title_seed = "" if (active_chat_title or "").strip().lower() in ("notebooklm notebook", "gemini notebook", "gemini chat", "new chat", "untitled") else (active_chat_title or "")
+    seed = q_clean if q_clean else " ".join(x for x in (clean_title_seed, context_text or "") if x).strip()
+    raw_tokens = clean_bridge_tokens(seed)
+    domain_tokens = list(dict.fromkeys(
+        t for t in raw_tokens
+        if t not in _GENERIC_REL_STOPWORDS and t not in _SEARCH_STOPWORDS and t not in _CANVAS_NOISE
+    ))[:8]
+    if not domain_tokens:
+        domain_tokens = list(dict.fromkeys(
+            w for w in re.findall(r"[a-zA-Z0-9]{2,}", (q_clean or seed).lower())
+            if w not in _SEARCH_STOPWORDS and w not in _CANVAS_NOISE
+        ))[:6]
+    phrase = " ".join(domain_tokens[:2]) if len(domain_tokens) >= 2 else (q_clean.lower() if len(q_clean) >= 4 else "")
+
+    # Fast length check without allocating/trimming megabyte blobs per row
+    base_where = (
+        "length(cv.content) >= 40 AND LOWER(COALESCE(cv.type, '')) != 'gdrive_link' "
+        "AND COALESCE(cv.title, '') NOT LIKE '%Sources & Studio Media' "
+        "AND COALESCE(cv.title, '') NOT LIKE 'NotebookLM Viewer%'"
+    )
+    from .arm_organize import ensure_organize_columns, flatten_tags_list
+    ensure_organize_columns(con)
+    select_cols = (
+        "cv.id, cv.chat_id, cv.title, cv.type, cv.file_path, cv.updated, "
+        "COALESCE(cv.summary, '') AS summary, COALESCE(cv.tags_json, '{}') AS tags_json, "
+        "COALESCE(cv.project_name, '') AS project_name, COALESCE(cv.summarized_at, '') AS summarized_at, "
+        "substr(cv.content, 1, 3000) AS content, length(cv.content) AS char_len, "
+        "c.title AS chat_title, c.url AS chat_url, c.source AS chat_source"
+    )
+
+    def _fts_canvas_fetch(tokens: list[str], lim: int, require_all_first: bool = True) -> list:
+        fts_terms = [f'"{t.replace(chr(34), "")}"*' if len(t) >= 3 else f'"{t.replace(chr(34), "")}"' for t in tokens[:6] if t.replace(chr(34), "")]
+        if not fts_terms:
+            return []
+        fts_sql = f"""
+            SELECT {select_cols},
+                   snippet(canvases_fts, 1, '', '', '...', 32) AS fts_snippet,
+                   bm25(canvases_fts) AS bm25_rank
+            FROM canvases_fts f
+            JOIN canvases cv ON cv.rowid = f.rowid
+            LEFT JOIN chats c ON cv.chat_id = c.id
+            WHERE canvases_fts MATCH ? AND {base_where}
+            ORDER BY bm25(canvases_fts) ASC, cv.updated DESC
+            LIMIT ?
+        """
+        out_rows = []
+        seen_ids: set[str] = set()
+        try:
+            if require_all_first and len(fts_terms) > 1:
+                for r in con.execute(fts_sql, (" AND ".join(fts_terms), lim)).fetchall():
+                    rid = str(r["id"])
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        out_rows.append(r)
+                if len(out_rows) < min(lim, 12) and len(fts_terms) >= 3:
+                    for r in con.execute(fts_sql, (" AND ".join(fts_terms[:3]), lim)).fetchall():
+                        rid = str(r["id"])
+                        if rid not in seen_ids:
+                            seen_ids.add(rid)
+                            out_rows.append(r)
+                if len(out_rows) < min(lim, 12) and len(fts_terms) >= 2:
+                    for r in con.execute(fts_sql, (" AND ".join(fts_terms[:2]), lim)).fetchall():
+                        rid = str(r["id"])
+                        if rid not in seen_ids:
+                            seen_ids.add(rid)
+                            out_rows.append(r)
+            if len(out_rows) < min(lim, 20):
+                for r in con.execute(fts_sql, (" OR ".join(fts_terms), lim)).fetchall():
+                    rid = str(r["id"])
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        out_rows.append(r)
+                        if len(out_rows) >= lim:
+                            break
+            return out_rows
+        except sqlite3.Error as exc:
+            logger.debug("canvases_fts query failed, falling back to title LIKE: %s", exc)
+            # Safe title-only fallback (never full-body content LIKE scan)
+            like_clauses = ["LOWER(COALESCE(cv.title, '')) LIKE ? ESCAPE '\\'" for _ in tokens[:4]]
+            like_params = [f"%{_escape_like(t)}%" for t in tokens[:4]]
+            if not like_clauses:
+                return []
+            try:
+                return con.execute(
+                    f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                        FROM canvases cv
+                        LEFT JOIN chats c ON cv.chat_id = c.id
+                        WHERE ({' OR '.join(like_clauses)}) AND {base_where}
+                        ORDER BY cv.updated DESC LIMIT ?""",
+                    (*like_params, lim),
+                ).fetchall()
+            except sqlite3.Error as exc2:
+                logger.debug("canvases title LIKE fallback failed: %s", exc2)
+                return []
+
+    if q_clean and domain_tokens:
+        rows = _fts_canvas_fetch(domain_tokens, max(limit_k * 2, 80), require_all_first=True)
+        # If FTS5 returned nothing (e.g. punctuation/substring query), try fast title-only LIKE
+        if not rows:
+            try:
+                rows = con.execute(
+                    f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                        FROM canvases cv
+                        LEFT JOIN chats c ON cv.chat_id = c.id
+                        WHERE LOWER(COALESCE(cv.title, '')) LIKE ? ESCAPE '\\' AND {base_where}
+                        ORDER BY cv.updated DESC LIMIT ?""",
+                    (f"%{_escape_like(q_clean.lower())}%", limit_k),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                logger.debug("canvases title LIKE query failed: %s", exc)
+                rows = []
+    elif sort_mode == "title":
+        # Fetch a wider window before sanitize_title() + Python alphabetical sort
+        rows = con.execute(
+            f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                FROM canvases cv
+                LEFT JOIN chats c ON cv.chat_id = c.id
+                WHERE {base_where}
+                ORDER BY LOWER(cv.title) ASC LIMIT ?""",
+            (max(limit_k * 3, 200),),
+        ).fetchall()
+    elif sort_mode == "size":
+        rows = con.execute(
+            f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                FROM canvases cv
+                LEFT JOIN chats c ON cv.chat_id = c.id
+                WHERE {base_where}
+                ORDER BY length(cv.content) DESC LIMIT ?""",
+            (limit_k,),
+        ).fetchall()
+    else:
+        seen_cv: set[str] = set()
+        rows = []
+        if active_chat_id:
+            for r in con.execute(
+                f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                    FROM canvases cv
+                    LEFT JOIN chats c ON cv.chat_id = c.id
+                    WHERE {base_where} AND cv.chat_id = ?
+                    ORDER BY cv.updated DESC LIMIT ?""",
+                (active_chat_id, limit_k),
+            ).fetchall():
+                seen_cv.add(str(r["id"]))
+                rows.append(r)
+        if sort_mode == "related" and domain_tokens:
+            for r in _fts_canvas_fetch(domain_tokens[:6], max(limit_k * 2, 80), require_all_first=True):
+                if str(r["id"]) not in seen_cv:
+                    seen_cv.add(str(r["id"]))
+                    rows.append(r)
+        if len(rows) < limit_k:
+            for r in con.execute(
+                f"""SELECT {select_cols}, '' AS fts_snippet, 0.0 AS bm25_rank
+                    FROM canvases cv
+                    LEFT JOIN chats c ON cv.chat_id = c.id
+                    WHERE {base_where}
+                    ORDER BY cv.updated DESC LIMIT ?""",
+                (max(limit_k * 2, 60),),
+            ).fetchall():
+                if str(r["id"]) not in seen_cv:
+                    seen_cv.add(str(r["id"]))
+                    rows.append(r)
+
+    items = []
+    for r in rows:
+        raw_title = str(r["title"] or "Untitled Canvas")
+        title_clean = _html.unescape(sanitize_title(raw_title))
+        content_head = str(r["content"] or "")[:2000]
+        fts_snip = str(r["fts_snippet"] or "").strip() if "fts_snippet" in r.keys() else ""
+        title_low = title_clean.lower()
+        body_low = (fts_snip + " " + content_head).lower()
+        is_current = bool(active_chat_id and str(r["chat_id"] or "") == active_chat_id)
+
+        score = 0.0
+        if is_current:
+            score = 1.0
+        elif domain_tokens:
+            t_hits = sum(1 for t in domain_tokens if t in title_low)
+            b_hits = sum(1 for t in domain_tokens if t in body_low)
+            t_cov = t_hits / max(1, min(len(domain_tokens), 4))
+            b_cov = b_hits / max(1, min(len(domain_tokens), 4))
+            # FTS5 matched it even if match was deeper than 2000 chars
+            base_fts = 0.25 if fts_snip else 0.0
+            score = min(0.98, max(base_fts, 0.65 * t_cov + 0.35 * b_cov))
+            if phrase and len(phrase) >= 6:
+                if phrase in title_low:
+                    score = min(0.99, score + 0.25)
+                elif phrase in body_low:
+                    score = min(0.95, score + 0.12)
+        if q_clean and score <= 0.0 and not is_current:
+            continue
+
+        preview = _extract_smart_canvas_preview(
+            str(r["content"] or ""),
+            str(r["type"] or "markdown"),
+            title_low,
+            q_clean,
+            domain_tokens,
+            fts_snip,
+        )
+
+        out_item = {
+            "id": r["id"],
+            "chat_id": r["chat_id"],
+            "title": title_clean,
+            "type": r["type"] or "markdown",
+            "file_path": r["file_path"] or "",
+            "updated": r["updated"] or "",
+            "char_len": int(r["char_len"] or len(content_head)),
+            "preview": preview,
+            "chat_title": sanitize_title(str(r["chat_title"] or "")) if r["chat_title"] else "",
+            "source": r["chat_source"] or "",
+            "is_current_chat": is_current,
+            "summary": str(r["summary"] or "").strip(),
+            "has_summary": bool(str(r["summary"] or "").strip()),
+            "tags": flatten_tags_list(r["tags_json"]),
+            "project_name": str(r["project_name"] or "").strip(),
+            "summarized_at": str(r["summarized_at"] or "").strip(),
+        }
+        if score > 0.0:
+            out_item["score"] = round(score, 3)
+        items.append(out_item)
+
+    if sort_mode == "title":
+        items.sort(key=lambda x: (x["title"].lower(), x.get("updated") or ""))
+    elif sort_mode == "size":
+        items.sort(key=lambda x: (x.get("char_len", 0), x.get("updated") or ""), reverse=True)
+    elif sort_mode == "recent":
+        items.sort(key=lambda x: x.get("updated") or "", reverse=True)
+    else:  # "related"
+        items.sort(
+            key=lambda x: (
+                1 if x.get("is_current_chat") else 0,
+                x.get("score", 0.0),
+                x.get("updated") or "",
+            ),
+            reverse=True,
+        )
+    return items[:limit_k]
+
+
+# ── Local App & Canvas Harness (web -> local) ──────────────────────────────
+
+def _load_canvas_for_harness(canvas_id: str, request: Request, con):
+    key_rec = getattr(request.state, "share_key", None)
+    if key_rec:
+        if "canvases" not in (key_rec.get("scopes") or []):
+            raise HTTPException(403, "Read-only share key does not include 'canvases' scope")
+        from .mcp_server import _readonly_get_canvas
+        res = _readonly_get_canvas(con, key_rec, canvas_id=canvas_id)
+        if res.get("error"):
+            raise HTTPException(404, res["error"])
+        return res, True, (request.query_params.get("token") or "").strip()
+    row = con.execute(
+        "SELECT id, chat_id, title, content, type, workspace, updated FROM canvases WHERE id = ?",
+        (canvas_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, f"Canvas not found: {canvas_id}")
+    return dict(row), False, ""
+
+
+
+@app.get("/control-panel")
+def control_panel_page():
+    from .app_harness import render_control_panel_html
+    return HTMLResponse(content=render_control_panel_html())
+
+
+@app.get("/api/control-panel/status")
+def api_control_panel_status(request: Request, con=Depends(get_con)):
+    from .app_harness import get_canvas_activity, get_open_viewer_ids, list_hosted_canvases
+    base, is_tunnel, base_src = _resolve_public_base_url(request)
+    chats_cnt = con.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+    canvases_cnt = con.execute("SELECT COUNT(*) FROM canvases").fetchone()[0]
+    recent = list_hosted_canvases(con, limit=40)
+    from .sync_status import ensure_sync_columns, list_unsynced_chats
+    ensure_sync_columns(con)
+    recent_chats = [
+        {
+            "id": str(r[0] or ""),
+            "title": str(r[1] or r[0] or "Untitled Chat"),
+            "source": str(r[2] or ""),
+            "updated": str(r[3] or ""),
+            "url": str(r[4] or ""),
+            "sync_status": str(r[5] or "synced"),
+            "turn_count": int(r[6] or 0),
+        }
+        for r in con.execute(
+            "SELECT id, title, source, updated, url, COALESCE(sync_status, 'synced'), "
+            "(SELECT COUNT(*) FROM messages m WHERE m.chat_id = chats.id) AS turn_count "
+            "FROM chats ORDER BY COALESCE(updated, '') DESC LIMIT 40"
+        ).fetchall()
+    ]
+    unsynced_chats = list_unsynced_chats(con, limit=30)
+    latest_evt, activity = get_canvas_activity(limit=20)
+    open_viewers = get_open_viewer_ids()
+    storage_summary = {}
+    try:
+        from .media_store import compute_storage_stats
+        st = compute_storage_stats(con)
+        storage_summary = {
+            "total_human": st.get("total_human", "0 B"),
+            "total_bytes": st.get("total_bytes", 0),
+            "media_files": (st.get("buckets", {}).get("media_images") or {}).get("files", 0),
+            "media_human": (st.get("buckets", {}).get("media_images") or {}).get("human", "0 B"),
+        }
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "port": 8767,
+        "storage": storage_summary,
+        "public_base_url": base,
+        "tunnel_detected": is_tunnel,
+        "base_url_source": base_src,
+        "counts": {
+            "chats": chats_cnt,
+            "canvases": canvases_cnt,
+            "html_apps": sum(1 for x in recent if x["type"] == "html"),
+            "markdown_docs": sum(1 for x in recent if x["type"] == "markdown"),
+        },
+        "active_event": latest_evt,
+        "activity": activity,
+        "open_viewers": open_viewers,
+        "unsynced_count": len(unsynced_chats),
+        "unsynced_chats": unsynced_chats,
+        "recent_canvases": recent,
+        "recent_chats": recent_chats,
+    }
+
+
+@app.get("/api/sync/unsynced")
+def api_sync_unsynced(limit: int = 50, con=Depends(get_con)):
+    from .sync_status import list_unsynced_chats
+    items = list_unsynced_chats(con, limit=limit)
+    return {"ok": True, "count": len(items), "chats": items}
+
+
+@app.post("/api/sync/check")
+def api_sync_check(body: dict = Body(default={}), con=Depends(get_con)):
+    from .sync_status import check_chat_sync
+    return check_chat_sync(
+        con,
+        chat_id=str(body.get("chat_id") or ""),
+        title=str(body.get("title") or ""),
+        last_turn_snippet=str(body.get("last_turn_snippet") or ""),
+        source=str(body.get("source") or "gemini"),
+        url=str(body.get("url") or ""),
+        device=str(body.get("device") or "remote"),
+        auto_flag=bool(body.get("auto_flag", True)),
+    )
+
+
+@app.post("/api/sync/push")
+def api_sync_push(body: dict = Body(default={}), con=Depends(get_con)):
+    from .sync_status import push_chat_snapshot
+    return push_chat_snapshot(
+        con,
+        title=str(body.get("title") or ""),
+        messages=body.get("messages") if isinstance(body.get("messages"), list) else None,
+        summary=str(body.get("summary") or ""),
+        chat_id=str(body.get("chat_id") or ""),
+        source=str(body.get("source") or "gemini"),
+        url=str(body.get("url") or ""),
+        device=str(body.get("device") or "mobile"),
+    )
+
+
+@app.post("/api/control-panel/action")
+def api_control_panel_action(body: dict = Body(default={})):
+    """Bridge Web Harness Control Panel buttons to the native supervisor & self-dev ops."""
+    import json
+    from .self_dev import (
+        git_checkpoint,
+        git_revert_last_checkpoint,
+        load_dev_settings,
+        save_dev_settings,
+    )
+    action = str(body.get("action") or "").strip().lower()
+    if action == "git_checkpoint":
+        return git_checkpoint(message=str(body.get("message") or "Manual checkpoint from Web Control Panel"))
+    if action == "git_revert":
+        return git_revert_last_checkpoint()
+    if action == "get_dev_settings":
+        return {"ok": True, "settings": load_dev_settings()}
+    if action == "save_dev_settings":
+        return {"ok": True, "settings": save_dev_settings(body.get("settings") or {})}
+    if action == "show_console":
+        root_dir = Path(__file__).resolve().parent.parent
+        pid_path = root_dir / "data" / "control_panel.pid"
+        pid_alive = False
+        if pid_path.is_file():
+            try:
+                cp_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if cp_pid > 0:
+                    if os.name == "nt":
+                        import subprocess
+                        out = subprocess.check_output(
+                            ["tasklist", "/FI", f"PID eq {cp_pid}", "/NH"],
+                            text=True,
+                            errors="ignore",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        pid_alive = str(cp_pid) in out and "no tasks" not in out.lower()
+                    else:
+                        os.kill(cp_pid, 0)
+                        pid_alive = True
+            except Exception:
+                pid_alive = False
+        if pid_alive:
+            cmd_path = root_dir / "data" / "supervisor_cmd.json"
+            cmd_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"action": action, "ts": time.time(), "reason": str(body.get("reason") or "web_control_panel")}
+            cmd_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            return {"ok": True, "queued": action}
+        import subprocess
+        import sys
+        pyw = root_dir / ".venv" / "Scripts" / "pythonw.exe"
+        exe = str(pyw) if pyw.is_file() else sys.executable
+        kwargs: dict = {
+            "cwd": str(root_dir),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([exe, "-m", "ctx.control_panel", "--console", "--no-autostart"], **kwargs)
+        return {"ok": True, "spawned": True}
+    if action in (
+        "start_server",
+        "restart_server",
+        "stop_server",
+        "start_ngrok",
+        "restart_ngrok",
+        "stop_ngrok",
+        "shutdown_all",
+    ):
+        cmd_path = Path(__file__).resolve().parent.parent / "data" / "supervisor_cmd.json"
+        cmd_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"action": action, "ts": time.time(), "reason": str(body.get("reason") or "web_control_panel")}
+        cmd_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return {"ok": True, "queued": action}
+    raise HTTPException(400, f"Unknown control panel action: {action}")
+
+
+
+# ── Media Harvesting, Storage Settings, Size Stats & Converter ──────────────
+
+@app.get("/media")
+def media_manager_page():
+    from .media_store import render_media_manager_html
+    return HTMLResponse(content=render_media_manager_html())
+
+
+@app.get("/api/storage/stats")
+def api_storage_stats(con=Depends(get_con)):
+    from .media_store import compute_storage_stats
+    return compute_storage_stats(con)
+
+
+@app.get("/api/storage/settings")
+def api_get_storage_settings():
+    from .media_store import load_storage_settings
+    return {"ok": True, "settings": load_storage_settings()}
+
+
+@app.post("/api/storage/settings")
+def api_save_storage_settings(body: dict = Body(default={})):
+    from .media_store import save_storage_settings
+    return {"ok": True, "settings": save_storage_settings(body)}
+
+
+@app.get("/api/media")
+def api_list_media(chat_id: str = "", role: str = "", limit: int = 120, con=Depends(get_con)):
+    from .media_store import list_media_assets
+    items = list_media_assets(con, chat_id=chat_id, role=role, limit=limit)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/api/media/upload")
+def api_upload_media(body: dict = Body(default={}), con=Depends(get_con)):
+    import base64
+    from .media_store import save_media_asset
+    raw_b64 = str(body.get("data_b64") or "").strip()
+    if not raw_b64:
+        raise HTTPException(400, "data_b64 is required")
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid base64 image data: {exc}")
+    res = save_media_asset(
+        con,
+        raw_bytes=raw_bytes,
+        chat_id=str(body.get("chat_id") or ""),
+        role=str(body.get("role") or "unknown"),
+        source_url=str(body.get("source_url") or ""),
+        mime_hint=str(body.get("mime_type") or ""),
+        filename_hint=str(body.get("filename") or ""),
+        alt_text=str(body.get("alt_text") or ""),
+        workspace=str(body.get("workspace") or "default"),
+    )
+    if not res.get("ok") and not res.get("skipped"):
+        raise HTTPException(400, res.get("error") or "Failed to save media")
+    return res
+
+
+@app.get("/api/media/{media_id}/file")
+def api_get_media_file(
+    media_id: str,
+    fmt: str = "",
+    quality: int = 85,
+    download: int = 0,
+    con=Depends(get_con),
+):
+    from .media_store import _data_dir, convert_image_bytes, ensure_media_schema
+    ensure_media_schema(con)
+    row = con.execute("SELECT * FROM media_assets WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Media not found: {media_id}")
+    fp = _data_dir() / row["rel_path"]
+    if not fp.is_file():
+        raise HTTPException(404, "Media file missing on disk")
+    raw = fp.read_bytes()
+    mime = row["mime_type"]
+    ext = row["ext"]
+    if fmt and fmt.strip().lower() not in ("", "original"):
+        try:
+            raw, mime, ext = convert_image_bytes(raw, fmt, quality=quality)
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{media_id}{ext}"'
+    return Response(content=raw, media_type=mime, headers=headers)
+
+
+@app.post("/api/media/convert")
+def api_convert_media(body: dict = Body(default={}), con=Depends(get_con)):
+    from .media_store import convert_stored_media
+    res = convert_stored_media(
+        con,
+        media_id=str(body.get("media_id") or "all"),
+        target_format=str(body.get("target_format") or "webp"),
+        quality=int(body.get("quality") or 85),
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Conversion failed")
+    return res
+
+
+@app.delete("/api/media/{media_id}")
+def api_delete_media(media_id: str, con=Depends(get_con)):
+    from .media_store import delete_media_asset
+    if not delete_media_asset(con, media_id):
+        raise HTTPException(404, f"Media not found: {media_id}")
+    return {"ok": True, "id": media_id, "deleted": True}
+
+
+@app.post("/api/media/prune")
+def api_prune_media(con=Depends(get_con)):
+    from .media_store import prune_all_media
+    return prune_all_media(con)
+
+
+@app.get("/apps")
+def apps_launcher_page():
+    from .app_harness import render_apps_launcher_html
+    return HTMLResponse(content=render_apps_launcher_html())
+
+
+@app.get("/api/apps")
+def api_list_hosted_apps(
+    q: str = "",
+    type: str = "",
+    workspace: Optional[str] = None,
+    limit: int = 120,
+    con=Depends(get_con),
+):
+    from .app_harness import list_hosted_canvases
+    items = list_hosted_canvases(con, query=q, artifact_type=type, workspace=workspace, limit=limit)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/api/apps/save")
+def api_save_hosted_app(body: dict = Body(default={}), con=Depends(get_con)):
+    from .app_harness import save_hosted_canvas
+    res = save_hosted_canvas(
+        con,
+        title=str(body.get("title") or ""),
+        content=body.get("content"),
+        canvas_id=str(body.get("canvas_id") or ""),
+        artifact_type=str(body.get("artifact_type") or body.get("type") or ""),
+        chat_id=str(body.get("chat_id") or ""),
+        workspace=str(body.get("workspace") or "default"),
+    )
+    if res.get("error"):
+        raise HTTPException(400, res["error"])
+    return res
+
+
+@app.get("/app/{canvas_id}")
+def app_harness_view(canvas_id: str, request: Request, con=Depends(get_con)):
+    from .app_harness import render_app_harness_html, touch_canvas_viewer
+    canvas, readonly, ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    touch_canvas_viewer(canvas["id"])
+    source_chat = None
+    sc_id = str(canvas.get("chat_id") or "").strip()
+    if sc_id:
+        row = con.execute("SELECT id, title, url, source FROM chats WHERE id = ? LIMIT 1", (sc_id,)).fetchone()
+        if row:
+            source_chat = dict(row)
+    return HTMLResponse(content=render_app_harness_html(canvas, readonly=readonly, ro_token=ro_tok, source_chat=source_chat))
+
+
+@app.get("/app/{canvas_id}/raw")
+def app_harness_raw(canvas_id: str, request: Request, con=Depends(get_con)):
+    from .app_harness import detect_artifact_type, mime_for_canvas
+    canvas, _readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    body = str(canvas.get("content") or "")
+    atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
+    return Response(content=body, media_type=mime_for_canvas(atype))
+
+
+@app.get("/api/app/{canvas_id}/meta")
+def api_app_harness_meta(canvas_id: str, request: Request, con=Depends(get_con)):
+    from .app_harness import compute_content_hash, detect_artifact_type, list_canvas_versions, touch_canvas_viewer
+    canvas, readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    touch_canvas_viewer(canvas["id"])
+    body = str(canvas.get("content") or "")
+    atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
+    vers = list_canvas_versions(con, canvas["id"], limit=50)
+    return {
+        "id": canvas["id"],
+        "title": canvas.get("title") or canvas["id"],
+        "type": atype,
+        "updated": canvas.get("updated") or "",
+        "content_hash": compute_content_hash(body),
+        "char_count": len(body),
+        "line_count": body.count("\n") + (1 if body else 0),
+        "readonly": readonly,
+        "version_count": len(vers),
+        "latest_version": vers[0]["version_num"] if vers else 0,
+    }
+
+
+@app.get("/api/app/{canvas_id}/versions")
+def api_app_harness_versions(canvas_id: str, request: Request, limit: int = 50, con=Depends(get_con)):
+    from .app_harness import list_canvas_versions
+    canvas, readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    vers = list_canvas_versions(con, canvas["id"], limit=max(1, min(200, int(limit))))
+    return {"ok": True, "canvas_id": canvas["id"], "readonly": readonly, "versions": vers}
+
+
+@app.post("/api/app/{canvas_id}/restore/{version_num}")
+def api_app_harness_restore(canvas_id: str, version_num: int, con=Depends(get_con)):
+    from .app_harness import restore_canvas_version
+    res = restore_canvas_version(con, canvas_id, int(version_num))
+    if res.get("error"):
+        raise HTTPException(404, res["error"])
+    return res
+
+@app.get("/api/canvases/recent")
+def recent_canvases(
+    k: int = 40,
+    limit: Optional[int] = None,
+    q: str = "",
+    sort: str = "related",
+    chat_url: str = "",
+    context_text: str = "",
+    con=Depends(get_con),
+):
+    effective_k = max(1, min(100, int(limit if limit is not None else k)))
+    return _query_canvases(con, q=q, sort=sort, chat_url=chat_url, context_text=context_text, k=effective_k)
+
+
+@app.post("/api/canvases/query")
+def query_canvases(body: dict = Body(default={}), con=Depends(get_con)):
+    return _query_canvases(
+        con,
+        q=str(body.get("q") or ""),
+        sort=str(body.get("sort") or "related"),
+        chat_url=str(body.get("chat_url") or ""),
+        context_text=str(body.get("context_text") or ""),
+        k=_parse_int(body.get("k"), 40, min_val=1, max_val=100, name="k"),
+    )
+
+def _attach_chat_annotations(con, items: list[dict]) -> list[dict]:
+    """Attach saved summary, general tags, project_name, and summarized_at onto chat result cards."""
+    if not items:
+        return items
+    from .arm_organize import ensure_organize_columns, flatten_tags_list
+    ensure_organize_columns(con)
+    cids = list({str(it.get("chat_id") or it.get("id") or "") for it in items if (it.get("chat_id") or it.get("id"))})
+    if not cids:
+        return items
+    placeholders = ",".join("?" for _ in cids)
+    def _derive_web_url(source: str, cid: str, raw_url: str) -> str:
+        u = str(raw_url or "").strip()
+        if u.startswith(("http://", "https://")):
+            return u
+        src = str(source or "").strip().lower()
+        c = str(cid or "").strip()
+        if not c:
+            return ""
+        if src == "gemini" or c.startswith("gemini-"):
+            raw_id = c[7:] if c.startswith("gemini-") else c
+            return f"https://gemini.google.com/app/{raw_id}" if raw_id else ""
+        if src == "chatgpt" or c.startswith("chatgpt-"):
+            raw_id = c[8:] if c.startswith("chatgpt-") else c
+            return f"https://chatgpt.com/c/{raw_id}" if raw_id else ""
+        if src == "claude" or c.startswith("claude-"):
+            raw_id = c[7:] if c.startswith("claude-") else c
+            return f"https://claude.ai/chat/{raw_id}" if raw_id else ""
+        if src == "notebooklm" or c.startswith("notebooklm-"):
+            raw_id = c[11:] if c.startswith("notebooklm-") else c
+            return f"https://notebooklm.google.com/notebook/{raw_id}" if raw_id else ""
+        return ""
+
+    rows = con.execute(
+        f"SELECT id, COALESCE(source, '') AS source, COALESCE(url, '') AS url, "
+        f"COALESCE(summary, '') AS summary, COALESCE(tags_json, '{{}}') AS tags_json, "
+        f"COALESCE(project_name, '') AS project_name, COALESCE(summarized_at, '') AS summarized_at "
+        f"FROM chats WHERE id IN ({placeholders})",
+        cids,
+    ).fetchall()
+    by_id = {
+        str(r["id"]): {
+            "url": _derive_web_url(r["source"], r["id"], r["url"]),
+            "summary": str(r["summary"] or "").strip(),
+            "has_summary": bool(str(r["summary"] or "").strip()),
+            "tags": flatten_tags_list(r["tags_json"]),
+            "project_name": str(r["project_name"] or "").strip(),
+            "summarized_at": str(r["summarized_at"] or "").strip(),
+        }
+        for r in rows
+    }
+    for it in items:
+        cid = str(it.get("chat_id") or it.get("id") or "")
+        ann = by_id.get(cid)
+        if ann:
+            it.update(ann)
+    return items
+
+
+@app.get("/api/tasks/board")
+def tasks_board(
+    project: str = "",
+    sub_project: str = "",
+    ready_only: bool = False,
+    include_done: bool = False,
+    con=Depends(get_con),
+):
+    """Trello-style Kanban + 8-Vertex Semantic Gluon board across projects and sub-projects."""
+    from .task_board import get_trello_board
+    return get_trello_board(
+        con,
+        project_name=project,
+        sub_project=sub_project,
+        ready_only=ready_only,
+        include_done=include_done,
+    )
+
+
+@app.post("/api/tasks/create")
+def tasks_create(body: dict = Body(...), con=Depends(get_con)):
+    """Create a task or Semantic Gluon guardrail via the Dashboard (100% synced with MCP memory_notes)."""
+    from . import mcp_server
+    args = {
+        "mode": "save",
+        "title": str(body.get("title") or "").strip(),
+        "content": str(body.get("content") or body.get("title") or "").strip(),
+        "category": str(body.get("category") or "task").strip(),
+        "project_name": str(body.get("project_name") or "").strip(),
+        "sub_project": str(body.get("sub_project") or "").strip(),
+        "task_status": str(body.get("task_status") or "").strip(),
+        "priority": str(body.get("priority") or "p2").strip(),
+        "gluon_vertex": str(body.get("gluon_vertex") or "can_be").strip(),
+        "depends_on": body.get("depends_on") or [],
+        "tags": body.get("tags") or [],
+    }
+    return mcp_server._call_tool("memory_notes", args)
+
+
+@app.post("/api/tasks/move")
+def tasks_move(body: dict = Body(...), con=Depends(get_con)):
+    """Move a task card across Kanban columns or update its priority/project/vertex."""
+    from . import mcp_server
+    if body.get("note_id") is None:
+        return {"error": "note_id is required"}
+    args = {"mode": "update", "note_id": int(body["note_id"])}
+    for k in ("task_status", "priority", "project_name", "sub_project", "gluon_vertex", "depends_on", "title", "content"):
+        if k in body and body[k] is not None:
+            args[k] = body[k]
+    return mcp_server._call_tool("memory_notes", args)
+
+
+@app.post("/api/tasks/supersede")
+def tasks_supersede(body: dict = Body(...), con=Depends(get_con)):
+    """Supersede an existing task/desire (old card transitions to was_like + cancelled)."""
+    from . import mcp_server
+    if body.get("old_note_id") is None:
+        return {"error": "old_note_id is required"}
+    args = {
+        "mode": "supersede",
+        "old_note_id": int(body["old_note_id"]),
+        "title": str(body.get("title") or "").strip(),
+        "content": str(body.get("content") or body.get("title") or "").strip(),
+        "project_name": body.get("project_name"),
+        "sub_project": body.get("sub_project"),
+        "gluon_vertex": str(body.get("gluon_vertex") or "can_be").strip(),
+        "task_status": str(body.get("task_status") or "todo").strip(),
+    }
+    return mcp_server._call_tool("memory_notes", args)
+
+
+@app.post("/api/export/prompts")
+def export_prompts_api(body: dict = Body(...)):
+    """Export verbatim user prompts matching a subject/feature and return exact ask counts."""
+    from . import mcp_server
+    q = str(body.get("query") or "").strip()
+    if not q:
+        return {"error": "query is required"}
+    return mcp_server._call_tool("get_chat", {
+        "mode": "export_prompts",
+        "query": q,
+        "match_messages_only": bool(body.get("match_messages_only", True)),
+        "match_mode": str(body.get("match_mode") or "keyword"),
+        "clean": bool(body.get("clean", False)),
+        "dedupe_repeated": bool(body.get("dedupe_repeated", False)),
+        "source": str(body.get("source") or ""),
+    })
+
+
+@app.get("/api/organize/stamp")
+def organize_stamp(con=Depends(get_con)):
+    """Lightweight timestamp for automatic UI refresh when an AI saves summaries/tags via MCP."""
+    from .arm_organize import ensure_organize_columns
+    ensure_organize_columns(con)
+    c_max = con.execute("SELECT COALESCE(MAX(summarized_at), '') FROM chats").fetchone()[0] or ""
+    v_max = con.execute("SELECT COALESCE(MAX(summarized_at), '') FROM canvases").fetchone()[0] or ""
+    latest = max(str(c_max), str(v_max))
+    return {"latest_summarized_at": latest, "chats_latest": str(c_max), "canvases_latest": str(v_max)}
+
+
+@app.post("/api/organize/save")
+def organize_save(payload: dict = Body(...), con=Depends(get_con)):
+    """Save single or batch AI-generated summaries, general tags, and project assignments (used by MCP & extension auto-reflector)."""
+    from .arm_organize import save_annotation
+    res = save_annotation(
+        con,
+        ROOT,
+        target_type=str(payload.get("target_type") or "chat"),
+        target_id=str(payload.get("target_id") or ""),
+        summary=payload.get("summary"),
+        topics=payload.get("topics"),
+        tags=payload.get("tags"),
+        project_name=payload.get("project_name"),
+        items=payload.get("items"),
+    )
+    if res.get("saved") or res.get("ok"):
+        _bump_rev()
+    return res
+
+
+
+def _chunks(con, cid):
+    rows = con.execute("SELECT text, emb FROM chunks WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
+    if not rows:
+        return [], np.zeros((0, 384), dtype=np.float32)
+    return [r["text"] for r in rows], np.vstack([np.frombuffer(r["emb"], dtype=np.float32) for r in rows])
+
+
+def _why(a_chunks, b_chunks):
+    """Closest passage pair between two chats + the words both passages share."""
+    (at, av), (bt, bv) = a_chunks, b_chunks
+    if not len(av) or not len(bv):
+        return None
+    sim = av @ bv.T
+    i, j = np.unravel_index(int(np.argmax(sim)), sim.shape)
+    wa, wb = Counter(_words(at[i])), Counter(_words(bt[j]))
+    shared = sorted(set(wa) & set(wb), key=lambda w: wa[w] + wb[w], reverse=True)[:5]
+    return {
+        "shared": shared,
+        "match": round(float(sim[i, j]), 3),
+        "this": at[i][:300],
+        "other": bt[j][:300],
+    }
+
+
+
+def _query_centered_snippet(text: str, tokens: list[str], max_chars: int = 260) -> str:
+    from .text_hygiene import clean_display_snippet
+    clean = clean_display_snippet(text or "")
+    if not clean:
+        return ""
+    flat = " ".join(clean.split())
+    if len(flat) <= max_chars:
+        return flat
+    low = flat.lower()
+    best_pos = -1
+    for tok in (tokens or []):
+        if len(tok) < 2:
+            continue
+        p = low.find(tok.lower())
+        if p != -1 and (best_pos == -1 or p < best_pos):
+            best_pos = p
+    if best_pos == -1:
+        return flat[:max_chars].rstrip() + "…"
+    start = max(0, best_pos - max_chars // 3)
+    if start > 0:
+        sp = flat.find(" ", start)
+        if sp != -1 and sp < best_pos:
+            start = sp + 1
+    end = min(len(flat), start + max_chars)
+    snip = flat[start:end].strip()
+    if start > 0:
+        snip = "…" + snip
+    if end < len(flat):
+        snip = snip.rstrip() + "…"
+    return snip
+
+
+def _hybrid_related_chats(
+    con,
+    cid: str | None,
+    query_text: str,
+    k: int = 40,
+    is_web_context: bool = False,
+    include_weak: bool = False,
+) -> list[dict]:
+    try:
+        from .topic_matcher import find_related_chats_sqlite
+        return find_related_chats_sqlite(
+            con,
+            cid=cid,
+            query_text=query_text,
+            k=k,
+            is_web_context=is_web_context,
+            rev=STATUS.get("rev", 1),
+            include_weak=include_weak,
+            coding_sources=tuple(_CODING_SOURCES),
+            web_sources=tuple(_WEB_SOURCES),
+        )
+    except Exception as exc:
+        logger.warning("find_related_chats_sqlite failed, falling back to legacy: %s", exc)
+        return _legacy_hybrid_related_chats(con, cid=cid, query_text=query_text, k=k, is_web_context=is_web_context)
+
+
+def _legacy_hybrid_related_chats(con, cid: str | None, query_text: str, k: int = 40, is_web_context: bool = False) -> list[dict]:
+    from .text_hygiene import clean_bridge_tokens, extract_clean_bigrams, noise_score, sanitize_title
+    ids, mat = load_chat_vectors(con, rev=STATUS.get("rev", 1))
+    seed_parts = [query_text or ""]
+    cid_topic_id = None
+    if cid:
+        row_c = con.execute("SELECT title, source, topic_id FROM chats WHERE id=?", (cid,)).fetchone()
+        if row_c:
+            if row_c["title"]:
+                seed_parts.insert(0, str(row_c["title"]))
+            if (row_c["source"] or "").lower() in _WEB_SOURCES:
+                is_web_context = True
+            cid_topic_id = row_c["topic_id"]
+        cv_rows = con.execute("SELECT title FROM canvases WHERE chat_id=? LIMIT 5", (cid,)).fetchall()
+        for cv in cv_rows:
+            if cv["title"]:
+                seed_parts.insert(0, str(cv["title"]))
+
+    combined_seed = " ".join(seed_parts).strip()
+    raw_bridge = clean_bridge_tokens(combined_seed)
+    kw_tokens = [t for t in raw_bridge if t not in _GENERIC_REL_STOPWORDS][:12]
+    if not kw_tokens:
+        kw_tokens = [w for w in raw_bridge if len(w) >= 4][:6]
+    kw_set = set(kw_tokens)
+    phrases = extract_clean_bigrams(combined_seed)[:6]
+
+    # 1. Semantic vector similarity map
+    vec_scores: dict[str, float] = {}
+    if len(mat):
+        if cid and cid in ids:
+            sims = mat @ mat[ids.index(cid)]
+        elif combined_seed:
+            try:
+                qv = _QUERY_EMBED_POOL.submit(embed_texts, [combined_seed[:1000]]).result(timeout=1.5)[0]
+                sims = mat @ qv
+            except Exception:
+                sims = None
+        else:
+            sims = None
+        if sims is not None:
+            for idx in np.argsort(-sims)[: max(k * 4, 80)]:
+                other_id = ids[int(idx)]
+                if cid and other_id == cid:
+                    continue
+                vec_scores[other_id] = max(0.0, float(sims[int(idx)]))
+
+    # 2. Same-topic + Exact 2-word phrase + FTS5 + Title/Canvas keyword matching
+    kw_scores: dict[str, float] = {}
+    if cid_topic_id is not None:
+        for row in con.execute(
+            "SELECT id FROM chats WHERE topic_id=? ORDER BY updated DESC LIMIT 80",
+            (cid_topic_id,),
+        ).fetchall():
+            ocid = str(row[0] or "")
+            if ocid and ocid != cid:
+                kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), 0.55)
+
+    for ph_str in phrases:
+        pat = f"%{ph_str}%"
+        for row in con.execute(
+            "SELECT id FROM chats WHERE LOWER(COALESCE(title,'')) LIKE ? ORDER BY updated DESC LIMIT 60",
+            (pat,),
+        ).fetchall():
+            ocid = str(row[0] or "")
+            if ocid and ocid != cid:
+                kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), 0.85)
+        for row in con.execute(
+            "SELECT chat_id FROM canvases WHERE chat_id IS NOT NULL AND LOWER(COALESCE(title,'')) LIKE ? ORDER BY updated DESC LIMIT 40",
+            (pat,),
+        ).fetchall():
+            ocid = str(row[0] or "")
+            if ocid and ocid != cid:
+                kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), 0.85)
+        try:
+            for row in con.execute(
+                'SELECT chat_id, bm25(chunks_fts) AS r FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY r ASC LIMIT 80',
+                (f'"{ph_str}"',),
+            ).fetchall():
+                ocid = str(row[0] or "")
+                if ocid and ocid != cid:
+                    kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), 0.75)
+        except Exception:
+            pass
+
+    if kw_tokens:
+        fts_q = " OR ".join(f'"{t}"*' for t in kw_tokens[:8] if len(t) >= 3)
+        if fts_q:
+            try:
+                for row in con.execute(
+                    "SELECT chat_id, bm25(chunks_fts) AS r FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY r ASC LIMIT 160",
+                    (fts_q,),
+                ).fetchall():
+                    ocid = str(row[0] or "")
+                    if cid and ocid == cid:
+                        continue
+                    # Cap single-OR FTS score at 0.55 so incidental 1-word matches don't tie with real topic matches
+                    bm = min(0.55, math.log1p(abs(float(row[1] or 0.0))) / 4.2)
+                    kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), bm)
+            except Exception:
+                pass
+            try:
+                for row in con.execute(
+                    "SELECT c.chat_id, bm25(canvases_fts) AS r FROM canvases_fts JOIN canvases c ON c.rowid = canvases_fts.rowid WHERE canvases_fts MATCH ? ORDER BY r ASC LIMIT 80",
+                    (fts_q,),
+                ).fetchall():
+                    ocid = str(row[0] or "")
+                    if cid and ocid == cid:
+                        continue
+                    bm = min(0.70, math.log1p(abs(float(row[1] or 0.0))) / 3.5)
+                    kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), bm)
+            except Exception:
+                pass
+
+        # Title & Canvas-title LIKE boost for strong topical links (ordered by updated DESC)
+        top_like = kw_tokens[:5]
+        like_sql = " OR ".join("LOWER(COALESCE(title,'')) LIKE ?" for _ in top_like)
+        like_params = [f"%{t}%" for t in top_like]
+        for row in con.execute(f"SELECT id, title FROM chats WHERE {like_sql} ORDER BY updated DESC LIMIT 120", tuple(like_params)).fetchall():
+            ocid = str(row[0])
+            if cid and ocid == cid:
+                continue
+            t_toks = {t for t in clean_bridge_tokens(str(row[1] or "")) if t not in _GENERIC_REL_STOPWORDS}
+            ov = len(kw_set & t_toks) / max(1, min(len(kw_set), 4))
+            if ov > 0:
+                kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), min(1.0, 0.45 + 0.55 * ov))
+        for row in con.execute(f"SELECT chat_id, title FROM canvases WHERE chat_id IS NOT NULL AND ({like_sql}) ORDER BY updated DESC LIMIT 80", tuple(like_params)).fetchall():
+            ocid = str(row[0] or "")
+            if not ocid or (cid and ocid == cid):
+                continue
+            t_toks = {t for t in clean_bridge_tokens(str(row[1] or "")) if t not in _GENERIC_REL_STOPWORDS}
+            ov = len(kw_set & t_toks) / max(1, min(len(kw_set), 4))
+            if ov > 0:
+                kw_scores[ocid] = max(kw_scores.get(ocid, 0.0), min(1.0, 0.45 + 0.55 * ov))
+
+    cand_ids = list(set(vec_scores.keys()) | set(kw_scores.keys()))
+    if not cand_ids:
+        recent = con.execute("SELECT id, title, updated, source FROM chats WHERE LOWER(COALESCE(source, '')) != 'local-canvas' ORDER BY updated DESC LIMIT ?", (k,)).fetchall()
+        return [{"id": r["id"], "title": sanitize_title(r["title"]), "updated": r["updated"], "source": r["source"] or "gemini", "score": 0.0, "why": None} for r in recent if not cid or r["id"] != cid]
+
+    meta_map: dict[str, dict] = {}
+    cv_titles_by_chat: dict[str, list[str]] = {}
+    for batch in _chunked(cand_ids, 900):
+        ph = ",".join("?" for _ in batch)
+        for r in con.execute(f"SELECT id, title, updated, source FROM chats WHERE id IN ({ph})", tuple(batch)).fetchall():
+            meta_map[r["id"]] = dict(r)
+        for r in con.execute(f"SELECT chat_id, title FROM canvases WHERE chat_id IN ({ph})", tuple(batch)).fetchall():
+            if r["title"]:
+                cv_titles_by_chat.setdefault(r["chat_id"], []).append(str(r["title"]))
+
+    scored: list[tuple[float, str, dict, list[str]]] = []
+    for ocid in cand_ids:
+        meta = meta_map.get(ocid)
+        if not meta:
+            continue
+        src_low = (meta.get("source") or "").lower()
+        if src_low == "local-canvas":
+            continue
+        title = sanitize_title(meta.get("title") or ocid)
+        meta["title"] = title
+        v_sim = vec_scores.get(ocid, 0.0)
+        k_sim = kw_scores.get(ocid, 0.0)
+        raw_title_toks = clean_bridge_tokens(title + " " + " ".join(cv_titles_by_chat.get(ocid, [])))
+        title_toks = {t for t in raw_title_toks if t not in _GENERIC_REL_STOPWORDS}
+        shared = sorted(kw_set & title_toks)[:6]
+        t_ov = len(shared) / max(1, min(len(kw_set), 4)) if kw_set else 0.0
+        # Calibrate: pure vector with 0 keyword/title overlap is damped so unrelated chats don't cluster
+        if k_sim == 0.0 and t_ov == 0.0:
+            comb = v_sim * 0.42
+        else:
+            comb = min(0.99, (0.48 * k_sim) + (0.30 * t_ov) + (0.28 * v_sim))
+        if is_web_context and src_low in _CODING_SOURCES and not (t_ov >= 0.5 and len(shared) >= 2):
+            comb *= 0.58
+        scored.append((comb, ocid, meta, shared))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_scored = scored[:k]
+    top_ocids = [ocid for _, ocid, _, _ in top_scored]
+    chunks_by_chat: dict[str, list[tuple[int, str]]] = {}
+    empty_cids: list[int] = []
+    for batch in _chunked(top_ocids, 900):
+        ph = ",".join("?" for _ in batch)
+        q_sql = (
+            "SELECT id, chat_id, text FROM ("
+            "  SELECT id, chat_id, text, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY idx ASC) AS rn"
+            f"  FROM chunks WHERE chat_id IN ({ph})"
+            ") WHERE rn <= 10"
+        )
+        for cr in con.execute(q_sql, tuple(batch)).fetchall():
+            cid_int = int(cr[0])
+            dec_txt = decompress_text(cr[2])
+            if not dec_txt:
+                empty_cids.append(cid_int)
+            chunks_by_chat.setdefault(cr[1], []).append((cid_int, dec_txt))
+    recon_map = reconstruct_chunks(con, empty_cids) if empty_cids else {}
+    out = []
+    for comb, ocid, meta, shared in top_scored:
+        best_snip = ""
+        fallback_snip = ""
+        first_txt = ""
+        for cid_int, dec_txt in chunks_by_chat.get(ocid, ()):
+            txt = dec_txt or recon_map.get(cid_int, "")
+            if not first_txt and txt:
+                first_txt = txt
+            if noise_score(txt) >= 0.50:
+                continue
+            low = txt.lower()
+            has_kw = any(t in low for t in kw_tokens[:6])
+            parts = re.split(r"\[assistant\]", txt, flags=re.IGNORECASE)
+            if len(parts) > 1:
+                ans = " ".join(parts[1:])
+                if has_kw or not best_snip:
+                    cand = _query_centered_snippet(ans, kw_tokens, max_chars=240)
+                    if len(cand) >= 25:
+                        best_snip = cand
+                        if has_kw:
+                            break
+            elif has_kw and not best_snip:
+                best_snip = _query_centered_snippet(txt, kw_tokens, max_chars=240)
+            elif not fallback_snip:
+                fallback_snip = _query_centered_snippet(txt, kw_tokens, max_chars=240)
+        if not best_snip:
+            best_snip = fallback_snip or (_query_centered_snippet(first_txt, kw_tokens, max_chars=240) if first_txt else "")
+        out.append({
+            **meta,
+            "score": round(comb, 3),
+            "why": {
+                "shared": shared,
+                "match": round(comb, 3),
+                "this": combined_seed[:160],
+                "other": best_snip,
+            },
+        })
+    return out
+
+
+@app.get("/api/related/{cid}")
+def related(cid: str, k: int = 40, include_weak: bool = False, con=Depends(get_con)):
+    return _attach_chat_annotations(con, _hybrid_related_chats(con, cid=cid, query_text="", k=k, include_weak=include_weak))
+
+
+@app.post("/api/related_live")
+def related_live(body: dict = Body(...), con=Depends(get_con)):
+    """Find related chats for a given chat_id, url, or free-text query from Gemini."""
+    cid = str(body.get("chat_id") or "").strip() or None
+    url = str(body.get("url") or "").strip() or None
+    text = str(body.get("text") or "").strip()
+    title = str(body.get("title") or "").strip()
+    k = _parse_int(body.get("k"), 40, min_val=1, max_val=100, name="k")
+
+    if not cid and url:
+        canon_id, norm_url, _ = canonicalize_chat_ref(url=url)
+        r = con.execute("SELECT id FROM chats WHERE id=? OR url=? OR url=? LIMIT 1", (canon_id, norm_url, url)).fetchone()
+        if r:
+            cid = r["id"]
+
+    is_web_ctx = bool(url and any(h in url.lower() for h in ("gemini.google.com", "claude.ai", "chatgpt.com", "chat.openai.com", "notebooklm.google.com", "notebook.google.com")))
+    include_weak = bool(body.get("include_weak", False))
+    seed_text = text if (title and text.lower().startswith(title.lower())) else (f"{title} {text}").strip()
+    return _attach_chat_annotations(con, _hybrid_related_chats(con, cid=cid, query_text=seed_text, k=k, is_web_context=is_web_ctx, include_weak=include_weak))
+
+
+_chunk_index = (None, np.zeros(0, dtype=np.int64), None, None, None)
+_chunks_lock = threading.Lock()
+
+_pdx_index_cache = (None, None, None)
+_pdx_lock = threading.Lock()
+
+
+def _fallback_decode_emb_batch(blobs: list) -> tuple[np.ndarray, np.ndarray]:
+    """Graceful fallback decoder for 388/386/1536/768/384-byte embedding blobs."""
+    n = len(blobs)
+    if n == 0:
+        return np.zeros((0, 384), dtype=np.float32), np.zeros((0,), dtype=bool)
+    mat = np.zeros((n, 384), dtype=np.float32)
+    valid = np.zeros((n,), dtype=bool)
+    for i, b in enumerate(blobs):
+        if b is None:
+            continue
+        raw = bytes(b)
+        ln = len(raw)
+        if ln == 1536:
+            mat[i] = np.frombuffer(raw, dtype="<f4", count=384)
+            valid[i] = True
+        elif ln == 768:
+            mat[i] = np.frombuffer(raw, dtype="<f2", count=384).astype(np.float32)
+            valid[i] = True
+        elif ln == 388:
+            scale = np.frombuffer(raw[:4], dtype="<f4", count=1)[0]
+            mat[i] = np.frombuffer(raw[4:], dtype=np.int8, count=384).astype(np.float32) * scale
+            valid[i] = True
+        elif ln == 386:
+            scale = float(np.frombuffer(raw[:2], dtype="<f2", count=1)[0])
+            mat[i] = np.frombuffer(raw[2:], dtype=np.int8, count=384).astype(np.float32) * np.float32(scale)
+            valid[i] = True
+        elif ln == 384:
+            mat[i] = np.frombuffer(raw, dtype=np.int8, count=384).astype(np.float32) / np.float32(127.0)
+            valid[i] = True
+    return mat, valid
+
+
+def _format_chunk_index_return(ids, mat, abtt_mean, scales_f32, return_abtt: bool, return_scales: bool):
+    if return_abtt and return_scales:
+        return (ids, mat, abtt_mean, scales_f32)
+    if return_scales:
+        return (ids, mat, scales_f32)
+    if return_abtt:
+        return (ids, mat, abtt_mean)
+    return (ids, mat)
+
+
+def _get_chunk_index(con, return_abtt: bool = False, return_scales: bool = False):
+    global _chunk_index
+    current_rev = _get_rev()
+    rev, cached_ids, cached_mat, cached_mean, cached_scales = (_chunk_index + (None,))[:5]
+    if rev == current_rev and cached_mat is not None:
+        return _format_chunk_index_return(cached_ids, cached_mat, cached_mean, cached_scales, return_abtt, return_scales)
+
+    with _chunks_lock:
+        current_rev = _get_rev()
+        rev, cached_ids, cached_mat, cached_mean, cached_scales = (_chunk_index + (None,))[:5]
+        if rev == current_rev and cached_mat is not None:
+            return _format_chunk_index_return(cached_ids, cached_mat, cached_mean, cached_scales, return_abtt, return_scales)
+
+        rows = []
+        ce_rows = []
+        try:
+            ce_rows = con.execute(
+                "SELECT chunk_id, emb FROM chunk_embeddings WHERE emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384)"
+            ).fetchall()
+        except Exception:
+            ce_rows = []
+
+        legacy_rows = con.execute(
+            "SELECT id, emb FROM chunks WHERE emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384)"
+        ).fetchall()
+
+        if ce_rows and legacy_rows:
+            merged = {int(r[0]): r[1] for r in legacy_rows}
+            for r in ce_rows:
+                merged[int(r[0])] = r[1]
+            rows = list(merged.items())
+        elif ce_rows:
+            rows = [(int(r[0]), r[1]) for r in ce_rows]
+        else:
+            rows = [(int(r[0]), r[1]) for r in legacy_rows]
+
+        if not rows:
+            empty_ids = np.zeros(0, dtype=np.int64)
+            _chunk_index = (current_rev, empty_ids, None, None, None)
+            return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
+
+        raw_ids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+        blobs = [r[1] for r in rows]
+        try:
+            from .storage_codec import decompress_text, decode_emb_batch
+            f32, valid_mask = decode_emb_batch(blobs)
+        except Exception:
+            f32, valid_mask = _fallback_decode_emb_batch(blobs)
+
+        if valid_mask is not None and not bool(np.all(valid_mask)):
+            ids = raw_ids[valid_mask]
+            f32 = f32[valid_mask]
+        else:
+            ids = raw_ids
+
+        if len(ids) == 0:
+            empty_ids = np.zeros(0, dtype=np.int64)
+            _chunk_index = (current_rev, empty_ids, None, None, None)
+            return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
+
+        abtt_mean = f32.mean(axis=0).astype(np.float32) if len(f32) >= 4 else np.zeros(384, dtype=np.float32)
+        centered = f32 - abtt_mean
+        norms = np.linalg.norm(centered, axis=1, keepdims=True) + 1e-12
+        abtt_f32 = centered / norms
+        max_abs = np.max(np.abs(abtt_f32), axis=1).astype(np.float32)
+        scales_f32 = np.where(max_abs > 1e-12, max_abs / 127.0, 1.0 / 127.0).astype(np.float32)
+        mat = np.clip(np.rint(abtt_f32 / scales_f32[:, None]), -127.0, 127.0).astype(np.int8)
+
+        _chunk_index = (current_rev, ids, mat, abtt_mean, scales_f32)
+        return _format_chunk_index_return(ids, mat, abtt_mean, scales_f32, return_abtt, return_scales)
+
+
+def _get_pdx_index(con):
+    """Lazy loader for the Gen 7 FractalV7PDXAdapter sidecar (data/chunks.fractal_v7)
+    or the legacy IncrementalPDXIndex sidecar (data/chunks.pdx).
+
+    Returns None gracefully if neither sidecar is built, empty, or unavailable.
+    """
+    global _pdx_index_cache
+    v7_dir = DB_PATH.parent / "chunks.fractal_v7"
+    v7_meta = v7_dir / "adapter_meta.json"
+    if v7_meta.exists():
+        try:
+            v7_mtime = v7_meta.stat().st_mtime
+            current_rev = _get_rev()
+            rev, cached_mtime, cached_idx = _pdx_index_cache
+            if rev == current_rev and cached_mtime == v7_mtime and cached_idx is not None:
+                return cached_idx
+            with _pdx_lock:
+                current_rev = _get_rev()
+                rev, cached_mtime, cached_idx = _pdx_index_cache
+                if rev == current_rev and cached_mtime == v7_mtime and cached_idx is not None:
+                    return cached_idx
+                from .fractal_v7 import FractalV7PDXAdapter
+                idx = FractalV7PDXAdapter.load_mmap(v7_dir, use_c_simd=True)
+                if getattr(idx, "active_count", 0) > 0:
+                    _pdx_index_cache = (current_rev, v7_mtime, idx)
+                    return idx
+        except Exception:
+            pass
+
+    pdx_path = DB_PATH.parent / "chunks.pdx"
+    if not pdx_path.exists():
+        return None
+    try:
+        st = pdx_path.stat()
+        if st.st_size <= 0:
+            return None
+        mtime = st.st_mtime
+    except Exception:
+        return None
+
+    current_rev = _get_rev()
+    rev, cached_mtime, cached_idx = _pdx_index_cache
+    if rev == current_rev and cached_mtime == mtime and cached_idx is not None:
+        return cached_idx
+
+    with _pdx_lock:
+        current_rev = _get_rev()
+        rev, cached_mtime, cached_idx = _pdx_index_cache
+        if rev == current_rev and cached_mtime == mtime and cached_idx is not None:
+            return cached_idx
+        try:
+            from .pdx_index import IncrementalPDXIndex
+            if hasattr(IncrementalPDXIndex, "load"):
+                idx = IncrementalPDXIndex.load(pdx_path)
+            else:
+                idx = IncrementalPDXIndex(pdx_path)
+            count = 0
+            try:
+                count = len(idx)
+            except Exception:
+                for attr in ("n_vectors", "count", "size"):
+                    val = getattr(idx, attr, None)
+                    if isinstance(val, int):
+                        count = val
+                        break
+                if count == 0:
+                    ids_attr = getattr(idx, "ids", None)
+                    if ids_attr is not None:
+                        count = len(ids_attr)
+            if count <= 0:
+                _pdx_index_cache = (current_rev, mtime, None)
+                return None
+            _pdx_index_cache = (current_rev, mtime, idx)
+            return idx
+        except Exception:
+            return None
+
+
+def _fetch_chunk_meta(con, chunk_ids_list):
+    """Fetch metadata for only the selected candidate chunk IDs (avoids keeping 40k+ dicts in RAM)."""
+    if not chunk_ids_list:
+        return []
+    rows = []
+    # SQLite parameter limit is 999 on older builds; batch in 900s
+    for batch in _chunked(chunk_ids_list, 900):
+        batch_ids = [int(cid) for cid in batch]
+        placeholders = ",".join("?" for _ in batch_ids)
+        sql = f"""
+            SELECT k.id, k.chat_id, k.idx, k.text as full_text, c.title, c.source, c.topic_id, t.name as topic_name,
+                   COALESCE(c.updated, datetime(c.src_mtime, 'unixepoch'), c.started, '') as updated
+            FROM chunks k
+            JOIN chats c ON k.chat_id = c.id
+            LEFT JOIN topics t ON c.topic_id = t.id
+            WHERE k.id IN ({placeholders})
+        """
+        for r in con.execute(sql, tuple(batch_ids)).fetchall():
+            d = dict(r)
+            dec = decompress_text(d.get("full_text"))
+            d["full_text"] = dec
+            d["preview"] = dec[:300]
+            rows.append(d)
+    missing_ids = [int(r["id"]) for r in rows if not r["full_text"]]
+    if missing_ids:
+        try:
+            recon = reconstruct_chunks(con, missing_ids)
+            for r in rows:
+                if not r["full_text"]:
+                    txt = recon.get(int(r["id"]), "")
+                    r["full_text"] = txt
+                    r["preview"] = txt[:300]
+        except Exception as exc:
+            logger.warning("reconstruct_chunks failed in _fetch_chunk_meta: %s", exc)
+    return rows
+
+
+def _fts5_safe_tokens(text: str) -> list[str]:
+    _RESERVED = {"AND", "OR", "NOT", "NEAR"}
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in re.findall(r"[A-Za-z0-9_]+", text or ""):
+        if tok.upper() in _RESERVED:
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(low)
+    return out
+
+
+def _filtered_chunk_ids(con, topic_id=None, source=None, chat_ids=None, must_words=None, workspace=None):
+    """Return allowed chunk IDs from SQLite when metadata/phrase filters are active, or None if unfiltered.
+
+    Never requires k.emb IS NOT NULL or length(k.emb) == 1536, and uses FTS5 phrase matching
+    + title lookup instead of full-table INSTR(LOWER(k.text)) scans.
+    """
+    if topic_id is None and not source and not chat_ids and not must_words and not workspace:
+        return None
+
+    must_id_set: set[int] | None = None
+    for raw_w in (must_words or []):
+        w = (raw_w or "").strip().lower()
+        if not w:
+            continue
+        w_ids: set[int] = set()
+        toks = _fts5_safe_tokens(w)
+        fts_ok = False
+        if toks:
+            try:
+                if len(toks) > 1:
+                    phrase_expr = '"' + " ".join(toks) + '"'
+                elif len(toks[0]) >= 3:
+                    phrase_expr = f'"{toks[0]}"*'
+                else:
+                    phrase_expr = f'"{toks[0]}"'
+                fts_rows = con.execute(
+                    "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 5000",
+                    (phrase_expr,),
+                ).fetchall()
+                w_ids.update(int(r[0]) for r in fts_rows)
+                fts_ok = True
+            except Exception:
+                fts_ok = False
+        # Also include chunks whose chat title contains the required phrase/word (small chats table)
+        try:
+            title_rows = con.execute(
+                "SELECT k.id FROM chunks k JOIN chats c ON k.chat_id = c.id WHERE INSTR(LOWER(COALESCE(c.title, '')), ?) > 0 LIMIT 5000",
+                (w,),
+            ).fetchall()
+            w_ids.update(int(r[0]) for r in title_rows)
+        except Exception:
+            pass
+        # If FTS5 table failed completely, fall back safely on bounded recent chunks
+        if not fts_ok and not w_ids:
+            try:
+                fb_rows = con.execute(
+                    "SELECT k.id FROM chunks k WHERE INSTR(LOWER(k.text), ?) > 0 LIMIT 2000",
+                    (w,),
+                ).fetchall()
+                w_ids.update(int(r[0]) for r in fb_rows)
+            except Exception:
+                pass
+        if must_id_set is None:
+            must_id_set = w_ids
+        else:
+            must_id_set &= w_ids
+        if not must_id_set:
+            return []
+
+    clauses = []
+    params = []
+    if topic_id is not None:
+        clauses.append("c.topic_id = ?")
+        params.append(topic_id)
+    if source:
+        src_low = source.strip().lower()
+        if src_low == "web":
+            ph_s = ",".join("?" for _ in _WEB_SOURCES)
+            clauses.append(f"LOWER(c.source) IN ({ph_s})")
+            params.extend(_WEB_SOURCES)
+        elif src_low == "coding":
+            ph_s = ",".join("?" for _ in _CODING_SOURCES)
+            clauses.append(f"LOWER(c.source) IN ({ph_s})")
+            params.extend(_CODING_SOURCES)
+        else:
+            clauses.append("LOWER(c.source) = LOWER(?)")
+            params.append(source)
+    if workspace:
+        clauses.append("COALESCE(c.workspace, 'default') = ?")
+        params.append(workspace)
+    if chat_ids:
+        chat_id_list = list(chat_ids)
+        if len(chat_id_list) <= 900:
+            placeholders = ",".join("?" for _ in chat_id_list)
+            clauses.append(f"k.chat_id IN ({placeholders})")
+            params.extend(chat_id_list)
+        else:
+            or_parts = []
+            for batch in _chunked(chat_id_list, 900):
+                ph = ",".join("?" for _ in batch)
+                or_parts.append(f"k.chat_id IN ({ph})")
+                params.extend(batch)
+            clauses.append(f"({' OR '.join(or_parts)})")
+
+    if not clauses:
+        return list(must_id_set) if must_id_set is not None else None
+
+    sql = f"SELECT k.id FROM chunks k JOIN chats c ON k.chat_id = c.id WHERE {' AND '.join(clauses)}"
+    meta_ids = [int(r[0]) for r in con.execute(sql, tuple(params))]
+    if must_id_set is not None:
+        return [cid for cid in meta_ids if cid in must_id_set]
+    return meta_ids
+
+
+def _search_canvases_fts(con, domain_tokens: list[str], phrase: str = "", workspace: str | None = None, limit: int = 180) -> tuple[dict[str, dict], list[dict]]:
+    """Search canvases using canvases_fts (with safe title-only fallback) instead of unindexed content LIKE."""
+    from .text_hygiene import sanitize_title
+    canvas_by_chat: dict[str, dict] = {}
+    canvas_list: list[dict] = []
+    if not domain_tokens:
+        return canvas_by_chat, canvas_list
+
+    fts_terms = [f'"{t.replace(chr(34), "")}"*' if len(t) >= 3 else f'"{t.replace(chr(34), "")}"' for t in domain_tokens[:6] if t.replace(chr(34), "")]
+    if not fts_terms:
+        return canvas_by_chat, canvas_list
+
+    ws_clause = ""
+    ws_params: list = []
+    if workspace:
+        ws_clause = " AND COALESCE(cv.workspace, 'default') = ?"
+        ws_params.append(workspace)
+
+    cv_rows = None
+    try:
+        fts_expr = " OR ".join(fts_terms)
+        cv_rows = con.execute(
+            f"""SELECT cv.id, cv.chat_id, cv.title, substr(cv.content, 1, 2000) AS content, cv.type, cv.updated,
+                       COALESCE(cv.workspace, 'default') AS workspace
+                FROM canvases_fts f
+                JOIN canvases cv ON cv.rowid = f.rowid
+                WHERE canvases_fts MATCH ?
+                  AND length(cv.content) >= 60{ws_clause}
+                ORDER BY bm25(canvases_fts) ASC, cv.updated DESC
+                LIMIT ?""",
+            (fts_expr, *ws_params, int(limit)),
+        ).fetchall()
+    except Exception:
+        cv_rows = None
+
+    if cv_rows is None:
+        try:
+            cv_like = " OR ".join("LOWER(COALESCE(cv.title, '')) LIKE ?" for _ in domain_tokens[:4])
+            cv_params = [f"%{t}%" for t in domain_tokens[:4]]
+            cv_rows = con.execute(
+                f"""SELECT cv.id, cv.chat_id, cv.title, substr(cv.content, 1, 2000) AS content, cv.type, cv.updated,
+                           COALESCE(cv.workspace, 'default') AS workspace
+                    FROM canvases cv
+                    WHERE ({cv_like}) AND length(cv.content) >= 60{ws_clause}
+                    ORDER BY cv.updated DESC LIMIT ?""",
+                (*cv_params, *ws_params, int(limit)),
+            ).fetchall()
+        except Exception:
+            cv_rows = []
+
+    for cr in cv_rows:
+        c_cid = str(cr["chat_id"] or "")
+        ct = sanitize_title(str(cr["title"] or ""))
+        ct_low = ct.lower()
+        cb = str(cr["content"] or "")
+        t_cov = sum(1 for w in domain_tokens if w in ct_low) / max(len(domain_tokens), 1)
+        c_boost = 0.10 + (0.08 * t_cov)
+        if phrase and phrase in ct_low:
+            c_boost = 0.22
+        if len(canvas_list) < 12:
+            canvas_list.append({
+                "id": str(cr["id"] or ""),
+                "chat_id": c_cid,
+                "title": ct,
+                "type": str(cr["type"] or ""),
+                "updated": str(cr["updated"] or ""),
+                "workspace": str(cr["workspace"] or "default"),
+                "snippet": _query_centered_snippet(cb, domain_tokens, max_chars=220),
+            })
+        if not c_cid:
+            continue
+        prev = canvas_by_chat.get(c_cid)
+        if prev is None or c_boost > prev["boost"]:
+            canvas_by_chat[c_cid] = {
+                "title": ct,
+                "content": cb,
+                "boost": c_boost,
+                "title_cov": t_cov,
+            }
+    return canvas_by_chat, canvas_list
+
+
+def _pick_substantive_snippet(con, cid, full_t: str, domain_tokens: list[str]) -> str:
+    from .text_hygiene import noise_score
+    raw = full_t or ""
+    parts = re.split(r"\[assistant\]", raw, flags=re.IGNORECASE)
+    if len(parts) > 1:
+        best_seg = ""
+        best_hits = -1
+        for seg in parts[1:]:
+            if noise_score(seg) >= 0.45:
+                continue
+            low = seg.lower()
+            hits = sum(1 for tok in domain_tokens if tok in low)
+            if hits > best_hits:
+                cand = _query_centered_snippet(seg, domain_tokens, max_chars=260)
+                if len(cand) >= 25:
+                    best_hits = hits
+                    best_seg = cand
+        if best_seg:
+            return best_seg
+    return _query_centered_snippet(raw, domain_tokens, max_chars=260)
+
+
+def _search(
+    con,
+    q: str,
+    k: int = 25,
+    sort: str = "relevance",
+    mode: str = "hybrid",
+    group_by: str = "chat",
+    must_contain: str = "",
+    min_score: float = 0.0,
+    topic_id: int = None,
+    source: str = None,
+    chat_ids=None,
+    workspace: str = None,
+    rerank: bool = False,
+    offset: int = 0,
+    include_weak: bool = False,
+    include_text: bool = True,
+    return_meta: bool = False,
+):
+    from .text_hygiene import _STOPWORDS as _HYG_STOP, clean_display_snippet, noise_score, sanitize_title
+
+    q = (q or "").strip()
+    k = max(1, min(int(k or 25), 200))
+    offset = max(0, int(offset or 0))
+    if not q:
+        if return_meta:
+            return {
+                "results": [],
+                "total": 0,
+                "total_count": 0,
+                "offset": offset,
+                "degraded": None,
+                "diagnostics": {},
+                "canvases": [],
+            }
+        return []
+
+    # Parse quoted terms in query as mandatory: e.g. "god" "goal" -> must_contain
+    quoted = re.findall(r'"([^"]+)"', q)
+    clean_q = re.sub(r'"[^"]+"', ' ', q).strip() or q
+    must_list = list(quoted)
+    if must_contain:
+        must_list.extend([w.strip() for w in re.split(r'[,; ]+', must_contain) if w.strip()])
+    must_words = [w.lower() for w in must_list if len(w) > 1]
+
+    # Retain 2-char domain terms (Q1..Q7, UI, DB, AI, 3D, OS, JS, TS) while stripping filler stopwords
+    _STOP_2 = {"in", "on", "at", "to", "of", "is", "it", "as", "or", "by", "an", "be", "we", "he", "if", "so", "no", "do", "up", "my", "me"}
+    clean_tokens = [
+        w for w in re.findall(r"[a-zA-Z0-9]+", q.lower())
+        if len(w) > 2 or (len(w) == 2 and w not in _STOP_2)
+    ]
+    domain_tokens = [w for w in clean_tokens if w not in _SEARCH_STOPWORDS and w not in _HYG_STOP] or clean_tokens
+    phrase = " ".join(domain_tokens) if len(domain_tokens) >= 2 else ""
+    has_coding_hint = any(w in _CODING_HINT_TOKENS for w in domain_tokens)
+    src_filter_low = (source or "").strip().lower()
+
+    degraded: str | None = None
+    diagnostics: dict = {"engine": "legacy_fallback", "mode": mode}
+
+    fts_dict = {}
+    if domain_tokens and mode in ("hybrid", "exact", "semantic"):
+        # Prefix wildcard on >=3-char tokens avoids FTS5 trailing-punctuation misses
+        fts_terms = [f'"{t}"*' if len(t) >= 3 else f'"{t}"' for t in domain_tokens]
+        if mode in ("hybrid", "exact"):
+            try:
+                if len(fts_terms) >= 2:
+                    and_q = " AND ".join(fts_terms)
+                    and_rows = con.execute(
+                        "SELECT rowid, bm25(chunks_fts) as rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank ASC LIMIT 400",
+                        (and_q,),
+                    ).fetchall()
+                    for r in and_rows:
+                        fts_dict[r[0]] = r[1]
+                or_q = " OR ".join(fts_terms)
+                fts_rows = con.execute(
+                    "SELECT rowid, bm25(chunks_fts) as rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank ASC LIMIT 1000",
+                    (or_q,),
+                ).fetchall()
+                for r in fts_rows:
+                    if r[0] not in fts_dict:
+                        fts_dict[r[0]] = r[1]
+            except Exception:
+                pass
+
+    allowed = _filtered_chunk_ids(
+        con,
+        topic_id=topic_id,
+        source=source,
+        chat_ids=chat_ids,
+        must_words=must_words,
+        workspace=workspace,
+    )
+    allowed_set = set(allowed) if allowed is not None else None
+
+    effective_mode = mode
+    sim_by_id: dict[int, float] = {}
+    meta_rows = []
+
+    if mode == "exact":
+        cand_ids = list(fts_dict.keys())
+        if allowed_set is not None:
+            cand_ids = [cid for cid in cand_ids if cid in allowed_set]
+        if cand_ids:
+            meta_rows = _fetch_chunk_meta(con, cand_ids)
+    else:
+        qv = None
+        try:
+            qv = embed_query(clean_q)
+        except Exception as exc:
+            degraded = "lexical_only"
+            diagnostics["embed_error"] = str(exc)
+
+        chunk_ids, mat, abtt_mean, scales_f32 = (np.zeros(0, dtype=np.int64), None, None, None)
+        if qv is not None:
+            chunk_ids, mat, abtt_mean, scales_f32 = _get_chunk_index(con, return_abtt=True, return_scales=True)
+            if mat is None or len(chunk_ids) == 0:
+                degraded = "lexical_only"
+                diagnostics["embed_matrix_empty"] = True
+
+        if degraded == "lexical_only":
+            # Graceful lexical fallback when embedder fails or chunk embeddings are empty
+            if not fts_dict and domain_tokens:
+                fts_terms = [f'"{t}"*' if len(t) >= 3 else f'"{t}"' for t in domain_tokens]
+                try:
+                    fts_rows = con.execute(
+                        "SELECT rowid, bm25(chunks_fts) as rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank ASC LIMIT 1000",
+                        (" OR ".join(fts_terms),),
+                    ).fetchall()
+                    fts_dict = {r[0]: r[1] for r in fts_rows}
+                except Exception:
+                    pass
+            effective_mode = "exact"
+            cand_ids = list(fts_dict.keys())
+            if allowed_set is not None:
+                cand_ids = [cid for cid in cand_ids if cid in allowed_set]
+            if cand_ids:
+                meta_rows = _fetch_chunk_meta(con, cand_ids)
+        else:
+            if allowed is not None:
+                if not allowed:
+                    sub_ids = np.zeros(0, dtype=np.int64)
+                    sub_mat = np.zeros((0, 384), dtype=np.int8)
+                    sub_scales = np.zeros(0, dtype=np.float32)
+                else:
+                    mask = np.isin(chunk_ids, np.asarray(allowed, dtype=np.int64))
+                    sub_ids = chunk_ids[mask]
+                    sub_mat = mat[mask]
+                    sub_scales = scales_f32[mask] if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
+            else:
+                sub_ids = chunk_ids
+                sub_mat = mat
+                sub_scales = scales_f32 if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
+
+            n_sub = len(sub_ids)
+            if n_sub > 0:
+                qv_eff = np.asarray(qv, dtype=np.float32).reshape(-1)
+                if abtt_mean is not None:
+                    q_c = qv_eff - np.asarray(abtt_mean, dtype=np.float32).reshape(-1)
+                    qv_eff = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
+                sims = np.empty(n_sub, dtype=np.float32)
+                for s in range(0, n_sub, 8192):
+                    e = min(s + 8192, n_sub)
+                    sims[s:e] = (sub_mat[s:e].astype(np.float32) * sub_scales[s:e, None]) @ qv_eff
+
+                cand_limit = min(n_sub, max((k + offset) * 25, 500))
+                if n_sub > cand_limit:
+                    top_idx = np.argpartition(-sims, cand_limit - 1)[:cand_limit]
+                else:
+                    top_idx = np.arange(n_sub)
+
+                sim_by_id = {int(sub_ids[idx]): float(sims[idx]) for idx in top_idx}
+
+            # Include FTS5 matches (including un-embedded chunks) in hybrid mode
+            if fts_dict:
+                if allowed_set is not None:
+                    extra_fts = [cid for cid in fts_dict if cid in allowed_set and cid not in sim_by_id]
+                else:
+                    extra_fts = [cid for cid in fts_dict if cid not in sim_by_id]
+                if extra_fts:
+                    if n_sub > 0:
+                        extra_mask = np.isin(sub_ids, np.asarray(extra_fts, dtype=np.int64))
+                        for idx in np.flatnonzero(extra_mask):
+                            sim_by_id[int(sub_ids[idx])] = float(sims[idx])
+                    for cid in extra_fts:
+                        if cid not in sim_by_id:
+                            sim_by_id[cid] = 0.0
+
+            if sim_by_id:
+                meta_rows = _fetch_chunk_meta(con, list(sim_by_id.keys()))
+
+    # Precompute matching Canvases per chat_id via canvases_fts
+    canvas_by_chat, canvas_list = _search_canvases_fts(
+        con, domain_tokens, phrase=phrase, workspace=workspace, limit=180
+    )
+
+    # Precompute Reciprocal Rank Fusion (RRF, k=60) rank maps
+    sem_ranks = {cid_k: rank + 1 for rank, (cid_k, _) in enumerate(sorted(sim_by_id.items(), key=lambda x: x[1], reverse=True))}
+    fts_ranks = {cid_k: rank + 1 for rank, (cid_k, _) in enumerate(sorted(fts_dict.items(), key=lambda x: x[1]))}
+    _RRF_K = 60
+    _RRF_MAX = 2.0 / (_RRF_K + 1)
+
+    candidates = []
+    for r in meta_rows:
+        cid = r["id"]
+        preview = r["preview"] or ""
+        full_text = r["full_text"] if "full_text" in r.keys() and r["full_text"] else preview
+        title = r["title"] or r["chat_id"]
+        t_lower = (full_text + " " + title).lower()
+        if must_words and not all(w in t_lower for w in must_words):
+            continue
+
+        sim = sim_by_id.get(cid, 0.0)
+        bm = fts_dict.get(cid)
+        token_hits = sum(1 for w in domain_tokens if w in t_lower)
+        token_ratio = token_hits / max(len(domain_tokens), 1)
+
+        title = sanitize_title(title)
+        title_low = title.lower()
+        title_hits = sum(1 for w in domain_tokens if w in title_low) / max(len(domain_tokens), 1)
+        ns = noise_score(full_text)
+        n_pen = round(0.35 * ns, 3) if ns >= 0.35 else 0.0
+        full_low = full_text.lower()
+        phrase_boost = 0.0
+        if phrase:
+            if phrase in title_low:
+                phrase_boost += 0.18
+            elif phrase in full_low:
+                phrase_boost += 0.12
+
+        if effective_mode == "exact":
+            if bm is None:
+                continue
+            bm_norm = min(1.0, math.log1p(abs(bm)) / 3.5)
+            raw_score = (0.42 * bm_norm) + (0.28 * token_ratio) + (0.22 * title_hits) + phrase_boost - n_pen
+        elif effective_mode == "semantic":
+            sem_floor = 0.20 if include_weak else 0.35
+            if min_score == 0 and sim < sem_floor:
+                continue
+            raw_score = sim + (0.5 * phrase_boost) - n_pen
+        else:  # hybrid
+            hyb_floor = 0.22 if include_weak else 0.38
+            if min_score == 0 and bm is None and token_hits == 0 and sim < hyb_floor:
+                continue
+            s_rank = sem_ranks.get(cid)
+            f_rank = fts_ranks.get(cid)
+            rrf = (1.0 / (_RRF_K + s_rank) if s_rank else 0.0) + (1.0 / (_RRF_K + f_rank) if f_rank else 0.0)
+            rrf_norm = rrf / _RRF_MAX
+            raw_score = (rrf_norm * 0.58) + (sim * 0.18) + (token_ratio * 0.12) + (title_hits * 0.10) + phrase_boost - n_pen
+            if token_ratio == 1.0 and len(domain_tokens) >= 2:
+                raw_score += 0.05
+
+        src_val = (r["source"] or "gemini").lower()
+        if src_filter_low != "coding" and not has_coding_hint and src_val in _CODING_SOURCES:
+            raw_score *= 0.82
+        raw_score = max(0.0, min(1.0, raw_score))
+
+        final_score = round(raw_score, 3)
+        if min_score > 0 and final_score < min_score:
+            continue
+
+        candidates.append({
+            "id": cid,
+            "chat_id": r["chat_id"],
+            "title": title,
+            "idx": r["idx"],
+            "preview": preview,
+            "updated": r["updated"],
+            "source": r["source"] or "gemini",
+            "topic_id": r["topic_id"],
+            "topic_name": r["topic_name"] or "",
+            "_raw_score": raw_score,
+            "_noise": ns,
+            "score": final_score,
+            "sim": round(sim, 3),
+            "has_fts": bm is not None,
+        })
+
+    total_count = 0
+    if group_by == "chat":
+        chats_map = {}
+        for c in candidates:
+            cid = c["chat_id"]
+            if cid not in chats_map:
+                chats_map[cid] = {
+                    "chat_id": cid,
+                    "title": c["title"],
+                    "updated": c["updated"],
+                    "source": c["source"],
+                    "topic_id": c["topic_id"],
+                    "topic_name": c["topic_name"],
+                    "best_chunk": c,
+                    "snip_chunk": c,
+                    "matching_chunks": 1,
+                    "max_score": c["score"],
+                }
+            else:
+                chats_map[cid]["matching_chunks"] += 1
+                if c["score"] > chats_map[cid]["max_score"]:
+                    chats_map[cid]["max_score"] = c["score"]
+                    chats_map[cid]["best_chunk"] = c
+                cur_snip = chats_map[cid]["snip_chunk"]
+                if (cur_snip.get("_noise", 0) >= 0.35 and c.get("_noise", 0) < 0.35) or (
+                    c.get("_noise", 0) < 0.35 and c["score"] > cur_snip["score"]
+                ):
+                    chats_map[cid]["snip_chunk"] = c
+
+        chat_results = []
+        for cid, data in chats_map.items():
+            best = data["best_chunk"]
+            snip_c = data["snip_chunk"]
+            cv_hit = canvas_by_chat.get(cid)
+            cv_boost = cv_hit["boost"] if cv_hit else 0.0
+            multi_boost = min(0.04, (data["matching_chunks"] - 1) * 0.01)
+            final_score = round(min(1.0, data["max_score"] + multi_boost + cv_boost), 3)
+            res_item = {
+                "chat_id": cid,
+                "title": data["title"],
+                "chunk_id": snip_c["id"],
+                "preview": snip_c["preview"],
+                "idx": best["idx"],
+                "updated": data["updated"],
+                "source": data["source"],
+                "topic_id": data["topic_id"],
+                "topic_name": data["topic_name"],
+                "score": final_score,
+                "matching_chunks": data["matching_chunks"],
+            }
+            if cv_hit:
+                res_item["matched_canvas_title"] = cv_hit["title"]
+            chat_results.append(res_item)
+
+        if sort == "recent":
+            chat_results.sort(key=lambda x: (x["updated"] or "", x["score"]), reverse=True)
+        else:
+            chat_results.sort(key=lambda x: x["score"], reverse=True)
+        total_count = len(chat_results)
+        top_items = chat_results[offset : offset + k]
+    else:
+        if sort == "recent":
+            candidates.sort(key=lambda x: (x["updated"] or "", x.get("_raw_score", x["score"])), reverse=True)
+        else:
+            candidates.sort(key=lambda x: x.get("_raw_score", x["score"]), reverse=True)
+        total_count = len(candidates)
+        top_items = candidates[offset : offset + k]
+        for it in top_items:
+            it.pop("_raw_score", None)
+            it.pop("_noise", None)
+
+    meta_text_by_id = {int(r["id"]): (r.get("full_text") or r.get("preview") or "") for r in meta_rows if r.get("id") is not None}
+
+    # Optional Stage-2 cross-encoder reranking on top candidates
+    if (rerank or mode == "rerank") and top_items and q:
+        cand_ids = [it.get("chunk_id", it.get("id")) for it in top_items if it.get("chunk_id", it.get("id")) is not None]
+        if cand_ids:
+            missing_rr = [int(cid) for cid in cand_ids if not meta_text_by_id.get(int(cid))]
+            if missing_rr:
+                meta_text_by_id.update(reconstruct_chunks(con, missing_rr))
+            docs = [meta_text_by_id.get(int(cid), it.get("preview", "")) for cid, it in zip(cand_ids, top_items)]
+            try:
+                rr_scores = rerank_texts(q, docs)
+            except Exception as exc:
+                logger.debug("rerank_texts failed: %s", exc)
+                rr_scores = None
+            if rr_scores is not None and len(rr_scores) == len(top_items):
+                for it, rs in zip(top_items, rr_scores):
+                    it["rerank_score"] = round(float(rs), 4)
+                top_items.sort(key=lambda x: x.get("rerank_score", x.get("score", 0.0)), reverse=True)
+
+    # Fetch authentic full text only for the final top-k items
+    if top_items:
+        chunk_ids = [it.get("chunk_id", it.get("id")) for it in top_items if it.get("chunk_id", it.get("id")) is not None]
+        if chunk_ids:
+            missing_ft = [int(cid) for cid in chunk_ids if not meta_text_by_id.get(int(cid))]
+            if missing_ft:
+                meta_text_by_id.update(reconstruct_chunks(con, missing_ft))
+            for it in top_items:
+                cid = it.get("chunk_id", it.get("id"))
+                full_t = meta_text_by_id.get(int(cid), it.get("preview", "")) if cid is not None else it.get("preview", "")
+                if include_text:
+                    it["text"] = full_t
+                snip = _pick_substantive_snippet(con, cid, full_t, domain_tokens)
+                cv_hit = canvas_by_chat.get(it.get("chat_id", ""))
+                if cv_hit and (len(snip) < 35 or noise_score(full_t) >= 0.45 or cv_hit["title_cov"] >= 0.5):
+                    cv_snip = _query_centered_snippet(cv_hit["content"], domain_tokens, max_chars=220)
+                    if len(cv_snip) >= 25:
+                        snip = f"🎨 [Canvas: {cv_hit['title']}] {cv_snip}"
+                it["snippet"] = snip
+                it.pop("chunk_id", None)
+                it.pop("preview", None)
+
+    if return_meta:
+        _attach_chat_artifacts_summary(con, top_items)
+        return {
+            "results": _attach_chat_annotations(con, top_items),
+            "total": total_count,
+            "total_count": total_count,
+            "offset": offset,
+            "degraded": degraded,
+            "diagnostics": diagnostics,
+            "canvases": canvas_list,
+        }
+    return top_items
+
+
+_prod_search_engine_lock = threading.Lock()
+_prod_search_engine_instance = None
+
+
+def _get_production_search_engine():
+    global _prod_search_engine_instance
+    if _prod_search_engine_instance is not None:
+        return _prod_search_engine_instance
+    with _prod_search_engine_lock:
+        if _prod_search_engine_instance is not None:
+            return _prod_search_engine_instance
+        try:
+            from .search_engine import ProductionSearchEngine
+            _prod_search_engine_instance = ProductionSearchEngine()
+        except Exception:
+            _prod_search_engine_instance = None
+        return _prod_search_engine_instance
+
+
+from concurrent.futures import ThreadPoolExecutor as _EmbedPoolExecutor, TimeoutError as _EmbedTimeoutError
+_QUERY_EMBED_POOL = _EmbedPoolExecutor(max_workers=1)
+
+
+def _embed_query_bounded(text: str, timeout_s: float = 1.8):
+    fut = _QUERY_EMBED_POOL.submit(embed_query, text)
+    try:
+        return fut.result(timeout=timeout_s)
+    except _EmbedTimeoutError:
+        raise TimeoutError("Embedding model warming/busy; degraded to lexical_only")
+
+
+@app.get("/api/search")
+def search(
+    q: str = "",
+    k: int = 25,
+    limit: Optional[int] = None,
+    sort: str = "relevance",
+    mode: str = "hybrid",
+    group_by: str = "chat",
+    must_contain: str = "",
+    min_score: float = 0.0,
+    topic_id: int = None,
+    source: str = None,
+    workspace: str = None,
+    rerank: bool = False,
+    offset: int = 0,
+    include_weak: bool = False,
+    include_text: bool = True,
+    role: str = None,
+    since: str = None,
+    con=Depends(get_con),
+):
+    q_str = (q or "").strip()
+    effective_k = limit if limit is not None else k
+    k = max(1, min(int(effective_k if effective_k is not None else 25), 200))
+    offset = max(0, int(offset or 0))
+    if not math.isfinite(min_score):
+        min_score = 0.0
+    if not q_str:
+        return {
+            "results": [],
+            "total": 0,
+            "total_count": 0,
+            "offset": offset,
+            "degraded": None,
+            "diagnostics": {},
+            "canvases": [],
+        }
+
+    engine = _get_production_search_engine()
+    if engine is not None:
+        try:
+            emb_ids, emb_mat, abtt_mean, emb_scales = _get_chunk_index(con, return_abtt=True, return_scales=True)
+            pdx_idx = _get_pdx_index(con)
+            embed_failed = {"flag": False, "error": None}
+
+            def _safe_embed(text: str):
+                try:
+                    return _embed_query_bounded(text, timeout_s=1.8)
+                except Exception as exc:
+                    embed_failed["flag"] = True
+                    embed_failed["error"] = str(exc)
+                    return None
+
+            search_kwargs = dict(
+                mode=mode,
+                limit=k,
+                offset=offset,
+                group_by=group_by,
+                source=source,
+                workspace=workspace,
+                topic_id=topic_id,
+                must_contain=must_contain,
+                min_score=min_score,
+                include_weak=include_weak,
+                role=role,
+                since=since,
+                embed_fn=_safe_embed,
+                emb_ids=emb_ids,
+                emb_mat=emb_mat,
+                abtt_mean=abtt_mean,
+                emb_is_abtt_int8=True,
+            )
+            try:
+                _sig_params = inspect.signature(engine.search).parameters
+                if pdx_idx is not None and "pdx_index" in _sig_params:
+                    search_kwargs["pdx_index"] = pdx_idx
+                if emb_scales is not None and "emb_scales" in _sig_params:
+                    search_kwargs["emb_scales"] = emb_scales
+            except Exception:
+                pass
+            res = engine.search(con, q_str, **search_kwargs)
+            items = list(res.get("results") or [])
+            scribe_total_extra = 0
+            sp = get_scribe_db_path()
+            if sp.exists() and sp != DB_PATH and (not source or source.lower() == "scribe"):
+                s_con = None
+                try:
+                    s_con = connect_scribe(init=False)
+                    has_chats = s_con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats'").fetchone()
+                    if has_chats:
+                        s_kwargs = dict(search_kwargs)
+                        s_kwargs["limit"] = k + offset
+                        s_kwargs["offset"] = 0
+                        s_kwargs.pop("emb_ids", None)
+                        s_kwargs.pop("emb_mat", None)
+                        s_kwargs.pop("abtt_mean", None)
+                        s_kwargs.pop("emb_scales", None)
+                        s_kwargs.pop("pdx_index", None)
+                        s_res = engine.search(s_con, q_str, **s_kwargs)
+                        s_items = list(s_res.get("results") or [])
+                        if s_items:
+                            scribe_total_extra = int(s_res.get("total_count", len(s_items)))
+                            s_missing = [
+                                int(it["chunk_id"])
+                                for it in s_items
+                                if it.get("chunk_id") is not None
+                                and (not str(it.get("snippet") or "").strip() or (include_text and not str(it.get("text") or "").strip()))
+                            ]
+                            if s_missing:
+                                try:
+                                    s_recon = reconstruct_chunks(s_con, s_missing)
+                                    for it in s_items:
+                                        cid_val = it.get("chunk_id")
+                                        if cid_val is None:
+                                            continue
+                                        rt = s_recon.get(int(cid_val), "")
+                                        if rt:
+                                            if include_text and not str(it.get("text") or "").strip():
+                                                it["text"] = rt
+                                            if not str(it.get("snippet") or "").strip():
+                                                it["snippet"] = _pick_substantive_snippet(s_con, cid_val, rt, _fts5_safe_tokens(q_str))
+                                except Exception:
+                                    pass
+                            seen_keys = {(str(it.get("chat_id") or ""), str(it.get("chunk_id") or "")) for it in items}
+                            for it in s_items:
+                                it.setdefault("db", "scribe")
+                                key = (str(it.get("chat_id") or ""), str(it.get("chunk_id") or ""))
+                                if key not in seen_keys:
+                                    seen_keys.add(key)
+                                    items.append(it)
+                            if sort == "recent":
+                                items.sort(key=lambda x: (x.get("updated") or "", x.get("score", 0.0)), reverse=True)
+                            else:
+                                items.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+                            items = items[:k]
+                except Exception:
+                    pass
+                finally:
+                    if s_con is not None:
+                        s_con.close()
+            if sort == "recent" and items:
+                items.sort(key=lambda x: (x.get("updated") or "", x.get("score", 0.0)), reverse=True)
+            if (rerank or mode == "rerank") and items:
+                docs = [str(it.get("text") or it.get("snippet") or it.get("title") or "") for it in items]
+                try:
+                    rr_scores = rerank_texts(q_str, docs)
+                except Exception:
+                    rr_scores = None
+                if rr_scores is not None and len(rr_scores) == len(items):
+                    for it, rs in zip(items, rr_scores):
+                        it["rerank_score"] = round(float(rs), 4)
+                    items.sort(key=lambda x: x.get("rerank_score", x.get("score", 0.0)), reverse=True)
+            domain_tokens = _fts5_safe_tokens(q_str)
+            missing_cids = [
+                int(it["chunk_id"])
+                for it in items
+                if it.get("chunk_id") is not None
+                and (not str(it.get("snippet") or "").strip() or (include_text and not str(it.get("text") or "").strip()))
+            ]
+            if missing_cids:
+                try:
+                    recon_map = reconstruct_chunks(con, missing_cids)
+                    for it in items:
+                        cid_val = it.get("chunk_id")
+                        if cid_val is None:
+                            continue
+                        recon_t = recon_map.get(int(cid_val), "")
+                        if not recon_t:
+                            continue
+                        if include_text and not str(it.get("text") or "").strip():
+                            it["text"] = recon_t
+                        if not str(it.get("snippet") or "").strip():
+                            it["snippet"] = _pick_substantive_snippet(con, cid_val, recon_t, domain_tokens)
+                except Exception:
+                    pass
+            if not include_text:
+                for it in items:
+                    if not it.get("snippet") and it.get("text"):
+                        it["snippet"] = str(it["text"])[:260]
+                    it.pop("text", None)
+            phrase = " ".join(domain_tokens) if len(domain_tokens) >= 2 else ""
+            _, canvas_list = _search_canvases_fts(
+                con, domain_tokens, phrase=phrase, workspace=workspace, limit=20
+            )
+            degraded = res.get("degraded")
+            if degraded is None and (embed_failed["flag"] or (mode != "exact" and (emb_mat is None or len(emb_ids) == 0))):
+                degraded = "lexical_only"
+            diagnostics = dict(res.get("diagnostics") or {})
+            if embed_failed["error"]:
+                diagnostics["embed_error"] = embed_failed["error"]
+            _attach_chat_artifacts_summary(con, items)
+            total_count = int(res.get("total_count", len(items))) + int(locals().get("scribe_total_extra", 0))
+            return {
+                "results": _attach_chat_annotations(con, items),
+                "total": total_count,
+                "total_count": total_count,
+                "offset": offset,
+                "degraded": degraded,
+                "diagnostics": diagnostics,
+                "canvases": canvas_list,
+            }
+        except Exception:
+            pass
+
+    return _search(
+        con,
+        q_str,
+        k=k,
+        sort=sort,
+        mode=mode,
+        group_by=group_by,
+        must_contain=must_contain,
+        min_score=min_score,
+        topic_id=topic_id,
+        source=source,
+        workspace=workspace,
+        rerank=rerank,
+        offset=offset,
+        include_weak=include_weak,
+        include_text=include_text,
+        return_meta=True,
+    )
+
+
+
+@app.get("/api/search/stream")
+async def search_stream(
+    request: Request,
+    q: str = "",
+    k: int = 25,
+    limit: Optional[int] = None,
+    sort: str = "relevance",
+    mode: str = "hybrid",
+    group_by: str = "chat",
+    must_contain: str = "",
+    min_score: float = 0.0,
+    topic_id: int = None,
+    source: str = None,
+    workspace: str = None,
+    rerank: bool = False,
+    offset: int = 0,
+    include_weak: bool = False,
+    include_text: bool = True,
+    role: str = None,
+    since: str = None,
+):
+    """2-stage SSE streaming search: instant FTS5 lexical hits first, then full hybrid/semantic."""
+    q_str = (q or "").strip()
+    effective_k = limit if limit is not None else k
+    k = max(1, min(int(effective_k if effective_k is not None else 25), 200))
+    offset = max(0, int(offset or 0))
+    if not math.isfinite(min_score):
+        min_score = 0.0
+    mode_norm = (mode or "hybrid").strip().lower()
+
+    def _sse(payload: dict) -> str:
+        return "data: " + json.dumps(payload, ensure_ascii=False, default=str) + "\n\n"
+
+    async def _gen():
+        if not q_str:
+            yield _sse({
+                "stage": "final",
+                "done": True,
+                "results": [],
+                "total": 0,
+                "total_count": 0,
+                "offset": offset,
+                "degraded": None,
+                "diagnostics": {},
+                "canvases": [],
+            })
+            return
+
+        con = connect()
+        try:
+            stage1_error: str | None = None
+            # Stage 1: Instant lexical FTS5 pass when hybrid/semantic on first page
+            if mode_norm in ("hybrid", "semantic") and offset == 0:
+                t0 = time.time()
+                try:
+                    lex_res = await asyncio.to_thread(
+                        search,
+                        q=q_str,
+                        k=k,
+                        sort=sort,
+                        mode="exact",
+                        group_by=group_by,
+                        must_contain=must_contain,
+                        min_score=min_score,
+                        topic_id=topic_id,
+                        source=source,
+                        workspace=workspace,
+                        rerank=False,
+                        offset=0,
+                        include_weak=include_weak,
+                        include_text=include_text,
+                        role=role,
+                        since=since,
+                        con=con,
+                    )
+                    if isinstance(lex_res, dict):
+                        lex_payload = dict(lex_res)
+                    else:
+                        lex_payload = {"results": list(lex_res or []), "total_count": len(lex_res or [])}
+                    lex_payload["stage"] = "lexical"
+                    lex_payload["done"] = False
+                    lex_payload["elapsed_ms"] = round((time.time() - t0) * 1000.0, 2)
+                    yield _sse(lex_payload)
+                except Exception as exc:
+                    stage1_error = str(exc)
+                    logger.warning("search_stream Stage 1 lexical pass failed: %s", exc)
+                    yield _sse({
+                        "stage": "lexical",
+                        "done": False,
+                        "results": [],
+                        "total_count": 0,
+                        "diagnostics": {"stage1_error": stage1_error},
+                        "elapsed_ms": round((time.time() - t0) * 1000.0, 2),
+                    })
+
+            if await request.is_disconnected():
+                return
+
+            # Stage 2: Full requested search mode (hybrid / semantic / exact)
+            t1 = time.time()
+            final_res = await asyncio.to_thread(
+                search,
+                q=q_str,
+                k=k,
+                sort=sort,
+                mode=mode_norm,
+                group_by=group_by,
+                must_contain=must_contain,
+                min_score=min_score,
+                topic_id=topic_id,
+                source=source,
+                workspace=workspace,
+                rerank=rerank,
+                offset=offset,
+                include_weak=include_weak,
+                include_text=include_text,
+                role=role,
+                since=since,
+                con=con,
+            )
+            if isinstance(final_res, dict):
+                final_payload = dict(final_res)
+            else:
+                final_payload = {"results": list(final_res or []), "total_count": len(final_res or [])}
+            if stage1_error:
+                final_payload.setdefault("diagnostics", {})["stage1_error"] = stage1_error
+            final_payload["stage"] = "final"
+            final_payload["done"] = True
+            final_payload["elapsed_ms"] = round((time.time() - t1) * 1000.0, 2)
+            yield _sse(final_payload)
+        except Exception as exc:
+            yield _sse({"stage": "error", "done": True, "error": str(exc)})
+        finally:
+            con.close()
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+@app.get("/api/topics")
+def list_topics(con=Depends(get_con)):
+    rows = con.execute("""
+        SELECT t.id, t.name, count(c.id) as count
+        FROM topics t
+        LEFT JOIN chats c ON t.id = c.topic_id
+        GROUP BY t.id
+        HAVING count > 0
+        ORDER BY count DESC, t.name ASC
+    """).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/sources")
+def list_sources(con=Depends(get_con)):
+    rows = con.execute("SELECT DISTINCT source FROM chats WHERE source IS NOT NULL ORDER BY source").fetchall()
+    return [r[0] for r in rows]
+
+
+
+@app.post("/api/pack")
+def pack(body: dict = Body(...), con=Depends(get_con)):
+    """Build a paste-ready context pack.
+    body: {query?: str, chat_ids?: [..], topic_id?: int, max_chars?: int}"""
+    max_chars = _parse_int(body.get("max_chars"), 12000, min_val=200, max_val=500000, name="max_chars")
+    raw_ids = body.get("chat_ids")
+    if raw_ids is None:
+        ids = []
+    elif isinstance(raw_ids, list):
+        ids = [str(i).strip() for i in raw_ids if i is not None and str(i).strip()]
+    else:
+        raise HTTPException(400, detail="chat_ids must be a list")
+    if body.get("topic_id") is not None:
+        tid_val = _parse_int(body.get("topic_id"), 0, name="topic_id")
+        ids += [r["id"] for r in con.execute("SELECT id FROM chats WHERE topic_id=?", (tid_val,))]
+    q = str(body.get("query") or "").strip()
+    parts, used = [], 0
+    header = "Context from my previous chats (use as background; ask if anything is unclear):\n"
+    if q:
+        hits = _search(con, q, k=40, chat_ids=ids or None)
+        for h in hits:
+            body_txt = h.get("text") or h.get("snippet") or ""
+            block = f"--- {h['title']} (chat {h['chat_id'][:8]}, relevance {h['score']}) ---\n{body_txt}\n"
+            if used + len(block) > max_chars:
+                break
+            parts.append(block)
+            used += len(block)
+    elif ids:
+        per_chat_budget = max(400, (max_chars - len(header)) // len(ids))
+        for cid in ids:
+            c = con.execute("SELECT title, started FROM chats WHERE id=?", (cid,)).fetchone()
+            if not c:
+                continue
+            msgs = con.execute("SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
+            full_text = "\n\n".join(f"[{m['role']}] {decompress_text(m['text'])}" for m in msgs)
+            title_hdr = f"=== {c['title']} ({(c['started'] or '')[:10]}) ===\n"
+            budget = min(per_chat_budget, max_chars - used)
+            if budget <= 200:
+                break
+            body_budget = max(100, budget - len(title_hdr) - 1)
+            if len(full_text) <= body_budget:
+                slice_text = full_text
+            else:
+                half = body_budget // 2
+                slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
+            block = title_hdr + slice_text + "\n"
+            parts.append(block)
+            used += len(block)
+    return PlainTextResponse(header + "\n".join(parts))
+
+
+@app.post("/api/topic/rename")
+def rename(body: dict = Body(...), con=Depends(get_con)):
+    if "id" not in body or "name" not in body:
+        raise HTTPException(400, detail="Both 'id' and 'name' are required")
+    tid = _parse_int(body.get("id"), 0, name="id")
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, detail="Topic 'name' cannot be empty")
+    con.execute("UPDATE topics SET name=?, user_named=1 WHERE id=?", (name, tid))
+    con.commit()
+    _bump_rev()
+    return {"ok": True}
+
+
+@app.post("/api/topics/recluster")
+def topics_recluster(threshold: float = 0.68, con=Depends(get_con)):
+    if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        raise HTTPException(400, detail="threshold must be in (0, 1]")
+    from .topics import recluster
+    n = recluster(con, threshold=threshold)
+    _bump_rev()
+    return {"ok": True, "clusters": n}
+
+
+@app.post("/api/chat/move")
+def move(body: dict = Body(...), con=Depends(get_con)):
+    chat_id = str(body.get("chat_id") or "").strip()
+    if not chat_id:
+        raise HTTPException(400, detail="'chat_id' is required")
+    tid = body.get("topic_id")
+    if tid is not None:
+        tid = _parse_int(tid, 0, name="topic_id")
+    elif body.get("new_topic"):
+        new_topic = str(body.get("new_topic") or "").strip()
+        if not new_topic:
+            raise HTTPException(400, detail="'new_topic' cannot be empty")
+        tid = con.execute("INSERT INTO topics(name, user_named) VALUES(?,1)", (new_topic,)).lastrowid
+    con.execute("UPDATE chats SET topic_id=?, topic_locked=1 WHERE id=?", (tid, chat_id))
+    con.commit()
+    _bump_rev()
+    return {"ok": True, "topic_id": tid}
+
+
+STATUS = {"state": "idle", "done": 0, "total": 0, "last": None, "error": None, "rev": 1}
+_rev_lock = threading.Lock()
+_wake = threading.Event()
+_threshold = 0.80
+AUTO_SECONDS = 120
+
+
+def _get_rev() -> int:
+    with _rev_lock:
+        return int(STATUS.get("rev", 1))
+
+
+def _bump_rev():
+    global _chunk_index, _pdx_index_cache
+    with _rev_lock:
+        STATUS["rev"] = int(STATUS.get("rev", 1)) + 1
+    with _chunks_lock:
+        _chunk_index = (None, np.zeros(0, dtype=np.int64), None, None, None)
+    with _pdx_lock:
+        _pdx_index_cache = (None, None, None)
+    invalidate_vectors_cache()
+
+
+def _run_once():
+    STATUS.update(state="ingesting", done=0, total=0, error=None)
+    con = connect()
+    try:
+        new_ag, skip_ag, fail_ag = ingest_antigravity(con)
+        new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
+        new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
+        INBOX.mkdir(parents=True, exist_ok=True)
+        new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
+
+        new = new_ag + new_ai + new_gchat + new_inbox
+        skip = skip_ag + skip_ai + skip_gchat + skip_inbox
+        fail = fail_ag + fail_ai + fail_gchat + fail_inbox
+
+        STATUS["state"] = "embedding"
+        embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
+
+        has_topics = bool(con.execute("SELECT 1 FROM topics LIMIT 1").fetchone())
+        unassigned_count = con.execute("SELECT count(*) FROM chats WHERE topic_id IS NULL AND emb IS NOT NULL").fetchone()[0]
+
+        # Recluster whenever database has no topics yet, any unassigned chats exist, or forced manually
+        if not has_topics or unassigned_count >= 1 or _force_now.is_set():
+            STATUS["state"] = "grouping"
+            recluster(con, _threshold)
+
+        try:
+            alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
+            if new > 0 or alias_cnt == 0:
+                from .search_engine import extract_acronyms_from_db
+                extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
+        except Exception:
+            pass
+        STATUS["last"] = {"new": new, "unchanged": skip, "failed": fail, "embedded": embedded}
+        if new or embedded:
+            _bump_rev()
+    except Exception as e:  # log and keep the worker alive
+        STATUS["error"] = str(e)
+        print(f"[sync error] {e}")
+    finally:
+        con.close()
+        STATUS["state"] = "idle"
+        gc.collect()
+
+
+_last_run = 0.0
+_MIN_INTERVAL = 30.0  # minimum seconds between background ingests
+_force_now = threading.Event()
+
+
+def _worker():
+    global _last_run
+    time.sleep(2.5)
+    while True:
+        _run_once()
+        _last_run = time.time()
+        # Wait up to AUTO_SECONDS or until woken by sync trigger
+        _wake.wait(AUTO_SECONDS)
+        _wake.clear()
+        
+        # If triggered manually via force_now, bypass the minimum interval delay
+        if _force_now.is_set():
+            _force_now.clear()
+        else:
+            elapsed = time.time() - _last_run
+            if elapsed < _MIN_INTERVAL:
+                time.sleep(_MIN_INTERVAL - elapsed)
+
+
+_writer_queue: queue.Queue = queue.Queue(maxsize=256)
+
+
+_INLINE_CMD_RE = re.compile(
+    r"^\s*ctx:(mem|memory|task|todo|skill|forget)\b[:\s]+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _apply_inline_ctx_commands(con: sqlite3.Connection, payload: dict, chat_id: str) -> list[dict]:
+    """Parse plain-text `ctx:mem`, `ctx:task`, `ctx:skill`, `ctx:forget` commands in user messages during ingest.
+
+    Strictly scoped to persistent storage (`memory_notes`) with idempotent SQLite deduplication so
+    re-ingesting the same chat never creates duplicate records.
+    """
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return []
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS parsed_inline_commands (
+            chat_id TEXT NOT NULL,
+            msg_idx INTEGER NOT NULL,
+            cmd_hash TEXT NOT NULL,
+            cmd_type TEXT NOT NULL,
+            payload TEXT,
+            applied_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, msg_idx, cmd_hash)
+        )
+        """
+    )
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    workspace = str(payload.get("workspace") or "default").strip() or "default"
+    applied: list[dict] = []
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").strip().lower()
+        if role not in ("user", "human", "me", ""):
+            continue
+        text = str(m.get("text") or m.get("content") or "")
+        if "ctx:" not in text.lower():
+            continue
+        for raw_line in text.splitlines():
+            match = _INLINE_CMD_RE.match(raw_line)
+            if not match:
+                continue
+            cmd = match.group(1).lower()
+            arg = match.group(2).strip()
+            if not arg:
+                continue
+            norm_cmd = "mem" if cmd in ("mem", "memory") else ("task" if cmd in ("task", "todo") else cmd)
+            chash = hashlib.sha256(f"{norm_cmd}:{arg}".encode("utf-8")).hexdigest()[:24]
+            exists = con.execute(
+                "SELECT 1 FROM parsed_inline_commands WHERE chat_id=? AND msg_idx=? AND cmd_hash=?",
+                (chat_id, idx, chash),
+            ).fetchone()
+            if exists:
+                continue
+
+            if norm_cmd == "mem":
+                title = (arg[:72] + ("..." if len(arg) > 72 else ""))
+                con.execute(
+                    "INSERT INTO memory_notes (title, content, tags, category, entity_key, status, workspace, created, updated) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                    (title, arg, "inline_ctx,memory", "inline_memory", chat_id, workspace, now_iso, now_iso),
+                )
+            elif norm_cmd == "task":
+                title = (arg[:72] + ("..." if len(arg) > 72 else ""))
+                con.execute(
+                    "INSERT INTO memory_notes (title, content, tags, category, entity_key, status, workspace, created, updated) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                    (title, arg, "inline_ctx,task", "task", chat_id, workspace, now_iso, now_iso),
+                )
+            elif norm_cmd == "skill":
+                if ":" in arg:
+                    sk_name, sk_rule = arg.split(":", 1)
+                else:
+                    parts = arg.split(None, 1)
+                    sk_name = parts[0]
+                    sk_rule = parts[1] if len(parts) > 1 else arg
+                sk_name = sk_name.strip().lower().replace(" ", "-")
+                sk_rule = sk_rule.strip()
+                if sk_rule:
+                    con.execute(
+                        "INSERT INTO memory_notes (title, content, tags, category, entity_key, status, workspace, created, updated) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                        (f"skill:{sk_name}", sk_rule, f"inline_ctx,skill,{sk_name}", "skill_rule", sk_name, workspace, now_iso, now_iso),
+                    )
+            elif norm_cmd == "forget":
+                like = f"%{arg}%"
+                con.execute(
+                    "UPDATE memory_notes SET status='archived', updated=? WHERE status='active' AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)",
+                    (now_iso, like, like, like),
+                )
+
+            con.execute(
+                "INSERT INTO parsed_inline_commands (chat_id, msg_idx, cmd_hash, cmd_type, payload, applied_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (chat_id, idx, chash, norm_cmd, arg, now_iso),
+            )
+            applied.append({"type": norm_cmd, "payload": arg, "msg_idx": idx})
+    if applied:
+        con.commit()
+    return applied
+
+
+def _writer_loop():
+    retry_delays = (0.4, 0.8, 1.6, 3.2, 5.0)
+    while True:
+        payload = _writer_queue.get()
+        try:
+            last_err = None
+            for attempt in range(len(retry_delays) + 1):
+                con = connect()
+                try:
+                    con.execute("PRAGMA busy_timeout = 60000")
+                    changed_info = {}
+                    ok, _res = ingest_payload(con, payload, changed_out=changed_info)
+                    if ok:
+                        ing_cid = str(changed_info.get("chat_id") or payload.get("chat_id") or payload.get("id") or "")
+                        try:
+                            from .sync_status import mark_chat_synced
+                            mark_chat_synced(
+                                con,
+                                ing_cid,
+                                title=str(payload.get("title") or ""),
+                                source=str(payload.get("source") or ""),
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            cmds_applied = _apply_inline_ctx_commands(con, payload, ing_cid)
+                            if cmds_applied:
+                                print(f"[inline-cmd] Applied {len(cmds_applied)} ctx: command(s) from {ing_cid}: {[c['type'] for c in cmds_applied]}")
+                        except Exception as ic_err:
+                            print(f"[inline-cmd] Error parsing inline commands: {ic_err}")
+                        try:
+                            from . import skills_library
+                            hres = skills_library.harvest_from_payload(payload)
+                            if hres.get("harvested_count", 0) > 0:
+                                print(f"[skills] Auto-scraped {hres['harvested_count']} skill(s) into skills/: {[x['slug'] for x in hres['harvested']]}")
+                        except Exception:
+                            pass
+                    if ok and changed_info.get("changed"):
+                        _bump_rev()
+                        _wake.set()
+                    last_err = None
+                    break
+                except sqlite3.OperationalError as e:
+                    msg = str(e).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < len(retry_delays):
+                        last_err = e
+                        time.sleep(retry_delays[attempt])
+                        continue
+                    raise
+                finally:
+                    con.close()
+            if last_err is not None:
+                print(f"[writer] Error ingesting queued payload after retries: {last_err}")
+        except Exception as e:
+            print(f"[writer] Error ingesting queued payload: {e}")
+        finally:
+            _writer_queue.task_done()
+
+
+def _start_worker():
+    init_db()
+    threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_writer_loop, daemon=True).start()
+    try:
+        from .cloud_sync import cloud_sync
+        cloud_sync.flush_on_startup()
+    except Exception:
+        pass
+    def _startup_skill_harvest():
+        try:
+            from . import skills_library
+            hres = skills_library.harvest_all_skills(overwrite=False)
+            if hres.get("harvested_count", 0) > 0:
+                print(f"[skills] Harvested {hres['harvested_count']} skill(s) into skills/ ({hres['total_in_library']} total)")
+        except Exception:
+            pass
+    threading.Thread(target=_startup_skill_harvest, daemon=True).start()
+
+    def _startup_remediate_canvases():
+        try:
+            from .ingest import remediate_legacy_canvas_extensions
+            with connect() as rcon:
+                res = remediate_legacy_canvas_extensions(rcon)
+                if res.get("remediated"):
+                    _bump_rev()
+                    print(f"[canvas-remediate] Fixed {res['remediated']} legacy .md canvas extension(s)", flush=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_startup_remediate_canvases, daemon=True).start()
+
+
+@app.get("/api/status")
+def status():
+    return STATUS
+
+
+@app.post("/api/ingest/chat")
+def ingest_chat(payload: dict = Body(...)):
+    """Accepts JSON chat payload from browser extension or userscript and queues for single-writer DB ingest."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise HTTPException(400, detail="messages must be a non-empty list")
+    try:
+        _writer_queue.put_nowait(payload)
+    except queue.Full:
+        raise HTTPException(503, detail="ingest queue full; retry shortly")
+    return JSONResponse({"ok": True, "queued": True, "status": "accepted"}, status_code=202)
+
+
+@app.get("/api/workspaces")
+def list_workspaces(con=Depends(get_con)):
+    rows = con.execute(
+        """
+        SELECT DISTINCT COALESCE(workspace, 'default') AS ws FROM chats
+        UNION
+        SELECT DISTINCT COALESCE(workspace, 'default') AS ws FROM memory_notes
+        ORDER BY ws ASC
+        """
+    ).fetchall()
+    return {"workspaces": [r[0] for r in rows] or ["default"]}
+
+
+@app.get("/api/graph/context")
+def api_graph_context(seed: str = "", max_hops: int = 2, at_time: Optional[str] = None, limit: int = 25, con=Depends(get_con)):
+    from .graph import graph_context
+    max_hops = max(1, min(int(max_hops), 5))
+    limit = max(1, min(int(limit), 200))
+    return graph_context(con, seed_ref=seed, max_hops=max_hops, at_time=at_time, limit=limit)
+
+
+@app.post("/api/watchers/run")
+def api_run_watchers(workspace: str = "default", con=Depends(get_con)):
+    from .config import load_config
+    from .watchers import run_all_watchers
+    cfg = load_config()
+    ov = cfg.get("watcher_overrides") if isinstance(cfg.get("watcher_overrides"), dict) else {}
+    dis = cfg.get("watcher_disabled") if isinstance(cfg.get("watcher_disabled"), list) else []
+    roots = {k: Path(str(v)) for k, v in ov.items() if str(v).strip()}
+    res = run_all_watchers(con, roots=roots, workspace=workspace, disabled=dis)
+    _bump_rev()
+    _wake.set()
+    return {"ok": True, "watchers": res}
+
+
+@app.get("/api/config")
+def api_get_config():
+    cfg_path = ROOT / "config.json"
+    if cfg_path.exists():
+        try:
+            return json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+@app.post("/api/config")
+def api_set_config(body: dict = Body(...)):
+    cfg_path = ROOT / "config.json"
+    cur = {}
+    if cfg_path.exists():
+        try:
+            cur = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(cur, dict):
+                cur = {}
+        except Exception:
+            cur = {}
+    cur.update(body or {})
+    cfg_path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    return {"ok": True, "config": cur}
+
+
+
+@app.get("/api/setup/status")
+def api_setup_status():
+    from .config import load_config
+    from .db import CANVASES_DIR
+    from .setup_mcp import build_server_entry, get_mcp_client_status
+    from .watchers import get_watcher_targets
+
+    cfg = load_config()
+    raw_folders = cfg.get("allowed_folders") if isinstance(cfg.get("allowed_folders"), list) else []
+    source_folders = []
+    for raw_p in raw_folders:
+        p = Path(str(raw_p)).expanduser()
+        source_folders.append({"path": str(raw_p), "resolved": str(p), "exists": p.is_dir()})
+
+    ver_file = ROOT / "VERSION"
+    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "2.10.0"
+    return {
+        "version": ver,
+        "default_canvases_dir": str(CANVASES_DIR),
+        "default_canvases_exists": CANVASES_DIR.is_dir(),
+        "mcp_clients": get_mcp_client_status(),
+        "watcher_targets": get_watcher_targets(
+            overrides=cfg.get("watcher_overrides") if isinstance(cfg.get("watcher_overrides"), dict) else None,
+            disabled=cfg.get("watcher_disabled") if isinstance(cfg.get("watcher_disabled"), list) else None,
+        ),
+        "source_folders": source_folders,
+        "manual_mcp_json": json.dumps({"mcpServers": {"chat-context": build_server_entry()}}, indent=2),
+    }
+
+
+
+@app.post("/api/setup/watchers")
+def api_setup_watchers(body: dict = Body(default={})):
+    from .config import load_config, save_config
+    from .watchers import get_watcher_targets
+
+    wid = str((body or {}).get("id") or "").strip().lower()
+    if not wid:
+        raise HTTPException(400, "Watcher id is required")
+    cfg = load_config()
+    ov = cfg.get("watcher_overrides") if isinstance(cfg.get("watcher_overrides"), dict) else {}
+    dis = [str(x).lower() for x in (cfg.get("watcher_disabled") or []) if str(x).strip()]
+
+    if "path" in (body or {}):
+        raw_p = str(body.get("path") or "").strip()
+        if raw_p:
+            ov[wid] = raw_p
+        else:
+            ov.pop(wid, None)
+        cfg["watcher_overrides"] = ov
+
+    if "enabled" in (body or {}):
+        en = bool(body.get("enabled"))
+        if en:
+            dis = [x for x in dis if x != wid]
+        elif wid not in dis:
+            dis.append(wid)
+        cfg["watcher_disabled"] = dis
+
+    save_config(cfg)
+    return {"ok": True, "watcher_targets": get_watcher_targets(overrides=ov, disabled=dis)}
+
+
+
+@app.get("/api/fs/browse")
+def api_fs_browse(path: str = ""):
+    _P = Path
+
+    home = str(_P.home())
+    raw = (path or "").strip()
+    if not raw:
+        roots = []
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                drv = f"{letter}:\\"
+                if os.path.exists(drv):
+                    roots.append({"name": drv, "path": drv})
+        else:
+            roots.append({"name": "/", "path": "/"})
+        return {
+            "ok": True,
+            "current": "",
+            "parent": "",
+            "home": home,
+            "dirs": [{"name": f"🏠 Home ({_P(home).name or home})", "path": home}] + roots,
+        }
+
+    p = _P(os.path.expanduser(raw))
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(400, f"Directory not found: {raw}")
+
+    dirs = []
+    skip_names = {"$recycle.bin", "system volume information", "node_modules", "__pycache__", ".git"}
+    try:
+        for entry in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+            if not entry.is_dir():
+                continue
+            low = entry.name.lower()
+            if low in skip_names or entry.name.startswith("."):
+                continue
+            dirs.append({"name": entry.name, "path": str(entry)})
+            if len(dirs) >= 250:
+                break
+    except PermissionError:
+        pass
+
+    parent = str(p.parent) if p.parent != p else ""
+    return {
+        "ok": True,
+        "current": str(p),
+        "parent": parent,
+        "home": home,
+        "dirs": dirs,
+    }
+
+
+@app.post("/api/fs/pick-folder")
+def api_fs_pick_folder():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askdirectory(title="Select Source Folder for Chat Context")
+        root.destroy()
+        if selected:
+            return {"ok": True, "path": selected}
+        return {"ok": False, "cancelled": True}
+    except Exception as exc:
+        return {"ok": False, "fallback": "browser", "error": str(exc)}
+
+
+@app.post("/api/fs/pick-file")
+def api_fs_pick_file():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title="Select AI Export File (Google Takeout / Claude / ChatGPT)",
+            filetypes=[
+                ("AI Exports", "*.zip *.json *.html *.htm *.md *.txt"),
+                ("ZIP Archives", "*.zip"),
+                ("JSON Files", "*.json"),
+                ("HTML Files", "*.html *.htm"),
+                ("All Files", "*.*"),
+            ],
+        )
+        root.destroy()
+        if selected:
+            return {"ok": True, "path": selected}
+        return {"ok": False, "cancelled": True}
+    except Exception as exc:
+        return {"ok": False, "fallback": "browser", "error": str(exc)}
+
+
+@app.get("/api/sync/tools-status")
+def api_sync_tools_status():
+    from .sync_setup_helper import get_sync_tools_status
+    return get_sync_tools_status()
+
+
+@app.post("/api/sync/install-tool")
+def api_sync_install_tool(body: dict = Body(default={})):
+    from .sync_setup_helper import install_tool
+    tool = str((body or {}).get("tool") or "").strip().lower()
+    if not tool:
+        raise HTTPException(400, "tool is required")
+    try:
+        return install_tool(tool)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/sync/connect-gdrive")
+def api_sync_connect_gdrive(body: dict = Body(default={})):
+    from .sync_setup_helper import connect_gdrive
+    remote = str((body or {}).get("remote") or "gdrive").strip() or "gdrive"
+    folder = str((body or {}).get("folder") or "Canvases").strip() or "Canvases"
+    set_primary = bool((body or {}).get("set_primary", True))
+    try:
+        return connect_gdrive(remote_name=remote, folder_name=folder, set_primary=set_primary)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/sync/disconnect-gdrive")
+def api_sync_disconnect_gdrive(body: dict = Body(default={})):
+    from .sync_setup_helper import disconnect_gdrive_remote
+    remote = str((body or {}).get("remote") or "").strip()
+    try:
+        return disconnect_gdrive_remote(remote_name=remote)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/sync/hydrate-gdrive-stubs")
+def api_sync_hydrate_gdrive_stubs(con=Depends(get_con)):
+    from .sync_setup_helper import hydrate_gdrive_stubs
+    res = hydrate_gdrive_stubs(con=con)
+    if res.get("hydrated", 0) > 0:
+        _bump_rev()
+    return res
+
+
+@app.get("/api/sync/git-repos")
+def api_sync_git_repos(repo_url: str = ""):
+    from .sync_setup_helper import list_remote_git_repos
+    return list_remote_git_repos(repo_url=repo_url)
+
+
+@app.get("/api/sync/git-tree")
+def api_sync_git_tree(repo_url: str = "", branch: str = "", path: str = ""):
+    from .sync_setup_helper import browse_remote_git
+    return browse_remote_git(repo_url=repo_url, branch=branch, path=path)
+
+
+@app.post("/api/sync/connect-git")
+def api_sync_connect_git(body: dict = Body(default={})):
+    from .sync_setup_helper import connect_git
+    action = str((body or {}).get("action") or "connect").strip().lower()
+    repo_url = str((body or {}).get("repo_url") or "").strip()
+    branch = str((body or {}).get("branch") or "main").strip() or "main"
+    subpath = str((body or {}).get("subpath") or "").strip()
+    try:
+        return connect_git(action=action, repo_url=repo_url, branch=branch, subpath=subpath)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/setup/folders")
+def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
+    from .config import load_config, save_config
+    from .importers import import_canvases_folder
+
+    action = str((body or {}).get("action") or "list").strip().lower()
+    raw_path = str((body or {}).get("path") or "").strip()
+    workspace = str((body or {}).get("workspace") or "default").strip() or "default"
+
+    cfg = load_config()
+    folders = [str(x) for x in (cfg.get("allowed_folders") or []) if str(x).strip()]
+
+    if action == "add":
+        if not raw_path or "\x00" in raw_path:
+            raise HTTPException(400, "Folder path is required")
+        cand = Path(raw_path)
+        if ".." in cand.parts:
+            raise HTTPException(400, "Path traversal ('..') is not allowed")
+        try:
+            resolved = cand.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(400, "Invalid folder path")
+        if not resolved.exists() or not resolved.is_dir():
+            raise HTTPException(400, f"Folder does not exist: {raw_path}")
+        safe_dir = str(resolved)
+        if safe_dir not in folders:
+            folders.append(safe_dir)
+            cfg["allowed_folders"] = folders
+            save_config(cfg)
+    elif action == "remove":
+        folders = [f for f in folders if f != raw_path]
+        cfg["allowed_folders"] = folders
+        save_config(cfg)
+    elif action == "scan":
+        targets = list(folders)
+        if not targets or (body or {}).get("include_default"):
+            if str(CANVASES_DIR) not in targets:
+                targets.append(str(CANVASES_DIR))
+        results = []
+        total_imported = 0
+        for t in targets:
+            try:
+                r = import_canvases_folder(con, t, workspace=workspace)
+                total_imported += int(r.get("imported", 0) or 0)
+                results.append({"path": t, **r})
+            except Exception as exc:
+                results.append({"path": t, "error": str(exc), "imported": 0})
+        if total_imported > 0:
+            _bump_rev()
+        return {"ok": True, "total_imported": total_imported, "results": results}
+
+    out_folders = []
+    for f in folders:
+        p = Path(f).expanduser()
+        out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir()})
+    return {"ok": True, "source_folders": out_folders}
+
+
+@app.post("/api/setup/mcp-client")
+def api_setup_single_mcp_client(body: dict = Body(default={})):
+    from .setup_mcp import get_client_targets, get_mcp_client_status, remove_client, setup_client
+    cid = str((body or {}).get("id") or "").strip()
+    action = str((body or {}).get("action") or "configure").strip().lower()
+    target = next((t for t in get_client_targets() if t.id == cid), None)
+    if not target:
+        raise HTTPException(404, f"Unknown MCP client: {cid}")
+    if action == "remove":
+        res = remove_client(target)
+    else:
+        res = setup_client(target, create_missing=bool((body or {}).get("create_missing", True)))
+    return {"ok": True, "result": res, "mcp_clients": get_mcp_client_status()}
+
+
+@app.post("/api/setup-mcp")
+def api_setup_mcp():
+    from .setup_mcp import configure_all
+    return {"ok": True, "results": configure_all()}
+
+
+@app.post("/api/sync")
+def sync(threshold: float = 0.80):
+    if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        raise HTTPException(400, detail="threshold must be in (0, 1]")
+    global _threshold
+    _threshold = threshold
+    _force_now.set()
+    _wake.set()
+    # Trigger cloud canvas sync immediately without 30s delay
+    try:
+        from .cloud_sync import cloud_sync
+        cloud_sync.trigger_immediate()
+    except Exception:
+        pass
+    return {"queued": True}
+
+
+
+
+@app.post("/api/import/canvases")
+def api_import_canvases(body: dict = Body(default={}), con=Depends(get_con)):
+    from .importers import import_canvases_folder
+    raw_folder = (body or {}).get("folder")
+    folder = str(_validate_safe_dir(str(raw_folder))) if raw_folder else str(CANVASES_DIR)
+    workspace = str((body or {}).get("workspace") or "default")
+    res = import_canvases_folder(con, folder, workspace=workspace)
+    if res.get("imported", 0) > 0:
+        _bump_rev()
+    return res
+
+
+@app.post("/api/import/archive")
+def api_import_archive(body: dict = Body(default={}), con=Depends(get_con)):
+    """Auto-detect and ingest a single export file OR an entire folder of mixed exports
+    (Google Takeout .zip/.html/.json, Claude .zip/.json, ChatGPT .zip/.json, CAS, .md/.txt)."""
+    from .importers import import_archive_path
+    raw_path = str((body or {}).get("path") or "").strip()
+    if not raw_path:
+        raise HTTPException(400, "path is required (file or folder path)")
+    workspace = str((body or {}).get("workspace") or "default").strip() or "default"
+    semantic_split = bool((body or {}).get("semantic_split", True))
+    res = import_archive_path(raw_path, con=con, workspace=workspace, semantic_split=semantic_split)
+    if res.get("imported_chats", 0) > 0 or res.get("canvases_found", 0) > 0:
+        _bump_rev()
+    return res
+
+
+@app.post("/api/import/upload")
+async def api_import_upload(
+    request: Request,
+    workspace: str = "default",
+    semantic_split: bool = True,
+    con=Depends(get_con),
+):
+    """Ingest one or more browser-uploaded export files (supports single file or webkitdirectory folder).
+    Parses multipart/form-data via Python stdlib (no python-multipart dependency required).
+    """
+    import tempfile
+    from email.parser import BytesParser
+    from email.policy import default as email_default_policy
+    from .importers import import_archive_path
+
+    content_type = request.headers.get("content-type", "")
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "At least one file is required")
+
+    extracted_files: list[tuple[str, bytes]] = []
+    if "multipart/form-data" in content_type.lower():
+        raw_mime = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore") + body
+        msg = BytesParser(policy=email_default_policy).parsebytes(raw_mime)
+        if msg.is_multipart():
+            for part in msg.iter_parts():
+                fname = part.get_filename()
+                if not fname:
+                    continue
+                payload = part.get_payload(decode=True)
+                if payload is None:
+                    text_payload = part.get_payload()
+                    payload = text_payload.encode("utf-8") if isinstance(text_payload, str) else b""
+                extracted_files.append((str(fname), payload))
+    else:
+        fname = request.headers.get("x-filename") or "upload.bin"
+        extracted_files.append((str(fname), body))
+
+    if not extracted_files:
+        raise HTTPException(400, "No valid files uploaded")
+
+    with tempfile.TemporaryDirectory(prefix="ctx_upload_") as td:
+        root = Path(td)
+        saved = 0
+        for raw_fname, data in extracted_files:
+            raw_name = raw_fname.replace("\\", "/")
+            safe_parts = [part for part in Path(raw_name).parts if part not in ("", ".", "..", "/")]
+            if not safe_parts:
+                continue
+            dest = root.joinpath(*safe_parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            saved += 1
+        if saved == 0:
+            raise HTTPException(400, "No valid files uploaded")
+        res = import_archive_path(root, con=con, workspace=workspace, semantic_split=semantic_split)
+    if res.get("imported_chats", 0) > 0 or res.get("canvases_found", 0) > 0:
+        _bump_rev()
+    return res
+
+
+@app.get("/api/export/notebooklm")
+def api_export_notebooklm(
+    topic_id: Optional[int] = None,
+    workspace: Optional[str] = None,
+    max_chars: int = 350000,
+    con=Depends(get_con),
+):
+    max_chars = max(1000, min(int(max_chars or 350000), 5_000_000))
+    clauses = ["1=1"]
+    params = []
+    if topic_id is not None:
+        clauses.append("c.topic_id = ?")
+        params.append(topic_id)
+    if workspace:
+        clauses.append("COALESCE(c.workspace, 'default') = ?")
+        params.append(workspace)
+    rows = con.execute(
+        f"SELECT c.id, c.title, c.source, c.updated, c.url FROM chats c WHERE {' AND '.join(clauses)} ORDER BY COALESCE(c.updated, '') DESC LIMIT 200",
+        tuple(params),
+    ).fetchall()
+
+    export_cids = [r["id"] for r in rows]
+    msgs_by_chat: dict[str, list] = {}
+    cvs_by_chat: dict[str, list] = {}
+    for batch in _chunked(export_cids, 900):
+        ph = ",".join("?" for _ in batch)
+        for m in con.execute(f"SELECT chat_id, role, text FROM messages WHERE chat_id IN ({ph}) ORDER BY chat_id, idx", tuple(batch)).fetchall():
+            msgs_by_chat.setdefault(m["chat_id"], []).append(m)
+        for cv in con.execute(f"SELECT chat_id, title, content FROM canvases WHERE chat_id IN ({ph})", tuple(batch)).fetchall():
+            cvs_by_chat.setdefault(cv["chat_id"], []).append(cv)
+
+    parts = []
+    part_idx = 1
+    cur_buf = []
+    cur_len = 0
+    for r in rows:
+        msgs = msgs_by_chat.get(r["id"], ())
+        cvs = cvs_by_chat.get(r["id"], ())
+        block = [f"# {r['title'] or r['id']} ({r['source']})"]
+        if r["url"]:
+            block.append(f"Source URL: {r['url']}")
+        for m in msgs:
+            block.append(f"\n**{m['role']}:** {decompress_text(m['text'])}")
+        for cv in cvs:
+            block.append(f"\n## Canvas: {cv['title']}\n{decompress_text(cv['content'])}")
+        txt = "\n".join(block) + "\n\n---\n\n"
+        if cur_buf and cur_len + len(txt) > max_chars:
+            parts.append((f"notebooklm_source_{part_idx:02d}.md", "".join(cur_buf)))
+            part_idx += 1
+            cur_buf = []
+            cur_len = 0
+        cur_buf.append(txt)
+        cur_len += len(txt)
+    if cur_buf:
+        parts.append((f"notebooklm_source_{part_idx:02d}.md", "".join(cur_buf)))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname, content in parts:
+            zf.writestr(fname, content.encode("utf-8"))
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": _content_disposition("chat_context_notebooklm_sources.zip")},
+    )
+
+
+
+
+# --- v1.8.0 Modular OOP Feature Endpoints ---
+@app.get("/api/search/xray")
+def api_search_xray(q: str = "", token_budget: int = 2000, limit: int = 10, workspace: str | None = None):
+    from .fusion_search import FourArmFusionEngine
+    token_budget = max(64, min(int(token_budget), 64000))
+    limit = max(1, min(int(limit), 100))
+    try:
+        query_vec = _embed_query_bounded(q, timeout_s=1.8) if (q or "").strip() else None
+    except Exception:
+        query_vec = None
+    con = connect()
+    try:
+        pdx_idx = _get_pdx_index(con)
+        fusion_kwargs = {}
+        try:
+            if pdx_idx is not None and "pdx_index" in inspect.signature(FourArmFusionEngine.__init__).parameters:
+                fusion_kwargs["pdx_index"] = pdx_idx
+        except Exception:
+            pass
+        return FourArmFusionEngine(con, **fusion_kwargs).explain_query(
+            q,
+            token_budget=token_budget,
+            query_vec=query_vec,
+            limit=limit,
+            workspace=workspace,
+        )
+    finally:
+        con.close()
+
+
+@app.get("/api/handoff/{chat_id}")
+def api_handoff(chat_id: str, target: str = "markdown", token_budget: int = 1800, last_n_turns: int = 4):
+    from .baton_handoff import BatonHandoffBuilder
+    token_budget = max(128, min(int(token_budget), 64000))
+    last_n_turns = max(1, min(int(last_n_turns), 50))
+    con = connect()
+    try:
+        return BatonHandoffBuilder(con).build_handoff(chat_id, target=target, token_budget=token_budget, last_n_turns=last_n_turns)
+    except ValueError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc))
+    finally:
+        con.close()
+
+
+@app.get("/api/radar")
+def api_morning_radar(hours: int = 72, limit: int = 20, workspace: str | None = None):
+    from .morning_radar import MorningRadarCompiler
+    hours = max(1, min(int(hours), 8760))
+    limit = max(1, min(int(limit), 200))
+    con = connect()
+    try:
+        return MorningRadarCompiler(con).compile_window(hours=hours, workspace=workspace, limit=limit)
+    finally:
+        con.close()
+
+
+@app.get("/api/ideas/stalled")
+def api_stalled_ideas(min_turns: int = 6, days_quiet: int = 14, limit: int = 20, workspace: str | None = None):
+    from .morning_radar import IdeaLifecycleAnalyzer
+    min_turns = max(1, min(int(min_turns), 500))
+    days_quiet = max(0, min(int(days_quiet), 3650))
+    limit = max(1, min(int(limit), 200))
+    con = connect()
+    try:
+        return IdeaLifecycleAnalyzer(con).find_stalled_ideas(min_turns=min_turns, days_quiet=days_quiet, limit=limit, workspace=workspace)
+    finally:
+        con.close()
+
+
+@app.get("/api/doctor")
+def api_doctor(fix: bool = False, auto_fix: bool = False, dry_run: bool = True):
+    from .env_doctor import EnvironmentDoctor
+    doc = EnvironmentDoctor(DB_PATH, ROOT)
+    return doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose()
+
+
+@app.get("/api/serendipity")
+def api_serendipity(n: int = 3, min_sim: float = 0.25, max_sim: float = 0.65):
+    if not (math.isfinite(min_sim) and math.isfinite(max_sim)):
+        raise HTTPException(400, detail="min_sim and max_sim must be finite floats")
+    n = max(1, min(int(n), 50))
+    from .notebook_capsule import SerendipityEngine
+    con = connect()
+    try:
+        return {"collisions": SerendipityEngine(con).find_creative_collisions(n=n, min_sim=min_sim, max_sim=max_sim)}
+    finally:
+        con.close()
+
+
+@app.post("/api/active-tab")
+def api_set_active_tab(payload: dict = Body(...)):
+    """Record the currently focused AI browser tab URL/title from the Chrome extension."""
+    from .chat_continuation import ActiveTabStore
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return JSONResponse({"ok": False, "error": "url is required"}, status_code=400)
+    store = ActiveTabStore()
+    rec = store.record(
+        url=url,
+        title=str(payload.get("title") or ""),
+        source=str(payload.get("source") or ""),
+        chat_id=str(payload.get("chat_id") or ""),
+    )
+    con = connect()
+    try:
+        full = store.load(con) or rec
+        return {"ok": True, **full}
+    finally:
+        con.close()
+
+
+@app.get("/api/active-tab")
+def api_get_active_tab():
+    """Return the most recently focused AI browser tab tracked by the Chrome extension."""
+    from .chat_continuation import ActiveTabStore
+    con = connect()
+    try:
+        tab = ActiveTabStore().load(con)
+        return {"ok": tab is not None, "active_tab": tab}
+    finally:
+        con.close()
+
+
+@app.get("/api/continue")
+def api_continue_chat(
+    chat_name: str = "",
+    include_related_sessions: bool = True,
+    related_limit: int = 4,
+    token_budget: int = 3500,
+    workspace: str | None = None,
+):
+    from .chat_continuation import ChatContinuationEngine
+    related_limit = max(0, min(int(related_limit), 20))
+    token_budget = max(256, min(int(token_budget), 32000))
+    con = connect()
+    try:
+        return ChatContinuationEngine(con).continue_chat(
+            chat_name=chat_name,
+            include_related_sessions=include_related_sessions,
+            related_limit=related_limit,
+            token_budget=token_budget,
+            workspace=workspace,
+        )
+    finally:
+        con.close()
+
+
+@app.post("/api/workspaces/toggle")
+def api_workspace_toggle(payload: dict = Body(...)):
+    from .workspace_router import WorkspaceRouter
+    router = WorkspaceRouter(ROOT, DB_PATH)
+    return router.set_capture_toggle(str(payload.get("workspace") or "default"), bool(payload.get("enabled", True)))
+
+
+@app.get("/api/index/audit")
+def api_index_audit(repair: bool = False):
+    from .index_guard import IndexProvenanceGuard
+    con = connect()
+    try:
+        guard = IndexProvenanceGuard(con)
+        guard.ensure_schema()
+        out = {"audit": guard.audit_dual_index()}
+        if repair:
+            out["repaired"] = guard.repair_orphans()
+        return out
+    finally:
+        con.close()
+
+
+_TMP_PACKS_DIR = ROOT / "data" / "tmp_packs"
+_SAFE_PACK_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
+_PACK_FMT_ALIASES = {"md": "markdown", "markdown": "markdown", "xml": "xml", "plain": "plain", "txt": "plain", "text": "plain"}
+
+
+def _normalize_pack_format(raw_fmt: str | None) -> str:
+    key = (raw_fmt or "markdown").strip().lower()
+    if key in _PACK_FMT_ALIASES:
+        return _PACK_FMT_ALIASES[key]
+    raise HTTPException(status_code=400, detail=f"Unsupported format {raw_fmt!r}. Supported formats: markdown, xml, plain")
+
+
+def _cleanup_old_tmp_packs(packs_dir: Path, max_age_seconds: int = 86400) -> int:
+    cleaned = 0
+    if not packs_dir.exists():
+        return 0
+    now = time.time()
+    for p in packs_dir.iterdir():
+        try:
+            if p.is_file() and not p.is_symlink() and (now - p.stat().st_mtime) > max_age_seconds:
+                p.unlink(missing_ok=True)
+                cleaned += 1
+        except Exception:
+            continue
+    return cleaned
+
+
+def _fallback_pack_compressed_db(
+    con,
+    *,
+    query: str = "",
+    chat_ids: list[str] | None = None,
+    token_budget: int = 1200,
+    fmt: str = "markdown",
+    workspace: str | None = None,
+) -> dict:
+    """Decompression-safe context pack fallback for compressed SQLite databases."""
+    char_budget = max(256, int(token_budget) * 4)
+    terms = [t for t in re.findall(r"[a-z0-9_]{2,}", (query or "").lower())][:12]
+    items: list[dict] = []
+    parts: list[str] = []
+    used_chars = 0
+
+    target_ids = [str(c).strip() for c in (chat_ids or []) if str(c).strip()]
+    rows = []
+    try:
+        if target_ids:
+            rows = []
+            for batch in _chunked(target_ids, 900):
+                ph = ",".join("?" for _ in batch)
+                rows.extend(
+                    con.execute(
+                        f"SELECT id, title, source, updated FROM chats WHERE id IN ({ph})",
+                        tuple(batch),
+                    ).fetchall()
+                )
+            order_idx = {cid: i for i, cid in enumerate(target_ids)}
+            rows.sort(key=lambda r: order_idx.get(str(r["id"]), 999999))
+        else:
+            ws_cols = {str(r[1]).lower() for r in con.execute("PRAGMA table_info(chats)").fetchall()}
+            if workspace and "workspace" in ws_cols:
+                rows = con.execute(
+                    "SELECT id, title, source, updated FROM chats WHERE workspace = ? ORDER BY COALESCE(updated, started, '') DESC LIMIT 40",
+                    (workspace,),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT id, title, source, updated FROM chats ORDER BY COALESCE(updated, started, '') DESC LIMIT 40"
+                ).fetchall()
+    except Exception:
+        rows = []
+
+    for r in rows:
+        if used_chars >= char_budget:
+            break
+        cid = str(r["id"])
+        title = str(r["title"] or cid).strip()
+        source = str(r["source"] or "chat").strip()
+        updated = str(r["updated"] or "").strip()
+        try:
+            mrows = con.execute(
+                "SELECT role, text FROM messages WHERE chat_id = ? ORDER BY idx ASC LIMIT 80",
+                (cid,),
+            ).fetchall()
+        except Exception:
+            mrows = []
+        decoded_turns = []
+        for mr in mrows:
+            txt = decompress_text(mr["text"]).strip()
+            if txt:
+                decoded_turns.append((str(mr["role"] or "user"), txt))
+        if not decoded_turns:
+            continue
+        joined_lower = (title + " " + " ".join(t for _, t in decoded_turns)).lower()
+        if terms and not target_ids and not any(term in joined_lower for term in terms):
+            continue
+        snippet_lines = [f"{role}: {txt[:600]}" for role, txt in decoded_turns[-8:]]
+        body = "\n".join(snippet_lines)
+        remaining = max(120, char_budget - used_chars)
+        if len(body) > remaining:
+            body = body[: max(60, remaining - 3)] + "..."
+        items.append({
+            "kind": "chat",
+            "item_id": cid,
+            "title": title,
+            "content": body,
+            "source": source,
+            "updated": updated,
+        })
+        if fmt == "xml":
+            esc_title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            esc_body = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            block = f'<chat id="{cid}" title="{esc_title}" source="{source}">\n{esc_body}\n</chat>'
+        elif fmt == "plain":
+            block = f"=== {title} ({source}) ===\n{body}"
+        else:
+            block = f"### {title} ({source})\n\n{body}"
+        parts.append(block)
+        used_chars += len(block) + 2
+
+    if fmt == "xml":
+        clipboard_text = "<context_pack>\n" + "\n".join(parts) + "\n</context_pack>" if parts else "<context_pack />"
+    elif fmt == "plain":
+        clipboard_text = "\n\n".join(parts)
+    else:
+        header = f"# Context Pack{f': {query}' if query else ''}\n\n" if parts else ""
+        clipboard_text = header + "\n\n".join(parts)
+
+    est_tokens = max(1, (len(clipboard_text) + 3) // 4) if clipboard_text else 0
+    return {
+        "ok": True,
+        "query": query,
+        "format": fmt,
+        "estimated_tokens": est_tokens,
+        "item_counts": {"notes": 0, "canvases": 0, "chats": len(items)},
+        "items": items,
+        "clipboard_text": clipboard_text,
+    }
+
+
+@app.get("/api/clipboard/pack")
+def api_clipboard_pack(
+    q: str = "",
+    query: str | None = None,
+    token_budget: str | int | None = 1200,
+    budget_tokens: str | int | None = None,
+    fmt: str | None = None,
+    format: str | None = None,
+    workspace: str | None = None,
+    include_notes: bool = True,
+    include_canvases: bool = True,
+):
+    effective_query = (q if (q or "").strip() else (query or "")).strip()
+    raw_budget = budget_tokens if budget_tokens is not None else token_budget
+    clean_budget = _parse_int(raw_budget, 1200, min_val=64, max_val=64000, name="token_budget")
+    clean_fmt = _normalize_pack_format(fmt if (fmt or "").strip() else format)
+    clean_workspace = (workspace or "").strip() or None
+    if clean_workspace and clean_workspace.lower() == "all":
+        clean_workspace = None
+
+    from .clipboard_packager import ClipboardPackager
+    con = connect()
+    try:
+        packager = ClipboardPackager(con)
+        pack_kwargs = {
+            "query": effective_query,
+            "token_budget": clean_budget,
+            "fmt": clean_fmt,
+            "workspace": clean_workspace,
+            "include_notes": bool(include_notes),
+            "include_canvases": bool(include_canvases),
+        }
+        try:
+            sig = inspect.signature(packager.pack_query)
+            filtered_kwargs = {k: v for k, v in pack_kwargs.items() if k in sig.parameters}
+        except Exception:
+            filtered_kwargs = {
+                "query": effective_query,
+                "token_budget": clean_budget,
+                "fmt": clean_fmt,
+                "workspace": clean_workspace,
+            }
+        res = packager.pack_query(**filtered_kwargs)
+        if isinstance(res, dict):
+            if isinstance(res.get("clipboard_text"), (bytes, bytearray, memoryview)):
+                res["clipboard_text"] = decompress_text(res["clipboard_text"])
+            return {"ok": True, **res}
+        return {"ok": True, "query": effective_query, "format": clean_fmt, "clipboard_text": str(res or "")}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        try:
+            fb = _fallback_pack_compressed_db(
+                con,
+                query=effective_query,
+                token_budget=clean_budget,
+                fmt=clean_fmt,
+                workspace=clean_workspace,
+            )
+            fb["fallback"] = True
+            return fb
+        except Exception:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "query": effective_query,
+                "format": clean_fmt,
+                "estimated_tokens": 0,
+                "item_counts": {"notes": 0, "canvases": 0, "chats": 0},
+                "items": [],
+                "clipboard_text": "",
+            }
+    finally:
+        con.close()
+
+
+
+@app.post("/api/clipboard/pack")
+def api_clipboard_pack_post(
+    payload: dict | None = Body(default=None),
+    q: str = "",
+    query: str | None = None,
+    token_budget: str | int | None = None,
+    budget_tokens: str | int | None = None,
+    fmt: str | None = None,
+    format: str | None = None,
+    workspace: str | None = None,
+    include_notes: bool | None = None,
+    include_canvases: bool | None = None,
+):
+    body = payload if isinstance(payload, dict) else {}
+    return api_clipboard_pack(
+        q=str(body.get("q", q) or ""),
+        query=body.get("query", query),
+        token_budget=body.get("token_budget", token_budget if token_budget is not None else 1200),
+        budget_tokens=body.get("budget_tokens", budget_tokens),
+        fmt=body.get("fmt", fmt),
+        format=body.get("format", format),
+        workspace=body.get("workspace", workspace),
+        include_notes=body.get("include_notes", True if include_notes is None else include_notes),
+        include_canvases=body.get("include_canvases", True if include_canvases is None else include_canvases),
+    )
+
+@app.post("/api/pack/file")
+def api_pack_to_file(payload: dict = Body(default_factory=dict)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON object payload required")
+
+    raw_chat_ids = payload.get("chat_ids") or []
+    if isinstance(raw_chat_ids, str):
+        chat_ids = [c.strip() for c in raw_chat_ids.split(",") if c.strip()]
+    elif isinstance(raw_chat_ids, list):
+        chat_ids = [str(c).strip() for c in raw_chat_ids if str(c).strip()]
+    else:
+        raise HTTPException(status_code=400, detail="chat_ids must be a list of strings")
+
+    query_text = str(payload.get("query") or payload.get("q") or "").strip()
+    raw_budget = payload.get("budget_tokens") if payload.get("budget_tokens") is not None else payload.get("token_budget")
+    clean_budget = _parse_int(raw_budget, 4000, min_val=64, max_val=128000, name="budget_tokens")
+    clean_fmt = _normalize_pack_format(payload.get("format") or payload.get("fmt") or "markdown")
+    clean_workspace = str(payload.get("workspace") or "").strip() or None
+    if clean_workspace and clean_workspace.lower() == "all":
+        clean_workspace = None
+
+    packs_dir = _TMP_PACKS_DIR.resolve()
+    packs_dir.mkdir(parents=True, exist_ok=True)
+
+    con = connect()
+    try:
+        helper_fn = None
+        try:
+            from . import clipboard_packager as _cp_mod
+            helper_fn = getattr(_cp_mod, "pack_to_temp_file", None)
+        except Exception:
+            helper_fn = None
+
+        if callable(helper_fn):
+            try:
+                sig = inspect.signature(helper_fn)
+                candidate_args = {
+                    "con": con,
+                    "chat_ids": chat_ids,
+                    "query": query_text,
+                    "budget_tokens": clean_budget,
+                    "token_budget": clean_budget,
+                    "format": clean_fmt,
+                    "fmt": clean_fmt,
+                    "workspace": clean_workspace,
+                    "out_dir": packs_dir,
+                    "tmp_dir": packs_dir,
+                    "packs_dir": packs_dir,
+                    "output_dir": packs_dir,
+                }
+                call_kwargs = {k: v for k, v in candidate_args.items() if k in sig.parameters}
+                hres = helper_fn(**call_kwargs)
+                if isinstance(hres, dict) and (hres.get("filename") or hres.get("path")):
+                    fname = Path(str(hres.get("filename") or Path(str(hres["path"])).name)).name
+                    fpath = Path(str(hres.get("path") or (packs_dir / fname))).resolve()
+                    if fpath.is_relative_to(packs_dir) and fpath.is_file():
+                        fbytes = int(hres.get("bytes") if hres.get("bytes") is not None else fpath.stat().st_size)
+                        cleaned_old = int(hres.get("cleaned_old") or 0)
+                        return {
+                            "ok": True,
+                            "filename": fname,
+                            "download_url": f"/api/pack/file/{fname}",
+                            "path": str(fpath),
+                            "bytes": fbytes,
+                            "cleaned_old": cleaned_old,
+                            "format": clean_fmt,
+                        }
+            except Exception:
+                pass
+
+        cleaned_old = _cleanup_old_tmp_packs(packs_dir, max_age_seconds=86400)
+        packed_text = ""
+        if chat_ids:
+            fb = _fallback_pack_compressed_db(
+                con,
+                query=query_text,
+                chat_ids=chat_ids,
+                token_budget=clean_budget,
+                fmt=clean_fmt,
+                workspace=clean_workspace,
+            )
+            packed_text = fb.get("clipboard_text") or ""
+        else:
+            from .clipboard_packager import ClipboardPackager
+            try:
+                res = ClipboardPackager(con).pack_query(
+                    query=query_text,
+                    token_budget=clean_budget,
+                    fmt=clean_fmt,
+                    workspace=clean_workspace,
+                )
+                packed_text = res.get("clipboard_text") or ""
+                if isinstance(packed_text, (bytes, bytearray, memoryview)):
+                    packed_text = decompress_text(packed_text)
+            except Exception:
+                fb = _fallback_pack_compressed_db(
+                    con,
+                    query=query_text,
+                    token_budget=clean_budget,
+                    fmt=clean_fmt,
+                    workspace=clean_workspace,
+                )
+                packed_text = fb.get("clipboard_text") or ""
+
+        ext = {"markdown": ".md", "xml": ".xml", "plain": ".txt"}.get(clean_fmt, ".md")
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        digest = hashlib.sha256(f"{ts}|{query_text}|{','.join(chat_ids)}|{len(packed_text)}".encode("utf-8")).hexdigest()[:8]
+        filename = f"context_pack_{ts}_{digest}{ext}"
+        out_path = (packs_dir / filename).resolve()
+        if not out_path.is_relative_to(packs_dir):
+            raise HTTPException(status_code=500, detail="Failed to resolve safe output path")
+        encoded = packed_text.encode("utf-8")
+        out_path.write_bytes(encoded)
+        return {
+            "ok": True,
+            "filename": filename,
+            "download_url": f"/api/pack/file/{filename}",
+            "path": str(out_path),
+            "bytes": len(encoded),
+            "cleaned_old": cleaned_old,
+            "format": clean_fmt,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to build context pack file: {exc}")
+    finally:
+        con.close()
+
+
+@app.get("/api/pack/file/{filename}")
+def api_download_pack_file(filename: str):
+    if (
+        not filename
+        or "\x00" in filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or Path(filename).name != filename
+        or not _SAFE_PACK_FILENAME_RE.fullmatch(filename)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    packs_dir = _TMP_PACKS_DIR.resolve()
+    target = (packs_dir / filename).resolve()
+    if target.parent != packs_dir or not target.is_relative_to(packs_dir):
+        raise HTTPException(status_code=400, detail="Path traversal is not allowed")
+    if target.is_symlink() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Pack file not found")
+
+    suffix = target.suffix.lower()
+    if suffix == ".md":
+        media_type = "text/markdown; charset=utf-8"
+    elif suffix == ".xml":
+        media_type = "application/xml; charset=utf-8"
+    else:
+        media_type = "text/plain; charset=utf-8"
+
+    return FileResponse(
+        path=str(target),
+        media_type=media_type,
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )
+
+
+@app.get("/api/command-center", response_class=HTMLResponse)
+def api_command_center():
+    from .visual_drawer import VisualDashboardRenderer
+    return HTMLResponse(VisualDashboardRenderer().render_command_center_html())
+
+
+@app.get("/api/tunnels")
+def api_tunnels(provider: str = "cloudflare_quick", port: int = 8767):
+    if not (1 <= int(port) <= 65535):
+        raise HTTPException(status_code=400, detail="port must be between 1 and 65535")
+    from .tunnel_and_hooks import TunnelManager
+    try:
+        launch = TunnelManager.build_launch_command(provider=provider, port=port)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "detected": TunnelManager.detect_providers(),
+        "launch": launch,
+    }
+
+
+@app.post("/api/sync/threeway")
+def api_sync_threeway(payload: dict = Body(...)):
+    from .sync_threeway import ThreeWayCanvasSync
+    con = connect()
+    try:
+        syncer = ThreeWayCanvasSync(con)
+        syncer.ensure_schema()
+        return syncer.reconcile_canvas(
+            canvas_id=str(payload.get("canvas_id") or "canvas-default"),
+            local_text=str(payload.get("local_text") or ""),
+            remote_text=str(payload.get("remote_text") or ""),
+            file_path=str(payload.get("file_path") or ""),
+        )
+    finally:
+        con.close()
+
+
+
+@app.get("/api/council/compare")
+def api_council_compare(chat_ids: str = ""):
+    from .council_and_lineage import CouncilComparator
+    ids = [c.strip() for c in (chat_ids or "").split(",") if c.strip()]
+    if not ids:
+        return {"chat_ids": [], "sources": [], "consensus": [], "divergences": [], "stance_summaries": []}
+    con = connect()
+    try:
+        return CouncilComparator(con).compare(ids)
+    finally:
+        con.close()
+
+
+@app.get("/api/chunk/{chunk_id}")
+def api_get_chunk(chunk_id: int):
+    from .text_hygiene import sanitize_title, strip_chunk_framing, strip_ui_chrome
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT c.id, c.chat_id, c.idx, c.text, COALESCE(ch.title, ''), COALESCE(ch.source, ''), ch.updated, COALESCE(ch.url, '') "
+            "FROM chunks c LEFT JOIN chats ch ON ch.id = c.chat_id WHERE c.id = ?",
+            (chunk_id,),
+        ).fetchone()
+        if not row:
+            return JSONResponse({"error": "chunk_not_found"}, status_code=404)
+        cid, chat_id, cidx, text, title, source, updated, url = row
+        text = decompress_text(text)
+        if not text:
+            try:
+                from .storage_codec import reconstruct_chunks
+                text = reconstruct_chunks(con, [int(cid)]).get(int(cid), "")
+            except Exception:
+                text = ""
+        msgs = con.execute(
+            "SELECT idx, role, ts, text FROM messages WHERE chat_id = ? ORDER BY idx ASC LIMIT 12",
+            (chat_id,),
+        ).fetchall()
+        return {
+            "chunk_id": cid,
+            "chat_id": chat_id,
+            "chunk_idx": cidx,
+            "title": sanitize_title(title or "") if title else str(chat_id),
+            "source": source or "",
+            "updated": updated or "",
+            "url": url or "",
+            "text": strip_ui_chrome(strip_chunk_framing(text or "")),
+            "messages": [
+                {"idx": r[0], "role": r[1], "ts": r[2], "text": strip_ui_chrome(decompress_text(r[3]))}
+                for r in msgs
+                if decompress_text(r[3]).strip()
+            ],
+        }
+    finally:
+        con.close()
+
+
+@app.post("/api/triage")
+def api_triage_set(payload: dict):
+    from datetime import datetime, timedelta, timezone
+    item_key = str(payload.get("item_key") or "").strip()
+    state = str(payload.get("state") or "done").strip().lower()
+    if not item_key or state not in ("done", "dismissed", "snoozed", "active"):
+        return JSONResponse({"error": "invalid_triage_request"}, status_code=400)
+    snooze_days = _parse_int(payload.get("snooze_days"), 3, min_val=1, max_val=3650, name="snooze_days")
+    now = datetime.now(timezone.utc)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    snooze_until = ""
+    if state == "snoozed":
+        snooze_until = (now + timedelta(days=max(1, snooze_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    con = connect()
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS triage_state ("
+            "item_key TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'active', "
+            "snooze_until TEXT DEFAULT '', updated TEXT NOT NULL)"
+        )
+        if state == "active":
+            con.execute("DELETE FROM triage_state WHERE item_key = ?", (item_key,))
+        else:
+            con.execute(
+                "INSERT INTO triage_state(item_key, state, snooze_until, updated) VALUES(?,?,?,?) "
+                "ON CONFLICT(item_key) DO UPDATE SET state=excluded.state, snooze_until=excluded.snooze_until, updated=excluded.updated",
+                (item_key, state, snooze_until, now_iso),
+            )
+        con.commit()
+        return {"ok": True, "item_key": item_key, "state": state, "snooze_until": snooze_until}
+    finally:
+        con.close()
+
+
+@app.delete("/api/triage/{item_key:path}")
+def api_triage_clear(item_key: str):
+    con = connect()
+    try:
+        try:
+            con.execute("DELETE FROM triage_state WHERE item_key = ?", (item_key,))
+            con.commit()
+        except Exception:
+            pass
+        return {"ok": True, "item_key": item_key, "state": "active"}
+    finally:
+        con.close()
+
+
+@app.get("/api/council")
+def api_council(q: str = "", window_hours: int = 48, limit: int = 8, workspace: str | None = None):
+    from .council_and_lineage import CouncilComparator
+    window_hours = max(1, min(int(window_hours), 8760))
+    limit = max(1, min(int(limit), 100))
+    con = connect()
+    try:
+        sessions = CouncilComparator(con).find_parallel_sessions(
+            window_hours=window_hours, limit=limit, workspace=workspace
+        )
+        q_clean = (q or "").strip()
+        if not q_clean:
+            return {"parallel_sessions": sessions}
+
+        q_low = q_clean.lower()
+        q_tokens = [t for t in re.findall(r"[a-z0-9]+", q_low) if len(t) >= 2]
+        matched = []
+        for sess in sessions:
+            parts = list(sess.get("shared_keywords") or []) + list(sess.get("sources") or [])
+            for ch in sess.get("chats") or []:
+                parts.append(str(ch.get("title") or ""))
+                parts.append(str(ch.get("opening_prompt") or ""))
+            haystack = " ".join(parts).lower()
+            if q_low in haystack or (q_tokens and any(tok in haystack for tok in q_tokens)):
+                matched.append(sess)
+
+        filtered_by_query = bool(matched)
+        out_sessions = matched if filtered_by_query else sessions
+
+        from .baton_handoff import PastSelfCritic
+        critic_result = PastSelfCritic(con).find_counter_evidence(
+            proposal_text=q_clean,
+            top_k=5,
+            workspace=workspace,
+        )
+        return {
+            "query": q_clean,
+            "filtered_by_query": filtered_by_query,
+            "parallel_sessions": out_sessions,
+            "critic": critic_result,
+        }
+    finally:
+        con.close()
+
+
+@app.get("/api/lineage")
+def api_lineage(term: str = "", window_size: int = 3, workspace: str | None = None):
+    from .council_and_lineage import ConceptLineageEngine
+    window_size = max(1, min(int(window_size), 50))
+    con = connect()
+    try:
+        return ConceptLineageEngine(con).build_timeline(term=term, window_size=window_size, workspace=workspace)
+    finally:
+        con.close()
+
+
+@app.get("/api/prompts/dna")
+def api_prompts_dna(min_occurrences: int = 2, min_sim: float = 0.65, limit: int = 10, workspace: str | None = None):
+    if not math.isfinite(min_sim):
+        raise HTTPException(400, detail="min_sim must be a finite float")
+    min_occurrences = max(1, min(int(min_occurrences), 100))
+    limit = max(1, min(int(limit), 100))
+    from .prompt_dna_telemetry import PromptDNAExtractor
+    con = connect()
+    try:
+        return {
+            "templates": PromptDNAExtractor(con).find_recurring_prompts(
+                min_occurrences=min_occurrences, min_sim=min_sim, limit=limit, workspace=workspace
+            )
+        }
+    finally:
+        con.close()
+
+
+@app.get("/api/seismograph")
+def api_seismograph(days: int = 90, workspace: str | None = None):
+    from .prompt_dna_telemetry import CognitiveTelemetryEngine
+    days = max(1, min(int(days), 3650))
+    con = connect()
+    try:
+        return CognitiveTelemetryEngine(con).compute_seismograph(days=days, workspace=workspace)
+    finally:
+        con.close()
+
+
+@app.get("/api/chats/browse")
+def api_chats_browse(
+    q: str = "",
+    source: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    workspace: str | None = None,
+    include_canvas_containers: bool = False,
+):
+    """Fast paginated & searchable browse endpoint across all chats for the Command Center."""
+    con = connect()
+    try:
+        limit = max(1, min(500, int(limit)))
+        offset = max(0, int(offset))
+        where = []
+        params: list = []
+        if workspace:
+            where.append("c.workspace = ?")
+            params.append(workspace)
+        if source and source.lower() != "all":
+            where.append("LOWER(COALESCE(c.source, '')) = ?")
+            params.append(source.strip().lower())
+        elif not include_canvas_containers:
+            where.append("LOWER(COALESCE(c.source, '')) != 'local-canvas'")
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            where.append("(c.title LIKE ? OR c.id LIKE ? OR COALESCE(t.name, '') LIKE ?)")
+            params.extend([like, like, like])
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        total = con.execute(
+            f"SELECT COUNT(*) FROM chats c LEFT JOIN topics t ON t.id = c.topic_id {where_sql}",
+            params,
+        ).fetchone()[0]
+        rows = con.execute(
+            f"""
+            SELECT c.id, c.title, c.source, c.updated, c.started, c.n_msgs, c.url, t.name,
+                   (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
+            FROM chats c
+            LEFT JOIN topics t ON t.id = c.topic_id
+            {where_sql}
+            ORDER BY COALESCE(c.updated, c.started, '') DESC
+            LIMIT ? OFFSET ?
+            """,
+            params + [limit, offset],
+        ).fetchall()
+        src_rows = con.execute(
+            "SELECT LOWER(COALESCE(source, 'unknown')), COUNT(*) FROM chats GROUP BY 1 ORDER BY 2 DESC"
+        ).fetchall()
+        return {
+            "total": int(total),
+            "offset": offset,
+            "limit": limit,
+            "sources": [{"source": r[0], "count": int(r[1])} for r in src_rows if r[0]],
+            "chats": [
+                {
+                    "chat_id": str(r[0]),
+                    "title": str(r[1] or "Untitled Chat"),
+                    "source": str(r[2] or "unknown"),
+                    "updated": str(r[3] or r[4] or ""),
+                    "n_msgs": int(r[5] or 0),
+                    "url": str(r[6] or ""),
+                    "topic": str(r[7] or ""),
+                    "canvases": int(r[8] or 0),
+                }
+                for r in rows
+            ],
+        }
+    finally:
+        con.close()
+
+
+@app.get("/api/seismograph/day")
+def api_seismograph_day(date: str, workspace: str | None = None):
+    """Return all chats & canvases recorded on a specific YYYY-MM-DD date for Day Inspector."""
+    con = connect()
+    try:
+        d = (date or "").strip()[:10]
+        if not d:
+            return {"date": "", "chats": [], "count": 0}
+        params: list = [f"{d}%", f"{d}%"]
+        ws_sql = ""
+        if workspace:
+            ws_sql = " AND c.workspace = ?"
+            params.append(workspace)
+        rows = con.execute(
+            f"""
+            SELECT c.id, c.title, c.source, c.updated, c.started, c.n_msgs, c.url, t.name,
+                   (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
+            FROM chats c
+            LEFT JOIN topics t ON t.id = c.topic_id
+            WHERE (COALESCE(c.started, '') LIKE ? OR COALESCE(c.updated, '') LIKE ?){ws_sql}
+            ORDER BY c.n_msgs DESC, COALESCE(c.updated, '') DESC
+            LIMIT 60
+            """,
+            params,
+        ).fetchall()
+        return {
+            "date": d,
+            "count": len(rows),
+            "chats": [
+                {
+                    "chat_id": str(r[0]),
+                    "title": str(r[1] or "Untitled Chat"),
+                    "source": str(r[2] or "unknown"),
+                    "updated": str(r[3] or r[4] or ""),
+                    "n_msgs": int(r[5] or 0),
+                    "url": str(r[6] or ""),
+                    "topic": str(r[7] or ""),
+                    "canvases": int(r[8] or 0),
+                }
+                for r in rows
+            ],
+        }
+    finally:
+        con.close()
+
+
+@app.get("/api/seismograph/html", response_class=HTMLResponse)
+def api_seismograph_html(days: int = 90, workspace: str | None = None):
+    from .prompt_dna_telemetry import CognitiveTelemetryEngine
+    days = max(1, min(int(days), 3650))
+    con = connect()
+    try:
+        eng = CognitiveTelemetryEngine(con)
+        data = eng.compute_seismograph(days=days, workspace=workspace)
+        return HTMLResponse(eng.render_seismograph_html(data))
+    finally:
+        con.close()
+
+
+def find_available_port(start_port: int = 8767, max_tries: int = 20) -> int:
+    """Scans for an available TCP port on localhost starting at start_port."""
+    import socket
+    for port in range(start_port, start_port + max_tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return start_port
+
+
+@app.get("/api/skills")
+def api_list_skills(q: str = "", include_local_agents: bool = True):
+    from . import skills_library
+    return skills_library.list_skills(query=q, include_local_agents=include_local_agents)
+
+
+@app.get("/api/skills/{skill_name}")
+def api_get_skill(skill_name: str, include_resources: bool = False, include_local_agents: bool = True):
+    from . import skills_library
+    res = skills_library.get_skill(skill_name, include_resources=include_resources, include_local_agents=include_local_agents)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Skill not found"))
+    return res
+
+
+@app.post("/api/skills")
+def api_save_skill(payload: dict):
+    from . import skills_library
+    res = skills_library.save_skill_to_library(
+        name=str(payload.get("name") or ""),
+        content=str(payload.get("content") or ""),
+        description=str(payload.get("description") or ""),
+        resources=payload.get("resources") if isinstance(payload.get("resources"), dict) else None,
+        overwrite=bool(payload.get("overwrite", False)),
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=409 if res.get("status") == "already_exists" else 400, detail=res.get("error", "Failed to save skill"))
+    return res
+
+
+@app.post("/api/skills/harvest")
+def api_harvest_skills(payload: dict = Body(default={})):
+    from . import skills_library
+    body = payload if isinstance(payload, dict) else {}
+    return skills_library.harvest_all_skills(
+        overwrite=bool(body.get("overwrite", False)),
+        include_bundled=bool(body.get("include_bundled", True)),
+        include_local_agents=bool(body.get("include_local_agents", True)),
+        include_archive=bool(body.get("include_archive", True)),
+    )
+
+
+
+
+# --- v2.3.0 Storage, Topic Tree & Geo Graph Endpoints ---
+
+def compute_storage_stats(con, db_path: Path | None = None) -> dict:
+    """Compute exact SQLite storage metrics, table counts, embedding format breakdown, and estimated savings."""
+    target_db = Path(db_path) if db_path is not None else DB_PATH
+    db_bytes = target_db.stat().st_size if target_db.exists() else 0
+    wal_path = Path(str(target_db) + "-wal")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    pdx_path = target_db.parent / "chunks.pdx"
+    pdx_bytes = pdx_path.stat().st_size if pdx_path.exists() else 0
+
+    def _pragma_int(name: str) -> int:
+        try:
+            row = con.execute(f"PRAGMA {name}").fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        except Exception:
+            return 0
+
+    page_size = _pragma_int("page_size")
+    page_count = _pragma_int("page_count")
+    freelist_count = _pragma_int("freelist_count")
+    freelist_bytes = freelist_count * page_size
+
+    table_counts: dict[str, int] = {}
+    for tbl in ("chats", "messages", "chunks", "chunk_embeddings", "canvases", "kg_nodes", "kg_edges", "memory_notes"):
+        try:
+            row = con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+            table_counts[tbl] = int(row[0]) if row else 0
+        except Exception:
+            table_counts[tbl] = 0
+
+    def _emb_breakdown(tbl: str) -> dict[str, int]:
+        out = {
+            "f32_1536": 0,
+            "f16_768": 0,
+            "int8_388": 0,
+            "int8_386": 0,
+            "int8_384": 0,
+            "other": 0,
+            "null": 0,
+        }
+        try:
+            rows = con.execute(f"SELECT length(emb), COUNT(*) FROM {tbl} GROUP BY length(emb)").fetchall()
+        except Exception:
+            return out
+        for ln, cnt in rows:
+            c = int(cnt or 0)
+            if ln is None:
+                out["null"] += c
+            elif ln == 1536:
+                out["f32_1536"] += c
+            elif ln == 768:
+                out["f16_768"] += c
+            elif ln == 388:
+                out["int8_388"] += c
+            elif ln == 386:
+                out["int8_386"] += c
+            elif ln == 384:
+                out["int8_384"] += c
+            else:
+                out["other"] += c
+        return out
+
+    chunks_emb = _emb_breakdown("chunks")
+    ce_emb = _emb_breakdown("chunk_embeddings")
+    chats_emb = _emb_breakdown("chats")
+
+    # Estimate savings from converting f32/f16 embeddings to 388-byte symmetric int8 + reclaiming freelist pages
+    f32_total = chunks_emb["f32_1536"] + ce_emb["f32_1536"] + chats_emb["f32_1536"]
+    f16_total = chunks_emb["f16_768"] + ce_emb["f16_768"] + chats_emb["f16_768"]
+    emb_savings_bytes = f32_total * (1536 - 388) + f16_total * (768 - 388)
+    estimated_savings_bytes = freelist_bytes + emb_savings_bytes
+
+    return {
+        "ok": True,
+        "db_path": str(target_db),
+        "db_bytes": db_bytes,
+        "db_mb": round(db_bytes / (1024 * 1024), 2),
+        "wal_bytes": wal_bytes,
+        "page_size": page_size,
+        "page_count": page_count,
+        "freelist_pages": freelist_count,
+        "freelist_bytes": freelist_bytes,
+        "table_counts": table_counts,
+        "embedding_formats": {
+            "chunks": chunks_emb,
+            "chunk_embeddings": ce_emb,
+            "chats": chats_emb,
+        },
+        "pdx_sidecar": {
+            "exists": pdx_path.exists(),
+            "bytes": pdx_bytes,
+        },
+        "estimated_savings_bytes": estimated_savings_bytes,
+        "estimated_savings_mb": round(estimated_savings_bytes / (1024 * 1024), 2),
+    }
+
+
+@app.get("/api/storage/stats")
+def api_storage_stats(con=Depends(get_con)):
+    return compute_storage_stats(con, DB_PATH)
+
+
+@app.post("/api/storage/optimize")
+def api_storage_optimize(payload: dict = Body(default={}), dry_run: bool = False):
+    opts = dict(payload or {})
+    effective_dry_run = bool(opts.get("dry_run", dry_run))
+    try:
+        from .storage_migrate import optimize_database
+    except Exception as exc:
+        raise HTTPException(status_code=501, detail=f"storage_migrate module not available: {exc}")
+
+    call_kwargs: dict = {}
+    try:
+        sig_params = inspect.signature(optimize_database).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        candidate_opts = dict(opts)
+        candidate_opts["dry_run"] = effective_dry_run
+        for k, v in candidate_opts.items():
+            if accepts_var_kw or k in sig_params:
+                call_kwargs[k] = v
+    except Exception:
+        call_kwargs["dry_run"] = effective_dry_run
+
+    t0 = time.time()
+    result = optimize_database(DB_PATH, **call_kwargs)
+    elapsed_ms = round((time.time() - t0) * 1000.0, 2)
+
+    if not effective_dry_run:
+        _bump_rev()
+
+    if isinstance(result, dict):
+        result.setdefault("ok", True)
+        result.setdefault("dry_run", effective_dry_run)
+        result.setdefault("elapsed_ms", elapsed_ms)
+        return result
+    return {"ok": True, "dry_run": effective_dry_run, "elapsed_ms": elapsed_ms, "result": result}
+
+
+def _read_topic_tree_fallback(con) -> dict:
+    """Fallback reader for topic_tree_nodes when ctx.geo_tree is not loaded."""
+    try:
+        rows = con.execute(
+            "SELECT node_id, parent_id, depth, label, item_count, is_leaf FROM topic_tree_nodes ORDER BY depth ASC, item_count DESC"
+        ).fetchall()
+    except Exception:
+        return {"nodes": [], "roots": [], "total_nodes": 0}
+    nodes = [
+        {
+            "node_id": r["node_id"],
+            "parent_id": r["parent_id"],
+            "depth": int(r["depth"]),
+            "label": r["label"] or "",
+            "item_count": int(r["item_count"] or 0),
+            "is_leaf": bool(r["is_leaf"]),
+            "children": [],
+        }
+        for r in rows
+    ]
+    by_id = {n["node_id"]: n for n in nodes}
+    roots = []
+    for n in nodes:
+        pid = n["parent_id"]
+        if pid and pid in by_id:
+            by_id[pid]["children"].append(n)
+        else:
+            roots.append(n)
+    return {"roots": roots, "total_nodes": len(nodes)}
+
+
+@app.get("/api/topics/tree")
+def api_topics_tree(con=Depends(get_con)):
+    try:
+        from .geo_tree import Expanding777Tree
+        if hasattr(Expanding777Tree, "get_hierarchy_json"):
+            try:
+                return Expanding777Tree.get_hierarchy_json(con)
+            except TypeError:
+                return Expanding777Tree(con).get_hierarchy_json(con)
+    except Exception:
+        pass
+    return _read_topic_tree_fallback(con)
+
+
+@app.post("/api/geo/rebuild")
+def api_geo_rebuild(payload: dict = Body(default={})):
+    opts = dict(payload or {})
+    rebuild_tree = bool(opts.get("rebuild_tree", True))
+    rebuild_graph = bool(opts.get("rebuild_graph", True))
+    workspace = opts.get("workspace")
+    t0 = time.time()
+    out: dict = {"ok": True, "chats_indexed": 0, "tree": None, "graph": None}
+
+    if workspace:
+        from .db import get_workspace_db_path
+        ws_db = get_workspace_db_path(str(workspace))
+        if not ws_db.exists():
+            raise HTTPException(status_code=404, detail=f"Workspace database not found: {workspace}")
+        con = connect(workspace=str(workspace))
+    else:
+        con = connect()
+    try:
+        rows = con.execute(
+            "SELECT id, emb, topic_id FROM chats WHERE emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384)"
+        ).fetchall()
+        chat_ids: list[str] = []
+        topic_ids: list = []
+        vecs = np.zeros((0, 384), dtype=np.float32)
+        if rows:
+            blobs = [r["emb"] for r in rows]
+            try:
+                from .storage_codec import decode_emb_batch
+                f32, valid_mask = decode_emb_batch(blobs)
+            except Exception:
+                f32, valid_mask = _fallback_decode_emb_batch(blobs)
+            valid_indices = [i for i, ok in enumerate(valid_mask) if ok]
+            if valid_indices:
+                vecs = f32[valid_indices]
+                chat_ids = [str(rows[i]["id"]) for i in valid_indices]
+                topic_ids = [rows[i]["topic_id"] for i in valid_indices]
+        out["chats_indexed"] = len(chat_ids)
+
+        island_ids = list(topic_ids)
+        if rebuild_tree:
+            try:
+                from .geo_tree import Expanding777Tree
+                tree = Expanding777Tree()
+                if len(chat_ids) > 0:
+                    tree.fit_bulk(vecs, chat_ids)
+                    try:
+                        from .topics import _label_tree_nodes
+                        _label_tree_nodes(con, tree, chat_ids, vecs)
+                    except Exception:
+                        pass
+                tree.save_to_sqlite(con)
+                # Prefer depth-1 tree membership as island IDs for gap-jumping bridges
+                d1_map = {}
+                try:
+                    for r in con.execute("SELECT chat_id, depth1_id FROM topic_tree_membership").fetchall():
+                        d1_map[str(r["chat_id"])] = r["depth1_id"]
+                except Exception:
+                    pass
+                if d1_map:
+                    island_ids = [d1_map.get(cid, tid) for cid, tid in zip(chat_ids, topic_ids)]
+                node_count = int(con.execute("SELECT COUNT(*) FROM topic_tree_nodes").fetchone()[0])
+                mem_count = int(con.execute("SELECT COUNT(*) FROM topic_tree_membership").fetchone()[0])
+                out["tree"] = {"ok": True, "nodes": node_count, "members": mem_count}
+            except Exception as exc:
+                out["tree"] = {"ok": False, "error": str(exc)}
+
+        if rebuild_graph:
+            try:
+                from .geo_graph import ImprovedGapJumpingGraph
+                graph = ImprovedGapJumpingGraph()
+                if len(chat_ids) > 0:
+                    graph.build(vecs, chat_ids, island_ids=island_ids)
+                graph.save_to_sqlite(con)
+                edge_count = int(con.execute("SELECT COUNT(*) FROM chat_geo_edges").fetchone()[0])
+                lm_count = int(con.execute("SELECT COUNT(*) FROM chat_geo_landmarks").fetchone()[0])
+                out["graph"] = {"ok": True, "edges": edge_count, "landmarks": lm_count}
+            except Exception as exc:
+                out["graph"] = {"ok": False, "error": str(exc)}
+    finally:
+        con.close()
+
+    if (out.get("tree") or {}).get("ok") or (out.get("graph") or {}).get("ok"):
+        _bump_rev()
+    out["elapsed_ms"] = round((time.time() - t0) * 1000.0, 2)
+    return out
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    import uvicorn
+    import webbrowser
+
+    # Tee stdout/stderr to data/server_console.log so a reopened Control Panel picks up live logs
+    try:
+        _log_path = ROOT / "data" / "server_console.log"
+        _log_path.parent.mkdir(parents=True, exist_ok=True)
+        if _log_path.is_file() and _log_path.stat().st_size > 2_000_000:
+            _tail = _log_path.read_bytes()[-500_000:]
+            _log_path.write_bytes(_tail)
+        _log_fp = open(_log_path, "a", encoding="utf-8", buffering=1, errors="replace")
+
+        class _TeeStream:
+            def __init__(self, orig, fp):
+                self._orig = orig
+                self._fp = fp
+            def write(self, data):
+                try:
+                    if self._orig:
+                        self._orig.write(data)
+                except Exception:
+                    pass
+                try:
+                    self._fp.write(data)
+                except Exception:
+                    pass
+                return len(data)
+            def flush(self):
+                try:
+                    if self._orig:
+                        self._orig.flush()
+                except Exception:
+                    pass
+                try:
+                    self._fp.flush()
+                except Exception:
+                    pass
+            def isatty(self):
+                return False
+
+        _sys.stdout = _TeeStream(_sys.stdout, _log_fp)
+        _sys.stderr = _TeeStream(_sys.stderr, _log_fp)
+    except Exception:
+        pass
+
+    port = find_available_port(start_port=8767, max_tries=20)
+    _ver_file = ROOT / "VERSION"
+    _app_ver = _ver_file.read_text(encoding="utf-8").strip() if _ver_file.is_file() else "0.0.0"
+    print(f"\n[chat_context] v{_app_ver} — Server starting on http://127.0.0.1:{port}", flush=True)
+
+    def _auto_package_version() -> None:
+        try:
+            from .self_dev import package_version_zip
+            res = package_version_zip(root_dir=ROOT, version=_app_ver, force=False)
+            if res.get("ok") and res.get("created"):
+                kb = round((res.get("bytes") or 0) / 1024.0, 1)
+                print(f"[version] Packaged release archive: versions/chat_context_v{_app_ver}.zip ({res.get('files', 0)} files, {kb} KB)", flush=True)
+        except Exception as exc:
+            print(f"[version] Auto-package skipped: {exc}", flush=True)
+
+    threading.Thread(target=_auto_package_version, daemon=True).start()
+
+    # Write active port to file so local launchers, scripts, and extension can read it
+    port_file = ROOT / "data" / "server_port.txt"
+    try:
+        port_file.parent.mkdir(parents=True, exist_ok=True)
+        port_file.write_text(str(port), encoding="utf-8")
+    except Exception:
+        pass
+
+    import logging
+
+    class _QuietPollAccessFilter(logging.Filter):
+        _QUIET_PAT = re.compile(
+            r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
+        )
+        def filter(self, record: logging.LogRecord) -> bool:
+            try:
+                msg = record.getMessage()
+            except Exception:
+                return True
+            return not bool(self._QUIET_PAT.search(msg))
+
+    logging.getLogger("uvicorn.access").addFilter(_QuietPollAccessFilter())
+
+    # Open dashboard in default browser automatically on start (unless launched by Control Panel)
+    if not os.environ.get("CHAT_CONTEXT_NO_BROWSER"):
+        threading.Thread(target=lambda: (time.sleep(1.2), webbrowser.open(f"http://127.0.0.1:{port}")), daemon=True).start()
+
+    uvicorn.run(app, host="127.0.0.1", port=port)
+

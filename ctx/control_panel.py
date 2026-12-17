@@ -1,0 +1,1009 @@
+"""
+Native Desktop Control Panel for Chat Context (zero extra dependencies, built on tkinter).
+
+Opens a standalone dark-mode desktop controller window — does NOT auto-open a browser.
+Lets you:
+  - See live status of Chat Context Server (port 8767), ngrok tunnel, and chat/canvas counts
+  - Start, Stop, and Restart the Chat Context server (even if started externally)
+  - Start, Stop, and Restart ngrok tunnel (respecting data/ngrok_url.txt)
+  - Watch live stdout/stderr server logs in real time
+  - Watch live MCP Canvas activity (save_canvas / patch_canvas_node) and pop up the
+    active Canvas on demand (or automatically when "Auto-Popup on AI Edit" is ticked)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import queue
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_PORT = 8767
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+# ── Pure Process / Status Controller (testable headless without GUI) ─────────
+
+def is_port_open(port: int = DEFAULT_PORT, host: str = "127.0.0.1", timeout: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def fetch_json(url: str, timeout: float = 1.0) -> dict[str, Any] | None:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    return None
+
+
+def find_listening_pids(port: int = DEFAULT_PORT) -> list[int]:
+    """Find PIDs listening on TCP `port` (Windows & Unix)."""
+    pids: set[int] = set()
+    system = platform.system().lower()
+    try:
+        if system == "windows":
+            out = subprocess.check_output(
+                ["netstat", "-ano", "-p", "TCP"],
+                text=True,
+                errors="ignore",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            pat = re.compile(rf"^\s*TCP\s+\S+:{port}\s+\S+\s+LISTENING\s+(\d+)\s*$", re.I)
+            for line in out.splitlines():
+                m = pat.match(line)
+                if m:
+                    pid = int(m.group(1))
+                    if pid > 0 and pid != os.getpid():
+                        pids.add(pid)
+        else:
+            out = subprocess.check_output(
+                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                text=True,
+                errors="ignore",
+            )
+            for tok in out.split():
+                if tok.isdigit():
+                    pid = int(tok)
+                    if pid > 0 and pid != os.getpid():
+                        pids.add(pid)
+    except Exception:
+        pass
+    return sorted(pids)
+
+
+def terminate_pid(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    system = platform.system().lower()
+    try:
+        if system == "windows":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            return True
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except Exception:
+        return False
+
+
+def find_chromium_binary() -> str | None:
+    system = platform.system().lower()
+    candidates: list[str] = []
+    if system == "windows":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend([
+            os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            os.path.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        ])
+    elif system == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ])
+    else:
+        for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def has_pywebview() -> bool:
+    """Return True if pywebview (`import webview`) is available in this Python environment."""
+    try:
+        import webview  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _window_python_exe() -> str:
+    """Prefer pythonw.exe on Windows so spawned native windows show no console flash."""
+    exe = sys.executable
+    if platform.system().lower() == "windows" and exe.lower().endswith("python.exe"):
+        cand = exe[:-10] + "pythonw.exe"
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def run_pywebview_window(
+    url: str,
+    title: str = "Chat Context",
+    width: int = 1220,
+    height: int = 820,
+    background_color: str = "#0b1220",
+) -> int:
+    """Launch a standalone native WebView2/pywebview window (zero browser tabs/address bar)."""
+    import webview
+
+    webview.create_window(
+        title,
+        url,
+        width=width,
+        height=height,
+        background_color=background_color,
+    )
+    webview.start()
+    return 0
+
+
+def open_app_popup(
+    url: str,
+    width: int = 1220,
+    height: int = 820,
+    profile_dir: Path | None = None,
+    title: str = "Chat Context",
+    prefer_pywebview: bool = True,
+) -> subprocess.Popen | None:
+    """Open a specific Canvas/App URL in a clean standalone native window.
+
+    Tries pywebview (Edge/WebView2 on Windows, zero browser chrome) first when
+    installed, and falls back to a Chromium ``--app=`` popup window or the
+    default system browser.
+    """
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if platform.system().lower() == "windows":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    if prefer_pywebview and has_pywebview():
+        cmd = [
+            _window_python_exe(),
+            "-m",
+            "ctx.control_panel",
+            "--workspace",
+            "--url",
+            url,
+            "--title",
+            title,
+            "--width",
+            str(int(width)),
+            "--height",
+            str(int(height)),
+        ]
+        return subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
+
+    browser = find_chromium_binary()
+    if browser:
+        cmd = [browser, f"--app={url}", f"--window-size={width},{height}", "--new-window"]
+        if profile_dir is not None:
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend([
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ])
+        return subprocess.Popen(cmd, **kwargs)
+    else:
+        webbrowser.open(url)
+        return None
+
+
+def detect_live_ngrok_url() -> str:
+    data = fetch_json("http://127.0.0.1:4040/api/tunnels", timeout=0.4)
+    if not data:
+        return ""
+    tunnels = data.get("tunnels") or []
+    for t in tunnels:
+        pub = str(t.get("public_url") or "")
+        if pub.startswith("https://"):
+            return pub.rstrip("/")
+    for t in tunnels:
+        pub = str(t.get("public_url") or "")
+        if pub:
+            return pub.rstrip("/")
+    return ""
+
+
+def read_configured_ngrok_domain(root_dir: Path = ROOT_DIR) -> str:
+    for rel in ("data/ngrok_url.txt", "data/tunnel_url.txt"):
+        p = root_dir / rel
+        if p.is_file():
+            try:
+                val = p.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+                if val:
+                    val = re.sub(r"^https?://", "", val).strip("/")
+                    return val
+            except Exception:
+                pass
+    return ""
+
+
+class ProcessController:
+    """Manages Chat Context server + ngrok processes and streams logs."""
+
+    def __init__(
+        self,
+        *,
+        port: int = DEFAULT_PORT,
+        root_dir: Path = ROOT_DIR,
+        on_log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.port = int(port)
+        self.root_dir = Path(root_dir)
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._on_log = on_log or (lambda _line: None)
+        self._lock = threading.Lock()
+        self.server_proc: subprocess.Popen | None = None
+        self.ngrok_proc: subprocess.Popen | None = None
+        self.auto_start_tunnel: bool = True
+
+    def _log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self._on_log(f"[{ts}] {msg}")
+
+    def _python_exe(self) -> str:
+        venv_py = self.root_dir / ".venv" / "Scripts" / "python.exe"
+        if venv_py.is_file():
+            return str(venv_py)
+        venv_unix = self.root_dir / ".venv" / "bin" / "python"
+        if venv_unix.is_file():
+            return str(venv_unix)
+        exe = sys.executable
+        if exe.lower().endswith("pythonw.exe"):
+            cand = exe[:-11] + "python.exe"
+            if os.path.isfile(cand):
+                return cand
+        return exe
+
+    def is_managed_server_alive(self) -> bool:
+        return self.server_proc is not None and self.server_proc.poll() is None
+
+    def server_state(self) -> dict[str, Any]:
+        managed_alive = self.is_managed_server_alive()
+        port_up = is_port_open(self.port)
+        status_json = fetch_json(f"{self.base_url}/api/control-panel/status", timeout=2.5) if port_up else None
+        if managed_alive and port_up:
+            state = "running"
+            pid = self.server_proc.pid if self.server_proc else None
+        elif managed_alive and not port_up:
+            state = "starting"
+            pid = self.server_proc.pid if self.server_proc else None
+        elif port_up:
+            state = "external"
+            pids = find_listening_pids(self.port)
+            pid = pids[0] if pids else None
+        else:
+            state = "stopped"
+            pid = None
+        return {
+            "state": state,
+            "pid": pid,
+            "port_up": port_up,
+            "status": status_json,
+        }
+
+    def start_server(self, with_tunnel: bool | None = None) -> bool:
+        want_tunnel = self.auto_start_tunnel if with_tunnel is None else bool(with_tunnel)
+        started_or_up = False
+        with self._lock:
+            if self.is_managed_server_alive():
+                self._log(f"Server already running (PID {self.server_proc.pid}).")
+                started_or_up = True
+            elif is_port_open(self.port):
+                pids = find_listening_pids(self.port)
+                self._log(f"Port {self.port} is already active (external PID {pids or 'unknown'}). Click Restart to take over.")
+                started_or_up = True
+        if started_or_up:
+            if want_tunnel and not detect_live_ngrok_url():
+                self.start_ngrok()
+            return True
+        with self._lock:
+            py = self._python_exe()
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["CHAT_CONTEXT_PORT"] = str(self.port)
+            env["CHAT_CONTEXT_NO_BROWSER"] = "1"
+            kwargs: dict[str, Any] = {
+                "cwd": str(self.root_dir),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "env": env,
+            }
+            if platform.system().lower() == "windows":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._log(f"Starting Chat Context server: {py} -m ctx.server")
+            proc = subprocess.Popen([py, "-m", "ctx.server"], **kwargs)
+            self.server_proc = proc
+            t = threading.Thread(target=self._pump_output, args=(proc, "server"), daemon=True)
+            t.start()
+        if want_tunnel and not detect_live_ngrok_url():
+            threading.Thread(target=self.start_ngrok, daemon=True).start()
+        return True
+
+    def stop_server(self) -> bool:
+        with self._lock:
+            stopped_any = False
+            if self.server_proc is not None and self.server_proc.poll() is None:
+                pid = self.server_proc.pid
+                self._log(f"Stopping managed server (PID {pid})...")
+                try:
+                    self.server_proc.terminate()
+                    self.server_proc.wait(timeout=3.5)
+                except Exception:
+                    terminate_pid(pid)
+                self.server_proc = None
+                stopped_any = True
+
+            # Also stop any external listener still holding the port
+            ext_pids = find_listening_pids(self.port)
+            for pid in ext_pids:
+                self._log(f"Stopping external process on port {self.port} (PID {pid})...")
+                terminate_pid(pid)
+                stopped_any = True
+
+            if stopped_any:
+                deadline = time.time() + 4.0
+                while time.time() < deadline and is_port_open(self.port):
+                    time.sleep(0.2)
+                self._log("Server stopped." if not is_port_open(self.port) else f"Warning: port {self.port} still busy.")
+            else:
+                self._log("Server is already stopped.")
+            return True
+
+    def restart_server(self) -> bool:
+        self._log("Restarting Chat Context server...")
+        self.stop_server()
+        time.sleep(0.35)
+        return self.start_server()
+
+    def start_ngrok(self) -> bool:
+        with self._lock:
+            live = detect_live_ngrok_url()
+            if live:
+                self._log(f"ngrok already running: {live}")
+                return True
+            ngrok_bin = shutil.which("ngrok")
+            if not ngrok_bin:
+                self._log("ngrok executable not found on PATH. Install ngrok first.")
+                return False
+            domain = read_configured_ngrok_domain(self.root_dir)
+            cmd = [ngrok_bin, "http", str(self.port)]
+            if domain:
+                cmd.extend(["--url", domain])
+            kwargs: dict[str, Any] = {
+                "cwd": str(self.root_dir),
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if platform.system().lower() == "windows":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._log(f"Starting ngrok tunnel: {' '.join(cmd)}")
+            self.ngrok_proc = subprocess.Popen(cmd, **kwargs)
+            return True
+
+    def stop_ngrok(self) -> bool:
+        with self._lock:
+            stopped = False
+            if self.ngrok_proc is not None and self.ngrok_proc.poll() is None:
+                try:
+                    self.ngrok_proc.terminate()
+                    self.ngrok_proc.wait(timeout=2.0)
+                except Exception:
+                    terminate_pid(self.ngrok_proc.pid)
+                self.ngrok_proc = None
+                stopped = True
+            if platform.system().lower() == "windows":
+                res = subprocess.run(
+                    ["taskkill", "/IM", "ngrok.exe", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                if res.returncode == 0:
+                    stopped = True
+            else:
+                res = subprocess.run(["pkill", "-f", f"ngrok http {self.port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if res.returncode == 0:
+                    stopped = True
+            self._log("ngrok tunnel stopped." if stopped else "ngrok was not running.")
+            return True
+
+    def restart_ngrok(self) -> bool:
+        self._log("Restarting ngrok tunnel...")
+        self.stop_ngrok()
+        time.sleep(0.4)
+        return self.start_ngrok()
+
+    def shutdown_all(self) -> bool:
+        self._log("Shutting down tunnel and Chat Context server/MCP...")
+        try:
+            self.stop_ngrok()
+        except Exception as e:
+            self._log(f"Tunnel shutdown warning: {e}")
+        try:
+            self.stop_server()
+        except Exception as e:
+            self._log(f"Server shutdown warning: {e}")
+        return True
+
+    def _pump_output(self, proc: subprocess.Popen, label: str) -> None:
+        if not proc.stdout:
+            return
+        try:
+            quiet_re = re.compile(
+                r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
+            )
+            for line in proc.stdout:
+                cleaned = line.rstrip("\r\n")
+                if cleaned and not quiet_re.search(cleaned):
+                    self._on_log(f"[{label}] {cleaned}")
+        except Exception:
+            pass
+        code = proc.poll()
+        self._log(f"Server process exited (code={code}).")
+
+
+# ── Native Dark-Mode Desktop GUI (tkinter) ───────────────────────────────────
+
+def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_console: bool = False) -> int:
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:
+        print(f"[control-panel] tkinter is unavailable ({exc}). Run with --web to open the web control panel instead.")
+        return 1
+
+    BG = "#0b0f17"
+    PANEL = "#111827"
+    PANEL2 = "#162033"
+    BORDER = "#243047"
+    FG = "#e5edf7"
+    MUTED = "#8b9bb4"
+    CYAN = "#22d3ee"
+    GREEN = "#34d399"
+    RED = "#f87171"
+    AMBER = "#fbbf24"
+
+    log_q: queue.Queue[str] = queue.Queue()
+    ctrl = ProcessController(port=port, on_log=lambda line: log_q.put(line))
+    ver_file = ctrl.root_dir / "VERSION"
+    app_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.0.0"
+
+    pid_path = ctrl.root_dir / "data" / "control_panel.pid"
+    try:
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    if not show_console:
+        root.withdraw()
+    root.title(f"Chat Context — Console & Control Panel v{app_ver}")
+    root.geometry("980x680")
+    root.minsize(820, 560)
+    root.configure(bg=BG)
+
+    state_cache: dict[str, Any] = {
+        "canvases": [],
+        "selected_canvas_id": "",
+        "last_seq": 0,
+        "mcp_url": f"http://127.0.0.1:{port}/mcp",
+    }
+
+    def run_bg(fn: Callable[[], Any]) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def make_btn(parent, text: str, cmd: Callable[[], Any], bg: str = PANEL2, fg: str = FG) -> tk.Button:
+        return tk.Button(
+            parent,
+            text=text,
+            command=cmd,
+            bg=bg,
+            fg=fg,
+            activebackground=CYAN,
+            activeforeground="#06101a",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+
+    # ── Top Header & Server Controls ──
+    top = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+    top.pack(fill="x", padx=10, pady=(10, 6))
+
+    row1 = tk.Frame(top, bg=PANEL)
+    row1.pack(fill="x", padx=12, pady=(10, 4))
+
+    btn_bar = tk.Frame(row1, bg=PANEL)
+    btn_bar.pack(side="right")
+    make_btn(btn_bar, "Start", lambda: run_bg(ctrl.start_server), bg="#14532d", fg="#bbf7d0").pack(side="left", padx=3)
+    make_btn(btn_bar, "Restart", lambda: run_bg(ctrl.restart_server), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
+    make_btn(btn_bar, "Stop", lambda: run_bg(ctrl.stop_server), bg="#7f1d1d", fg="#fecaca").pack(side="left", padx=3)
+
+    srv_dot = tk.Label(row1, text="●", bg=PANEL, fg=RED, font=("Segoe UI", 14))
+    srv_dot.pack(side="left")
+    tk.Label(row1, text="Chat Context Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 12, "bold")).pack(side="left", padx=(6, 6))
+    tk.Label(row1, text=f"v{app_ver}", bg=PANEL2, fg="#a5b4fc", padx=7, pady=2, font=("Consolas", 9, "bold")).pack(side="left", padx=(0, 10))
+
+    status_row = tk.Frame(top, bg=PANEL)
+    status_row.pack(fill="x", padx=12, pady=(0, 6))
+    srv_status_lbl = tk.Label(status_row, text="Checking server...", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9, "bold"))
+    srv_status_lbl.pack(side="left", padx=(0, 8))
+    counts_lbl = tk.Label(status_row, text="—", bg=PANEL2, fg=CYAN, padx=8, pady=3, font=("Consolas", 9))
+    counts_lbl.pack(side="left", padx=(0, 6))
+    disk_lbl = tk.Label(status_row, text="Disk: —", bg=PANEL2, fg=AMBER, padx=8, pady=3, font=("Consolas", 9))
+    disk_lbl.pack(side="left")
+
+    # Row 2: Tunnel & Quick Actions
+    row2 = tk.Frame(top, bg=PANEL)
+    row2.pack(fill="x", padx=12, pady=(0, 10))
+
+    tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
+    tunnel_lbl.pack(side="left", padx=(0, 8))
+
+    def copy_mcp_url() -> None:
+        root.clipboard_clear()
+        root.clipboard_append(state_cache["mcp_url"])
+        log_q.put(f"[ui] Copied MCP URL: {state_cache['mcp_url']}")
+
+    make_btn(row2, "Copy MCP URL", copy_mcp_url).pack(side="left", padx=3)
+    make_btn(row2, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
+    make_btn(row2, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
+
+    right2 = tk.Frame(row2, bg=PANEL)
+    right2.pack(side="right")
+    make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
+
+    # Row 3: MCP Self-Dev & Git Checkpoint Safety
+    from .self_dev import (
+        git_checkpoint,
+        git_rollback_to,
+        load_self_dev_config,
+        read_restart_signal,
+        save_self_dev_config,
+    )
+    sd_cfg = load_self_dev_config(ctrl.root_dir)
+    row3 = tk.Frame(top, bg=PANEL)
+    row3.pack(fill="x", padx=12, pady=(0, 10))
+
+    allow_write_var = tk.BooleanVar(value=bool(sd_cfg.get("allow_local_write", False)))
+    allow_restart_var = tk.BooleanVar(value=bool(sd_cfg.get("allow_mcp_restart", False)))
+    auto_git_var = tk.BooleanVar(value=bool(sd_cfg.get("auto_git_checkpoint", True)))
+
+    def sync_self_dev_cfg() -> None:
+        folders = list(load_self_dev_config(ctrl.root_dir).get("writable_folders") or [])
+        root_str = str(ctrl.root_dir.resolve())
+        if allow_write_var.get() and root_str not in folders:
+            folders.append(root_str)
+        save_self_dev_config(
+            {
+                "allow_local_write": bool(allow_write_var.get()),
+                "allow_mcp_restart": bool(allow_restart_var.get()),
+                "auto_git_checkpoint": bool(auto_git_var.get()),
+                "writable_folders": folders,
+            },
+            root_dir=ctrl.root_dir,
+        )
+        log_q.put(
+            f"[dev-safety] Updated: MCP Edits={'ON' if allow_write_var.get() else 'OFF'} | "
+            f"MCP Restart={'ON' if allow_restart_var.get() else 'OFF'} | "
+            f"Auto Git Commit={'ON' if auto_git_var.get() else 'OFF'}"
+        )
+
+    tk.Label(row3, text="MCP Dev Safety:", bg=PANEL, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+    for lbl, var in [
+        ("Allow MCP File Edits", allow_write_var),
+        ("Allow MCP Restart", allow_restart_var),
+        ("Auto Git Checkpoint", auto_git_var),
+    ]:
+        tk.Checkbutton(
+            row3,
+            text=lbl,
+            variable=var,
+            command=sync_self_dev_cfg,
+            bg=PANEL,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=PANEL,
+            activeforeground=CYAN,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 8))
+
+    def do_git_checkpoint() -> None:
+        res = git_checkpoint(ctrl.root_dir, "chore(checkpoint): manual Control Panel snapshot")
+        if res.get("ok"):
+            if res.get("committed"):
+                log_q.put(f"[git] Checkpoint committed: {res.get('commit_hash')} — {res.get('message')}")
+            else:
+                log_q.put(f"[git] Working tree already clean at {res.get('commit_hash') or 'HEAD'}")
+        else:
+            log_q.put(f"[git] Checkpoint failed: {res.get('error')}")
+
+    def do_git_rollback() -> None:
+        res = git_rollback_to(ctrl.root_dir)
+        if res.get("ok"):
+            log_q.put(f"[git] Reverted working tree cleanly to checkpoint {res.get('restored_to')}. Click Restart if needed.")
+        else:
+            log_q.put(f"[git] Rollback failed: {res.get('error')}")
+
+    right3 = tk.Frame(row3, bg=PANEL)
+    right3.pack(side="right")
+    make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=3)
+    make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left", padx=3)
+
+    # ── Middle Split: Left = Canvases & Auto-Popup, Right = Live Server Logs ──
+    # Full-width Live Server & MCP Console (Canvases live in Main Workspace)
+    right = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+    right.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    rhead = tk.Frame(right, bg=PANEL)
+    rhead.pack(fill="x", padx=10, pady=(10, 6))
+    tk.Label(rhead, text="Live Server & MCP Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 10, "bold")).pack(side="left")
+
+    keep_running_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(
+        rhead,
+        text="Keep server running on close",
+        variable=keep_running_var,
+        bg=PANEL,
+        fg=MUTED,
+        selectcolor=BG,
+        activebackground=PANEL,
+        activeforeground=FG,
+        font=("Segoe UI", 8),
+    ).pack(side="right", padx=(8, 0))
+
+    log_frame = tk.Frame(right, bg=PANEL)
+    log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    log_txt = tk.Text(
+        log_frame,
+        bg="#070a11",
+        fg="#cbd5e1",
+        insertbackground=CYAN,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=BORDER,
+        font=("Consolas", 9),
+        wrap="word",
+        state="disabled",
+    )
+    sb_log = tk.Scrollbar(log_frame, orient="vertical", command=log_txt.yview)
+    log_txt.configure(yscrollcommand=sb_log.set)
+    log_txt.pack(side="left", fill="both", expand=True)
+    sb_log.pack(side="right", fill="y")
+
+    def clear_logs() -> None:
+        log_txt.configure(state="normal")
+        log_txt.delete("1.0", "end")
+        log_txt.configure(state="disabled")
+
+    make_btn(rhead, "Clear Logs", clear_logs).pack(side="right")
+
+    # Background status poller thread (keeps tkinter UI 100% responsive)
+    status_q: queue.Queue[dict[str, Any]] = queue.Queue()
+    stop_event = threading.Event()
+
+    init_sig = read_restart_signal(ctrl.root_dir)
+    last_restart_seq = int(init_sig.get("seq", 0)) if init_sig else 0
+
+    def status_worker() -> None:
+        nonlocal last_restart_seq
+        while not stop_event.is_set():
+            # Check for supervised MCP restart request
+            sig = read_restart_signal(ctrl.root_dir)
+            if sig and int(sig.get("seq", 0)) > last_restart_seq:
+                last_restart_seq = int(sig.get("seq", 0))
+                cfg_now = load_self_dev_config(ctrl.root_dir)
+                if cfg_now.get("allow_mcp_restart"):
+                    reason = sig.get("reason") or "MCP request"
+                    cp_hash = sig.get("checkpoint_hash") or ""
+                    extra = f" (git checkpoint {cp_hash})" if cp_hash else ""
+                    log_q.put(f"[mcp] Supervised restart #{last_restart_seq}: {reason}{extra}")
+                    ctrl.restart_server()
+                else:
+                    log_q.put(f"[mcp] Ignored restart request #{last_restart_seq} (Allow MCP Restart is OFF)")
+
+            # Process Web Harness supervisor commands (Start/Restart/Stop Server, Tunnel, Shutdown, Console Popout)
+            cmd_path = ctrl.root_dir / "data" / "supervisor_cmd.json"
+            if cmd_path.is_file():
+                try:
+                    raw_cmd = json.loads(cmd_path.read_text(encoding="utf-8"))
+                    cmd_path.unlink(missing_ok=True)
+                    act_name = str(raw_cmd.get("action") or "").strip().lower()
+                    if act_name == "start_server":
+                        ctrl.start_server()
+                    elif act_name == "restart_server":
+                        ctrl.restart_server()
+                    elif act_name == "stop_server":
+                        ctrl.stop_server()
+                    elif act_name == "start_ngrok":
+                        ctrl.start_ngrok()
+                    elif act_name == "restart_ngrok":
+                        ctrl.restart_ngrok()
+                    elif act_name == "stop_ngrok":
+                        ctrl.stop_ngrok()
+                    elif act_name == "shutdown_all":
+                        ctrl.shutdown_all()
+                        root.after(0, root.destroy)
+                        return
+                    elif act_name == "show_console":
+                        root.after(0, lambda: (root.deiconify(), root.state("normal"), root.lift(), root.focus_force()))
+                except Exception as e:
+                    log_q.put(f"[supervisor] Command error: {e}")
+
+            info = ctrl.server_state()
+            info["ngrok_url"] = detect_live_ngrok_url()
+
+            # When attached to an external (already-running) server, tail data/server_console.log
+            log_file = ctrl.root_dir / "data" / "server_console.log"
+            if info["state"] == "external" and log_file.is_file():
+                try:
+                    fsize = log_file.stat().st_size
+                    off = state_cache.get("ext_log_offset")
+                    if off is None:
+                        start_pos = max(0, fsize - 16000)
+                        with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                            lf.seek(start_pos)
+                            chunk = lf.read()
+                            state_cache["ext_log_offset"] = lf.tell()
+                        lines = chunk.splitlines()[-120:]
+                        if lines:
+                            log_q.put("[console] Attached to running server log (last session):")
+                            for ln in lines:
+                                log_q.put(f"[server] {ln}")
+                    elif fsize > off:
+                        with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                            lf.seek(off)
+                            chunk = lf.read()
+                            state_cache["ext_log_offset"] = lf.tell()
+                        for ln in chunk.splitlines():
+                            if ln.strip():
+                                log_q.put(f"[server] {ln}")
+                    elif fsize < off:
+                        state_cache["ext_log_offset"] = fsize
+                except Exception:
+                    pass
+            elif info["state"] == "running":
+                state_cache["ext_log_offset"] = None
+
+            status_q.put(info)
+            stop_event.wait(2.0)
+
+    threading.Thread(target=status_worker, daemon=True).start()
+
+    def ui_tick() -> None:
+        # Drain logs
+        drained = 0
+        while drained < 80:
+            try:
+                line = log_q.get_nowait()
+            except queue.Empty:
+                break
+            log_txt.configure(state="normal")
+            log_txt.insert("end", line + "\n")
+            log_txt.see("end")
+            log_txt.configure(state="disabled")
+            drained += 1
+
+        # Drain latest status snapshot
+        latest_info = None
+        while True:
+            try:
+                latest_info = status_q.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_info is not None:
+            st = latest_info["state"]
+            pid = latest_info["pid"]
+            if st == "running":
+                srv_dot.configure(fg=GREEN)
+                srv_status_lbl.configure(text=f"RUNNING (PID {pid})", fg=GREEN)
+            elif st == "external":
+                srv_dot.configure(fg=CYAN)
+                srv_status_lbl.configure(text=f"RUNNING (External PID {pid or '?'})", fg=CYAN)
+            elif st == "starting":
+                srv_dot.configure(fg=AMBER)
+                srv_status_lbl.configure(text="STARTING...", fg=AMBER)
+            else:
+                srv_dot.configure(fg=RED)
+                srv_status_lbl.configure(text="STOPPED", fg=RED)
+
+            ng = latest_info.get("ngrok_url") or ""
+            st_json = latest_info.get("status")
+            if st_json:
+                counts = st_json.get("counts") or {}
+                counts_lbl.configure(text=f"{counts.get('chats', 0)} chats · {counts.get('canvases', 0)} canvases")
+                st_disk = st_json.get("storage") or {}
+                if st_disk:
+                    disk_lbl.configure(text=f"Disk: {st_disk.get('total_human', '0 B')} ({st_disk.get('media_files', 0)} imgs)")
+                pub = st_json.get("public_base_url") or ng or ctrl.base_url
+                state_cache["mcp_url"] = pub.rstrip("/") + "/mcp"
+                if st_json.get("tunnel_detected") or ng:
+                    shown = (ng or pub).replace("https://", "").replace("http://", "")
+                    tunnel_lbl.configure(text=f"Tunnel: {shown}", fg=GREEN)
+                else:
+                    tunnel_lbl.configure(text=f"Tunnel: Offline (local :{port})", fg=MUTED)
+
+                recent = st_json.get("recent_canvases") or []
+                if [c.get("id") for c in recent] != [c.get("id") for c in state_cache.get("canvases", [])]:
+                    state_cache["canvases"] = recent
+
+                evt = st_json.get("active_event")
+                if evt and evt.get("seq", 0) > state_cache["last_seq"]:
+                    first = state_cache["last_seq"] == 0
+                    state_cache["last_seq"] = evt["seq"]
+                    if not first:
+                        cid = evt.get("canvas_id", "")
+                        title = evt.get("title", cid)
+                        action = evt.get("action", "updated")
+                        log_q.put(f"[mcp] Canvas {action}: {title} ({cid})")
+                        state_cache["selected_canvas_id"] = cid
+                        state_cache["canvases"] = recent
+                        open_viewers = set(st_json.get("open_viewers") or [])
+                        auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
+                        if auto_pop and cid:
+                            if cid in open_viewers:
+                                log_q.put(f"[mcp] Viewer already open for {cid} — live-reloading in place (no duplicate window).")
+                            else:
+                                open_app_popup(f"{ctrl.base_url}/app/{cid}")
+            else:
+                counts_lbl.configure(text="Server offline")
+                if ng:
+                    tunnel_lbl.configure(text=f"Tunnel: {ng.replace('https://', '')}", fg=AMBER)
+                    state_cache["mcp_url"] = ng.rstrip("/") + "/mcp"
+                else:
+                    tunnel_lbl.configure(text=f"Tunnel: Offline (local :{port})", fg=MUTED)
+                    state_cache["mcp_url"] = f"{ctrl.base_url}/mcp"
+
+        root.after(200, ui_tick)
+
+    main_app_proc: dict[str, subprocess.Popen | None] = {"proc": None}
+
+    def shutdown_app() -> None:
+        stop_event.set()
+        if not keep_running_var.get():
+            ctrl.shutdown_all()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    def on_close() -> None:
+        # If Main Workspace is still open, closing Console minimizes it to the taskbar
+        mp = main_app_proc.get("proc")
+        if mp is not None and mp.poll() is None:
+            root.iconify()
+            return
+        shutdown_app()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+
+    log_q.put(f"Chat Context Console v{app_ver} ready.")
+    log_q.put(f"Main Workspace: {ctrl.base_url}/ — click Console in Main Workspace anytime to focus this log window.")
+
+    def _boot_main_workspace() -> None:
+        if autostart and not is_port_open(port):
+            ctrl.start_server()
+        # Wait up to 15s for the server port to come up before launching Main Workspace
+        deadline = time.time() + 15.0
+        while time.time() < deadline and not is_port_open(port):
+            time.sleep(0.25)
+        if is_port_open(port):
+            log_q.put(f"[ui] Opening Main Workspace window: {ctrl.base_url}/")
+            import tempfile
+            prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile"
+            proc = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof)
+            main_app_proc["proc"] = proc
+            if proc is not None:
+                proc.wait()
+                # Main Workspace closed — close Console and shut down server/tunnel (unless keep_running is checked)
+                root.after(0, shutdown_app)
+
+    if not show_console:
+        run_bg(_boot_main_workspace)
+    elif autostart and not is_port_open(port):
+        run_bg(ctrl.start_server)
+
+    root.after(150, ui_tick)
+    try:
+        root.mainloop()
+    finally:
+        try:
+            if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Chat Context Native Desktop Control Panel")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("CHAT_CONTEXT_PORT", DEFAULT_PORT)))
+    parser.add_argument("--autostart", action="store_true", default=True, help="Automatically start ctx.server if stopped (default: on)")
+    parser.add_argument("--no-autostart", dest="autostart", action="store_false", help="Do not auto-start ctx.server on launch")
+    parser.add_argument("--console", action="store_true", help="Keep the Console window in the foreground instead of launching Main Workspace first")
+    parser.add_argument("--canvas", default="", help="Directly pop up a specific canvas_id")
+    parser.add_argument("--web", action="store_true", help="Open web-based /control-panel popup instead of native GUI")
+    parser.add_argument("--workspace", action="store_true", help="Launch a standalone native pywebview window for --url")
+    parser.add_argument("--url", default="", help="Target URL for --workspace mode")
+    parser.add_argument("--title", default="Chat Context", help="Window title for --workspace mode")
+    parser.add_argument("--width", type=int, default=1220, help="Window width for --workspace mode")
+    parser.add_argument("--height", type=int, default=820, help="Window height for --workspace mode")
+    args = parser.parse_args()
+
+    if args.workspace and args.url:
+        if has_pywebview():
+            return run_pywebview_window(args.url, title=args.title, width=args.width, height=args.height)
+        open_app_popup(args.url, width=args.width, height=args.height, title=args.title, prefer_pywebview=False)
+        return 0
+    if args.canvas:
+        open_app_popup(f"http://127.0.0.1:{args.port}/app/{args.canvas}")
+        return 0
+    if args.web:
+        open_app_popup(f"http://127.0.0.1:{args.port}/control-panel")
+        return 0
+    return run_native_gui(port=args.port, autostart=args.autostart, show_console=args.console)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

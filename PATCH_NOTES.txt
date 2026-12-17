@@ -1,0 +1,26 @@
+Chat Context v2.3.4 — Whisper Signal Quality, Real Concept Excerpts & Media-Safe Docking
+========================================================================================
+
+What's fixed:
+1. No more garbage single-word recall or casual-rant spam (`ctx/fast_recall.py`):
+   - Added conversational/meta-chat stopwords ("chat", "app", "talk", "lets", "test", etc.)
+     so typing "lets talk about the chat context app" won't pull "CHAT LIST" / "Chats Index".
+   - FTS5 now tries AND-conjunction first and requires >=2 matched keywords on multi-keyword
+     drafts (unless a distinctive term matches the title).
+   - Meta-directory canvases ("CHAT LIST", "Chats Index", "Table of Contents") are demoted 0.25x.
+   - Added a relevance score floor so casual messages stay completely silent.
+2. Fixed Concept Autocomplete (`[[` / `Ctrl+Space`) (`ctx/fast_recall.py`):
+   - Now indexes & searches your Topics table directly (with chat counts & recent threads).
+   - Global normalized title deduplication eliminates duplicate canvas + symbol cards.
+   - Killed hollow "Tracked symbol in your local knowledge graph." boilerplate: resolves real
+     excerpts from canvases/chunks, skips empty `.md`/filename symbol nodes, and injects real
+     substantive context blocks instead of bare labels.
+   - Replaced slow OR join on `kg_edges` with indexed subqueries + `substr()` canvas reads.
+3. Fixed Whisper Tray covering attached images/media (`extension/chrome_extension/content.js`):
+   - Walks up to the outer composer shell containing attached media/file strips and docks
+     strictly above it with 14px clearance and viewport height capping.
+
+How to apply (keeps your live data/ folder untouched):
+1. Extract this ZIP into your existing `chat_context` folder, overwriting updated files.
+2. Restart your local Chat Context server (so the updated `ctx/fast_recall.py` loads!).
+3. Open `chrome://extensions`, click Reload (↻) on "Chat Context Sync" (v2.3.4), and refresh open AI tabs.

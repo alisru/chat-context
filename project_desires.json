@@ -1,0 +1,104 @@
+{
+  "project": "Chat Context",
+  "version": "2.10.0",
+  "updated_at": "2026-12-13T14:50:00+11:00",
+  "vertices": {
+    "will_be": [
+      {
+        "id": "desire-v297-files-in-dashboard",
+        "title": "Show served_files (ZIPs, PDFs, artifacts) in Dashboard chat view and fix clipped sidebar file pills",
+        "status": "active",
+        "tasks": [
+          "Return served_files from GET /api/chat/{cid}",
+          "Render Files & ZIPs box in ui/index.html openChat()",
+          "Fix #ctx-files-popup header row in extension/chrome_extension/content.js so close button and All/ZIPs pills never clip"
+        ]
+      },
+      {
+        "id": "desire-v297-autoscribe-options",
+        "title": "Expose Optional Auto-Scribe settings in normal options (Dashboard Setup modal & Sidebar Behavior Options) synced with Extension Popup",
+        "status": "active",
+        "tasks": [
+          "Add GET/POST /api/scribe/settings in ctx/server.py",
+          "Sync SCRIBE_GET_SETTINGS / SCRIBE_SAVE_SETTINGS with server in background.js",
+          "Add Auto-Scribe controls to #ctx-behavior-panel in content.js and #setup-modal in ui/index.html"
+        ]
+      },
+      {
+        "id": "desire-v297-docs-and-salepage",
+        "title": "Update README.md, CHANGELOG.md, docs/01_OVERVIEW_AND_FEATURES.md, CONNECT.md, and chat_context_landing.html sale page to v2.9.8",
+        "status": "active",
+        "tasks": [
+          "Update README.md, CHANGELOG.md, docs/01_OVERVIEW_AND_FEATURES.md, mcp_skill_pack/CONNECT.md",
+          "Update work/handover/latest_app/chat_context_landing.html with v2.9.0-v2.9.8 features (Auto-Scribe, 10 MCP clients, 8 local watchers, inline Canvas viewer, served_files ZIPs)"
+        ]
+      }
+    ],
+    "can_be": [
+      {
+        "id": "cap-scribe-settings-bridge",
+        "title": "Bridge Dashboard webpage and Chrome Extension storage via /api/scribe/settings",
+        "status": "active"
+      }
+    ],
+    "may_be": [
+      {
+        "id": "hyp-canvas-pill-ellipsis",
+        "title": "Clamp long Canvas jump-pill widths to 240px so short pills stay proportional",
+        "status": "active"
+      }
+    ],
+    "is_like": [
+      {
+        "id": "ref-sidebar-files-popup",
+        "title": "Sidebar Files & Canvases in Chat drawer + Extension Popup Auto-Scribe controls",
+        "status": "active"
+      }
+    ],
+    "is_not": [
+      {
+        "id": "anti-scribe-local-or-ai",
+        "title": "Never run Auto-Scribe on 127.0.0.1, localhost, or AI chat domains",
+        "status": "enforced"
+      },
+      {
+        "id": "anti-raw-paths",
+        "title": "Never expose raw container paths or break existing SQLite archives",
+        "status": "enforced"
+      }
+    ],
+    "cant_be": [
+      {
+        "id": "limit-webpage-chrome-storage",
+        "title": "Localhost Dashboard webpage cannot directly access chrome.storage.local without an HTTP/extension bridge",
+        "status": "invariant"
+      }
+    ],
+    "wont_be": [
+      {
+        "id": "pruned-cloud-telemetry",
+        "title": "No cloud-hosted telemetry or mandatory subscriptions",
+        "status": "pruned"
+      }
+    ],
+    "was_like": [
+      {
+        "id": "legacy-v295-tdz",
+        "title": "DEFAULT_DASH_PREFS declared inside openChat() causing TDZ ReferenceError (superseded by v2.9.6)",
+        "status": "superseded"
+      },
+      {
+        "id": "legacy-v295-scribe-log",
+        "title": "scribe_content.js logging on 127.0.0.1 before hostname guard (superseded by v2.9.6)",
+        "status": "superseded"
+      }
+    ]
+  },
+  "conflict_check": {
+    "red_primary": [],
+    "green_primary": [],
+    "red_secondary": [],
+    "green_secondary": [],
+    "status": "clean"
+  }
+}

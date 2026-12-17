@@ -1,0 +1,26 @@
+{
+  "manifest_version": "0.3",
+  "name": "chat-context",
+  "display_name": "Chat Context",
+  "version": "2.10.1",
+  "description": "Local-first AI conversation memory, v2.2 Hybrid Search & OS-CFAR Related Matching, Cross-AI Skills Library, bi-temporal notes, knowledge graph, and Living Canvases.",
+  "author": {
+    "name": "Chat Context"
+  },
+  "server": {
+    "type": "python",
+    "entry_point": "ctx/mcp_server.py",
+    "mcp_config": {
+      "command": "python",
+      "args": [
+        "-B",
+        "-m",
+        "ctx.mcp_server"
+      ],
+      "env": {
+        "PYTHONPATH": "${__dirname}",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chat Context Sync</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-hover: #1e293b;
+      --border: #243044;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #082f49;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 310px;
+      background: var(--bg);
+      color: var(--text);
+      font: 400 12.5px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 11px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+    }
+    .version-badge {
+      font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      padding: 2px 6px;
+      border-radius: 999px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font: 600 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .status-pill.online {
+      background: rgba(16, 185, 129, 0.12);
+      color: var(--ok);
+      border-color: rgba(52, 211, 153, 0.3);
+    }
+    .status-pill.offline {
+      background: rgba(248, 113, 113, 0.12);
+      color: var(--err);
+      border-color: rgba(248, 113, 113, 0.3);
+    }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: currentColor;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-bottom: 13px;
+    }
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font: 600 12px/1 system-ui, sans-serif;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .btn:hover {
+      background: var(--panel-hover);
+      border-color: rgba(56, 189, 248, 0.5);
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-dark);
+      font-weight: 700;
+    }
+    .btn-primary:hover {
+      background: #7dd3fc;
+      border-color: #7dd3fc;
+      color: var(--accent-dark);
+    }
+    .section-label {
+      font: 700 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #64748b;
+      margin-bottom: 7px;
+    }
+    .toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .toggle-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-card:hover {
+      border-color: rgba(148, 163, 184, 0.35);
+    }
+    .toggle-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .toggle-title {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .toggle-desc {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .switch {
+      position: relative;
+      width: 34px;
+      height: 19px;
+      flex-shrink: 0;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #334155;
+      border-radius: 999px;
+      transition: background 0.16s ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 13px;
+      height: 13px;
+      left: 3px;
+      top: 3px;
+      border-radius: 999px;
+      background: #f8fafc;
+      transition: transform 0.16s ease;
+    }
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(15px);
+      background: var(--accent-dark);
+    }
+    .footer {
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font: 400 10.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #64748b;
+    }
+    .kbd {
+      color: #cbd5e1;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 4px;
+      padding: 1px 4px;
+      font-size: 10px;
+    }
+    .toast {
+      min-height: 15px;
+      font-size: 11px;
+      color: var(--accent);
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-title">Chat Context</span>
+      <span class="version-badge" id="cc-version">v—</span>
+    </div>
+    <div class="status-pill" id="cc-status-pill" title="Local Chat Context server status">
+      <span class="status-dot"></span>
+      <span id="cc-status-text">Checking…</span>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button type="button" class="btn btn-primary" id="btn-open-dashboard">
+      <span>Open Dashboard</span>
+      <span>↗</span>
+    </button>
+    <div class="action-row">
+      <button type="button" class="btn" id="btn-open-command-center">Command Center ↗</button>
+      <button type="button" class="btn" id="btn-toggle-drawer">Side Drawer</button>
+    </div>
+  </div>
+
+  <div class="section-label">Sync</div>
+  <div class="toggles">
+    <label class="toggle-card" for="opt-autosync">
+      <div class="toggle-info">
+        <span class="toggle-title">🔄 Auto-Sync Chats</span>
+        <span class="toggle-desc">Background capture on Gemini, Claude, ChatGPT</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="opt-autosync" />
+        <span class="slider"></span>
+      </span>
+    </label>
+    <label class="toggle-card" for="opt-autoscribe">
+      <div class="toggle-info">
+        <span class="toggle-title">📝 Auto-Scribe (Web &amp; Forums)</span>
+        <span class="toggle-desc">Capture Reddit, Facebook &amp; forum posts into Brain</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="opt-autoscribe" />
+        <span class="slider"></span>
+      </span>
+    </label>
+    <div id="scribe-opts" style="display:none;margin-top:7px;padding:9px 10px;background:var(--panel);border:1px solid var(--border);border-radius:8px;font-size:11px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="color:var(--muted);">Capture Mode</span>
+        <select id="opt-scribe-mode" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:2px 6px;font-size:11px;">
+          <option value="all">Posted + Drafts</option>
+          <option value="posted_only">Posted Only</option>
+        </select>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="color:var(--muted);">Min Chars</span>
+        <input id="opt-scribe-min" type="number" min="10" max="500" value="30" style="width:62px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:2px 6px;font-size:11px;" />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:3px;">
+        <span style="color:var(--muted);">Ignored Domains (comma-separated)</span>
+        <input id="opt-scribe-ignored" type="text" placeholder="mail.google.com, docs.google.com" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:11px;" />
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div><span class="kbd">Esc</span> closes side drawer</div>
+    <div class="toast" id="cc-toast"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

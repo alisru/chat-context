@@ -1,0 +1,43 @@
+# ============================================================
+# Chat Context — .gitignore
+# Safe for sharing and public repositories
+# ============================================================
+
+# --- Personal Database, Runtime State & Storage ---
+data/
+chats.db
+*.pid
+*.log
+
+# --- Active User Configuration ---
+# Keep config.example.json tracked in git; ignore local config
+config.json
+
+# --- Personal Canvases, Tools & Drafts ---
+canvases/
+canvases - Copy/
+chat_context_release_*/
+chat_context_mcp_pack_*/
+tools/
+html base/
+drafts/
+
+# --- Exports & Temp Directories ---
+exports/
+drawing_board/
+*.zip
+
+# --- Python Environment & Bytecode ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- Operating System & Editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.bak
