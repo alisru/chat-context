@@ -5326,6 +5326,80 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
     return {"ok": True, "source_folders": out_folders}
 
 
+# ── Local Source Folder Git Controls (UI-driven, strictly local-only) ──────
+
+@app.get("/api/folders/git/info")
+def api_folders_git_info(path: str = ""):
+    from .config import get_allowed_folders
+    from .self_dev import git_repo_info
+    if path.strip():
+        safe = _validate_safe_dir(path)
+        return git_repo_info(safe)
+    results: dict[str, dict] = {}
+    for f in get_allowed_folders():
+        try:
+            results[str(f)] = git_repo_info(f)
+        except Exception as exc:
+            results[str(f)] = {"ok": False, "is_repo": False, "error": str(exc)}
+    return {"ok": True, "repos": results}
+
+
+@app.get("/api/folders/git/status")
+def api_folders_git_status(path: str = ""):
+    from .self_dev import git_status
+    safe = _validate_safe_dir(path) if path.strip() else ROOT
+    return git_status(safe)
+
+
+@app.get("/api/folders/git/diff")
+def api_folders_git_diff(path: str = "", ref: str = ""):
+    from .self_dev import git_diff
+    safe = _validate_safe_dir(path) if path.strip() else ROOT
+    return git_diff(safe, ref=ref)
+
+
+@app.get("/api/folders/git/log")
+def api_folders_git_log(path: str = "", limit: int = 15):
+    from .self_dev import git_log
+    safe = _validate_safe_dir(path) if path.strip() else ROOT
+    return git_log(safe, limit=_parse_int(limit, 15, min_val=1, max_val=100, name="limit"))
+
+
+@app.post("/api/folders/git/branch")
+def api_folders_git_branch(body: dict = Body(default={})):
+    from .self_dev import git_branches, git_create_branch, git_switch_branch
+    b = body or {}
+    raw_path = str(b.get("path") or "").strip()
+    safe = _validate_safe_dir(raw_path) if raw_path else ROOT
+    action = str(b.get("action") or "list").strip().lower()
+    name = str(b.get("name") or "").strip()
+    if action == "create":
+        return git_create_branch(safe, name=name, checkout=bool(b.get("checkout", True)))
+    if action == "switch":
+        return git_switch_branch(safe, name=name)
+    return git_branches(safe)
+
+
+@app.post("/api/folders/git/commit")
+def api_folders_git_commit(body: dict = Body(default={})):
+    from .self_dev import git_commit
+    b = body or {}
+    raw_path = str(b.get("path") or "").strip()
+    safe = _validate_safe_dir(raw_path) if raw_path else ROOT
+    message = str(b.get("message") or "").strip()
+    return git_commit(safe, message=message)
+
+
+@app.post("/api/folders/git/merge")
+def api_folders_git_merge(body: dict = Body(default={})):
+    from .self_dev import git_merge
+    b = body or {}
+    raw_path = str(b.get("path") or "").strip()
+    safe = _validate_safe_dir(raw_path) if raw_path else ROOT
+    source_branch = str(b.get("source_branch") or "").strip()
+    return git_merge(safe, source_branch=source_branch)
+
+
 @app.post("/api/setup/mcp-client")
 def api_setup_single_mcp_client(body: dict = Body(default={})):
     from .setup_mcp import get_client_targets, get_mcp_client_status, remove_client, setup_client
