@@ -142,15 +142,69 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertEqual(sig["seq"], 1)
         self.assertEqual(sig["reason"], "apply hotfix")
 
-        # Read-only MCP share keys MUST reject self-dev tools with -32003
+        # Read-only MCP share keys MUST reject self-dev and git_push tools with -32003
         fake_key = {"id": "k1", "label": "ro", "scopes": ["canvases"], "allowed_mcp_tools": ["list_canvases", "get_canvas"]}
-        for tool_name in ("patch_local_file", "request_server_restart"):
+        for tool_name in ("patch_local_file", "request_server_restart", "git_push"):
             resp = handle_readonly_jsonrpc(
                 {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool_name, "arguments": {}}},
                 fake_key,
             )
             self.assertIn("error", resp)
             self.assertEqual(resp["error"]["code"], -32003)
+
+    def test_git_push_safe_non_force_and_tiers(self):
+        from ctx.mcp_server import _check_tier_permission
+        from ctx.self_dev import git_push, git_repo_info
+
+        # Init local repo with a commit and NO remote
+        subprocess.run(["git", "init"], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "add", "hello.py"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=str(self.repo), check=True, capture_output=True)
+
+        no_rem = git_push(self.repo)
+        self.assertFalse(no_rem["ok"])
+        self.assertIn("no git remote", no_rem["message"].lower())
+
+        # Create bare remote and attach as origin
+        bare = Path(self._tmp.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(self.repo), check=True)
+
+        info = git_repo_info(self.repo)
+        self.assertTrue(info["has_remote"])
+        self.assertIn("origin", info["remotes"])
+
+        # First push without set_upstream=True flags needs_upstream cleanly
+        need_up = git_push(self.repo)
+        self.assertFalse(need_up["ok"])
+        self.assertTrue(need_up.get("needs_upstream"))
+        self.assertEqual(need_up["remote"], "origin")
+
+        # First push with set_upstream=True succeeds and sets tracking branch
+        ok_up = git_push(self.repo, set_upstream=True)
+        self.assertTrue(ok_up["ok"], ok_up)
+        self.assertTrue(ok_up.get("set_upstream"))
+        self.assertEqual(ok_up["remote"], "origin")
+
+        # Make another commit -> ahead should be 1, then push succeeds -> ahead back to 0
+        (self.repo / "hello.py").write_text("def greet():\n    return 'v2'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "hello.py"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-m", "v2"], cwd=str(self.repo), check=True, capture_output=True)
+        info_ahead = git_repo_info(self.repo)
+        self.assertEqual(info_ahead["ahead"], 1)
+
+        ok_push = git_push(self.repo)
+        self.assertTrue(ok_push["ok"], ok_push)
+        self.assertEqual(git_repo_info(self.repo)["ahead"], 0)
+
+        # Tier permissions: git_push allowed ONLY on /mcp/git, blocked elsewhere
+        self.assertTrue(_check_tier_permission("git", "git_push", {})[0])
+        self.assertTrue(_check_tier_permission("git", "git", {"mode": "push"})[0])
+        self.assertFalse(_check_tier_permission("files", "git_push", {})[0])
+        self.assertFalse(_check_tier_permission("canvases", "git_push", {})[0])
+        self.assertFalse(_check_tier_permission("chats", "git_push", {})[0])
 
 
 if __name__ == "__main__":
