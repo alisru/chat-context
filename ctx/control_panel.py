@@ -649,6 +649,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             f"Auto Git Commit={'ON' if auto_git_var.get() else 'OFF'}"
         )
 
+    right3 = tk.Frame(row3, bg=PANEL)
+    right3.pack(side="right")
+    make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=3)
+    make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left", padx=3)
+
     tk.Label(row3, text="MCP Dev Safety:", bg=PANEL, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
     for lbl, var in [
         ("Allow MCP File Edits", allow_write_var),
@@ -684,11 +689,6 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             log_q.put(f"[git] Reverted working tree cleanly to checkpoint {res.get('restored_to')}. Click Restart if needed.")
         else:
             log_q.put(f"[git] Rollback failed: {res.get('error')}")
-
-    right3 = tk.Frame(row3, bg=PANEL)
-    right3.pack(side="right")
-    make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=3)
-    make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left", padx=3)
 
     # ── Middle Split: Left = Canvases & Auto-Popup, Right = Live Server Logs ──
     # Full-width Live Server & MCP Console (Canvases live in Main Workspace)
