@@ -148,7 +148,8 @@ def _ensure_git_repo(repo_dir: Path) -> tuple[bool, str]:
 
 def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str, Any]:
     """Commit any uncommitted changes as a safety checkpoint and return the commit hash."""
-    repo = Path(repo_dir or ROOT_DIR).resolve()
+    base = Path(repo_dir or ROOT_DIR).resolve()
+    repo = _find_enclosing_git_repo(base) or base
     ok, err = _ensure_git_repo(repo)
     if not ok:
         return {"ok": False, "error": err}
