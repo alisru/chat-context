@@ -3684,7 +3684,7 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None):
             "result": {
                 "protocolVersion": params.get("protocolVersion") or "2025-11-25",
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                "serverInfo": {"name": "chat-context-compact" if compact else "chat-context", "version": "2.10.0"},
+                "serverInfo": {"name": "chat-context-compact" if compact else "chat-context", "version": _read_app_version()},
             },
         }
     if method == "tools/list":
