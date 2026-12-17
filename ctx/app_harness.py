@@ -1244,14 +1244,77 @@ document.getElementById("download-btn").addEventListener("click", () => {{
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }});
 
-document.getElementById("copy-url-btn").addEventListener("click", async () => {{
-  try {{
-    await navigator.clipboard.writeText(location.href);
-    const btn = document.getElementById("copy-url-btn");
-    btn.textContent = "Copied!";
-    setTimeout(() => {{ btn.textContent = "Copy URL"; }}, 1500);
-  }} catch {{}}
-}});
+const shareBtn = document.getElementById("copy-url-btn");
+if (shareBtn) {{
+  shareBtn.addEventListener("click", async () => {{
+    const orig = "Share";
+    if (STATE.readonly) {{
+      try {{
+        await navigator.clipboard.writeText(location.href);
+        shareBtn.textContent = "Copied link!";
+      }} catch {{
+        shareBtn.textContent = "Copy failed";
+      }}
+      setTimeout(() => {{ shareBtn.textContent = orig; }}, 2200);
+      return;
+    }}
+    shareBtn.textContent = "Sharing...";
+    try {{
+      const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/share-link", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: "{{}}"
+      }});
+      const data = await res.json();
+      if (!res.ok || !data || !data.share_url) {{
+        throw new Error((data && (data.error || data.detail)) || "Failed to create share link");
+      }}
+      try {{
+        await navigator.clipboard.writeText(data.share_url);
+      }} catch {{
+        prompt("Copy this share link:", data.share_url);
+      }}
+      if (data.tunnel_detected) {{
+        shareBtn.textContent = "Copied share link";
+        shareBtn.title = "Copied public read-only link: " + data.share_url;
+      }} else {{
+        shareBtn.textContent = "Copied (local-only)";
+        shareBtn.title = "No tunnel detected — link is local-only until ngrok/tunnel starts: " + data.share_url;
+      }}
+    }} catch (err) {{
+      shareBtn.textContent = "Share failed";
+      shareBtn.title = String(err && err.message || err);
+    }}
+    setTimeout(() => {{ shareBtn.textContent = orig; }}, 2600);
+  }});
+}}
+
+const openFolderBtn = document.getElementById("open-folder-btn");
+if (openFolderBtn) {{
+  openFolderBtn.addEventListener("click", async () => {{
+    const orig = "Open Folder";
+    openFolderBtn.textContent = "Opening...";
+    try {{
+      const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/open-folder", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: "{{}}"
+      }});
+      const data = await res.json();
+      if (res.ok && data && data.ok) {{
+        openFolderBtn.textContent = "Opened!";
+        openFolderBtn.title = data.path || "Opened in file explorer";
+      }} else {{
+        openFolderBtn.textContent = "No local file";
+        openFolderBtn.title = (data && (data.error || data.detail)) || "No backing local file found.";
+      }}
+    }} catch (err) {{
+      openFolderBtn.textContent = "Failed";
+      openFolderBtn.title = String(err && err.message || err);
+    }}
+    setTimeout(() => {{ openFolderBtn.textContent = orig; }}, 2200);
+  }});
+}}
 
 document.getElementById("hide-bar-btn").addEventListener("click", () => {{
   document.getElementById("topbar").classList.add("hidden");
