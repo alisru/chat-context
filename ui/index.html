@@ -3670,9 +3670,20 @@ load().then(() => {
 
             const gBadge = document.createElement('span');
             const dirtyTxt = g.dirty_count > 0 ? ` · ${g.dirty_count} dirty` : '';
-            gBadge.style.cssText = `padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace;background:${g.dirty_count > 0 ? '#422006' : '#172554'};color:${g.dirty_count > 0 ? '#fde68a' : '#93c5fd'};white-space:nowrap;flex-shrink:0;`;
-            gBadge.textContent = `⎇ ${g.repo_name || 'repo'} (${g.branch || 'HEAD'})${dirtyTxt}`;
+            const aheadTxt = g.ahead > 0 ? ` · ↑${g.ahead}` : '';
+            gBadge.style.cssText = `padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace;background:${g.dirty_count > 0 ? '#422006' : (g.ahead > 0 ? '#1e3a5f' : '#172554')};color:${g.dirty_count > 0 ? '#fde68a' : (g.ahead > 0 ? '#7dd3fc' : '#93c5fd')};white-space:nowrap;flex-shrink:0;`;
+            gBadge.textContent = `⎇ ${g.repo_name || 'repo'} (${g.branch || 'HEAD'})${dirtyTxt}${aheadTxt}`;
             gitBar.append(gBadge);
+
+            const gitMsg = document.createElement('div');
+            gitMsg.style.cssText = 'display:none;font-size:10px;line-height:1.35;padding:3px 6px;border-radius:4px;word-break:break-word;';
+            const showGitMsg = (text, ok = true) => {
+              gitMsg.style.display = 'block';
+              gitMsg.style.background = ok ? '#052e16' : '#450a0a';
+              gitMsg.style.color = ok ? '#86efac' : '#fecaca';
+              gitMsg.style.border = ok ? '1px solid #166534' : '1px solid #7f1d1d';
+              gitMsg.textContent = text;
+            };
 
             const branches = Array.isArray(g.branches) ? g.branches : [];
             if (branches.length > 0) {

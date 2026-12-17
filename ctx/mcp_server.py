@@ -2374,7 +2374,7 @@ def _call_tool(name: str, args: dict):
 
         if name == "git" or name in (
             "git_info", "git_repo_info", "git_status", "git_diff", "git_log",
-            "git_branches", "git_create_branch", "git_switch_branch", "git_commit", "git_merge",
+            "git_branches", "git_create_branch", "git_switch_branch", "git_commit", "git_merge", "git_push",
         ):
             from .config import get_allowed_folders
             from . import self_dev as _sd
@@ -2410,6 +2410,13 @@ def _call_tool(name: str, args: dict):
                 return _sd.git_commit(target_path, message=str(args.get("message") or ""))
             if gmode == "merge":
                 return _sd.git_merge(target_path, source_branch=str(args.get("source_branch") or ""))
+            if gmode == "push":
+                return _sd.git_push(
+                    target_path,
+                    remote=str(args.get("remote") or "").strip() or None,
+                    branch=str(args.get("branch") or "").strip() or None,
+                    set_upstream=bool(args.get("set_upstream", False)),
+                )
             return {"ok": False, "error": f"Unknown git mode: {gmode}"}
 
         if name == "sync_chat":
