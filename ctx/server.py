@@ -5051,7 +5051,7 @@ def api_setup_status():
         source_folders.append({"path": str(raw_p), "resolved": str(p), "exists": p.is_dir()})
 
     ver_file = ROOT / "VERSION"
-    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "2.10.0"
+    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else _APP_VERSION
     return {
         "version": ver,
         "default_canvases_dir": str(CANVASES_DIR),
