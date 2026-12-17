@@ -70,7 +70,8 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Chat Context", version="2.10.0", lifespan=_lifespan)
+_APP_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").is_file() else "0.0.0"
+app = FastAPI(title="Chat Context", version=_APP_VERSION, lifespan=_lifespan)
 
 
 def _content_disposition(filename: str) -> str:
