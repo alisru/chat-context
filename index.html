@@ -418,7 +418,9 @@
       b.onclick = function () {
         document.querySelectorAll(".os-btn").forEach(function (x) { x.classList.toggle("tab-active", x === b); });
         const win = b.dataset.os === "windows";
-        document.getElementById("cmd-step-1").textContent = win ? "python -m venv .venv && .\\.venv\\Scripts\\pip install -r requirements.txt" : "python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt";
+        document.getElementById("cmd-step-1").textContent = win
+          ? "git clone https://github.com/alisru/chat-context.git && cd chat-context && python -m venv .venv && .\\.venv\\Scripts\\pip install -r requirements.txt"
+          : "git clone https://github.com/alisru/chat-context.git && cd chat-context && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt";
         document.getElementById("cmd-step-2").textContent = win ? "start_chat_context.bat" : "python3 -m ctx.server";
       };
     });
