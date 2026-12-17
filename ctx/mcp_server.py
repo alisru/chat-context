@@ -1385,6 +1385,7 @@ CORE_TOOLS = [
                 "old_text": {"type": "string", "default": "", "description": "Exact unique text to replace for mode='patch_file'"},
                 "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional SHA-256 guard for mode='patch_file'"},
+                "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet (mode='patch_file')"},
                 "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
                 "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob for mode='run_tests'"},
                 "content": {"type": "string", "default": "", "description": "Full HTML/Markdown/code content for mode='save'"},

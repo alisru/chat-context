@@ -273,6 +273,27 @@ def _validate_syntax(file_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + os.replace in the target directory."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def patch_local_file(
     *,
     path: str,
@@ -281,6 +302,7 @@ def patch_local_file(
     start_line: int = 0,
     end_line: int = 0,
     expected_sha256: str = "",
+    create_if_missing: bool = False,
     reason: str = "",
     root_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -296,7 +318,48 @@ def patch_local_file(
     if err or target is None or matched_root is None:
         return {"ok": False, "error": err or "Path rejected"}
     if not target.is_file():
-        return {"ok": False, "error": f"File not found: {target}"}
+        if target.exists():
+            return {"ok": False, "error": f"Path exists and is not a file: {target}"}
+        if not create_if_missing:
+            return {"ok": False, "error": f"File not found: {target}"}
+        if expected_sha256:
+            return {"ok": False, "error": "Cannot use expected_sha256 when creating a new file"}
+        if old_text or start_line > 0 or end_line > 0:
+            return {"ok": False, "error": "old_text and start_line/end_line must be empty when creating a new file"}
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Auto Git checkpoint BEFORE creating the file
+        checkpoint_info: dict[str, Any] = {}
+        if cfg.get("auto_git_checkpoint", True):
+            git_root = _find_enclosing_git_repo(target.parent) or matched_root
+            rel = str(target.relative_to(git_root))
+            msg = f"chore(checkpoint): pre-MCP create {rel}" + (f" ({reason.strip()[:60]})" if reason.strip() else "")
+            checkpoint_info = git_checkpoint(git_root, msg)
+
+        # 2. Atomic write + syntax validation (remove newly created file on syntax error)
+        _atomic_write_text(target, new_text)
+        syntax_ok, syntax_err = _validate_syntax(target)
+        if not syntax_ok:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "error": f"Syntax validation failed — rolled back new file automatically: {syntax_err}",
+            }
+
+        return {
+            "ok": True,
+            "created": True,
+            "path": str(target),
+            "old_sha256": "",
+            "new_sha256": _sha256_text(new_text),
+            "backup_path": "",
+            "checkpoint": checkpoint_info,
+        }
 
     original = target.read_text(encoding="utf-8")
     old_hash = _sha256_text(original)
