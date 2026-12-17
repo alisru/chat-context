@@ -170,7 +170,9 @@ async def _remote_auth_guard(request, call_next):
     is_public_viewer = request.method == "GET" and path == "/public"
     is_public_api = path.startswith("/api/public/") or path == "/api/public"
     is_app_harness_read = request.method == "GET" and (path.startswith("/app/") or path.startswith("/api/app/"))
-    is_mcp_path = path in ("/mcp", "/mcp/readonly")
+    is_mcp_readonly_path = path in ("/mcp", "/mcp/readonly")
+    is_mcp_scoped_path = path in ("/mcp/chats", "/mcp/canvases", "/mcp/files", "/mcp/git")
+    is_mcp_path = is_mcp_readonly_path or is_mcp_scoped_path
     allow_query_tok = is_mcp_path or is_public_api or is_public_viewer or is_app_harness_read
 
     auth_hdr = request.headers.get("authorization") or ""
@@ -196,7 +198,7 @@ async def _remote_auth_guard(request, call_next):
         request.state.share_key = key_rec
         # Strict allowlist: read-only keys can ONLY access /mcp, /mcp/readonly, GET /api/public/*, and GET /public
         allowed_ro = (
-            (is_mcp_path and request.method in ("HEAD", "GET", "POST"))
+            (is_mcp_readonly_path and request.method in ("HEAD", "GET", "POST"))
             or (is_public_api and request.method == "GET")
             or is_public_viewer
             or is_app_harness_read
