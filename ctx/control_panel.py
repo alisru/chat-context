@@ -593,7 +593,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     # Row 2: Tunnel & Quick Actions
     row2 = tk.Frame(top, bg=PANEL)
-    row2.pack(fill="x", padx=12, pady=(0, 10))
+    row2.pack(fill="x", padx=12, pady=(0, 8))
+
+    right2 = tk.Frame(row2, bg=PANEL)
+    right2.pack(side="right")
+    make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
 
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
     tunnel_lbl.pack(side="left", padx=(0, 8))
@@ -603,13 +607,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         root.clipboard_append(state_cache["mcp_url"])
         log_q.put(f"[ui] Copied MCP URL: {state_cache['mcp_url']}")
 
-    make_btn(row2, "Copy MCP URL", copy_mcp_url).pack(side="left", padx=3)
-    make_btn(row2, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
-    make_btn(row2, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
-
-    right2 = tk.Frame(row2, bg=PANEL)
-    right2.pack(side="right")
-    make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
+    row2_btns = tk.Frame(top, bg=PANEL)
+    row2_btns.pack(fill="x", padx=12, pady=(0, 8))
+    make_btn(row2_btns, "Copy MCP URL", copy_mcp_url).pack(side="left", padx=(0, 3))
+    make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
+    make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
 
     # Row 3: MCP Self-Dev & Git Checkpoint Safety
     from .self_dev import (
