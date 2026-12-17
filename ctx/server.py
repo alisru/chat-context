@@ -5549,6 +5549,18 @@ def api_folders_git_merge(body: dict = Body(default={})):
     return git_merge(safe, source_branch=source_branch)
 
 
+@app.post("/api/folders/git/push")
+def api_folders_git_push(body: dict = Body(default={})):
+    from .self_dev import git_push
+    b = body or {}
+    raw_path = str(b.get("path") or "").strip()
+    safe = _validate_safe_dir(raw_path) if raw_path else ROOT
+    remote = str(b.get("remote") or "").strip() or None
+    branch = str(b.get("branch") or "").strip() or None
+    set_upstream = bool(b.get("set_upstream", False))
+    return git_push(safe, remote=remote, branch=branch, set_upstream=set_upstream)
+
+
 @app.post("/api/setup/mcp-client")
 def api_setup_single_mcp_client(body: dict = Body(default={})):
     from .setup_mcp import get_client_targets, get_mcp_client_status, remove_client, setup_client

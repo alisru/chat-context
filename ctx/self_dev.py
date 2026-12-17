@@ -513,10 +513,11 @@ save_dev_settings = save_self_dev_config
 git_revert_last_checkpoint = git_rollback_to
 
 
-# ── Local-only Git Helpers (scoped to enclosing repo, NO push/force/reset) ──
+# ── Git Helpers (scoped to enclosing repo; safe non-force push, NO force/reset) ──
 
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,120}$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-~^]{0,120}$")
+_SAFE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$")
 
 
 def _validate_branch_name(name: str) -> tuple[bool, str]:
