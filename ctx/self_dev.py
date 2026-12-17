@@ -511,3 +511,328 @@ def package_version_zip(
 load_dev_settings = load_self_dev_config
 save_dev_settings = save_self_dev_config
 git_revert_last_checkpoint = git_rollback_to
+
+
+# ── Local-only Git Helpers (scoped to enclosing repo, NO push/force/reset) ──
+
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,120}$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-~^]{0,120}$")
+
+
+def _validate_branch_name(name: str) -> tuple[bool, str]:
+    s = (name or "").strip()
+    if not s:
+        return False, "Branch name is required"
+    if not _SAFE_BRANCH_RE.match(s):
+        return False, f"Invalid branch name: {s!r}"
+    if ".." in s or "@{" in s or "//" in s or s.endswith("/") or s.endswith(".") or s.endswith(".lock"):
+        return False, f"Unsafe branch name: {s!r}"
+    if s.startswith("-"):
+        return False, f"Branch name cannot start with '-': {s!r}"
+    return True, s
+
+
+def _resolve_git_repo(path: str | Path | None) -> tuple[Path | None, str]:
+    if not shutil.which("git"):
+        return None, "git executable not found on PATH"
+    raw = str(path or "").strip()
+    if not raw:
+        start = ROOT_DIR.resolve()
+    else:
+        try:
+            start = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, f"Invalid path: {exc}"
+    if start.is_file():
+        start = start.parent
+    repo = _find_enclosing_git_repo(start)
+    if repo is None:
+        return None, ""
+    return repo, ""
+
+
+def _parse_porcelain_status(repo: Path) -> tuple[list[dict[str, str]], str]:
+    r = _run_git(repo, ["status", "--porcelain"])
+    if r.returncode != 0:
+        return [], (r.stderr or r.stdout or "git status failed").strip()
+    files: list[dict[str, str]] = []
+    for line in (r.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        code = line[:2].strip() or "?"
+        fpath = line[3:].strip() if len(line) > 3 else line.strip()
+        files.append({"status": code, "path": fpath})
+    return files, ""
+
+
+def _current_branch(repo: Path) -> str:
+    r = _run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def _list_local_branches(repo: Path) -> list[str]:
+    r = _run_git(repo, ["branch", "--format=%(refname:short)"])
+    if r.returncode != 0:
+        return []
+    return [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
+
+
+def git_repo_info(path: str | Path | None = None) -> dict[str, Any]:
+    """Return compact metadata for the enclosing git repository of `path`."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "is_repo": False, "error": err}
+    if repo is None:
+        return {
+            "ok": True,
+            "is_repo": False,
+            "repo_root": "",
+            "repo_name": "",
+            "branch": "",
+            "dirty_count": 0,
+            "branches": [],
+            "remote_url": "",
+        }
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "is_repo": True, "repo_root": str(repo), "error": st_err}
+    branch = _current_branch(repo)
+    branches = _list_local_branches(repo)
+    rem_r = _run_git(repo, ["remote", "get-url", "origin"])
+    remote_url = (rem_r.stdout or "").strip() if rem_r.returncode == 0 else ""
+    return {
+        "ok": True,
+        "is_repo": True,
+        "repo_root": str(repo),
+        "repo_name": repo.name,
+        "branch": branch,
+        "dirty_count": len(files),
+        "branches": branches,
+        "remote_url": remote_url,
+    }
+
+
+def git_status(path: str | Path | None = None) -> dict[str, Any]:
+    """Return working-tree status for the enclosing git repository of `path`."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": True, "is_repo": False, "branch": "", "dirty_count": 0, "files": []}
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "error": st_err}
+    return {
+        "ok": True,
+        "is_repo": True,
+        "repo_root": str(repo),
+        "repo_name": repo.name,
+        "branch": _current_branch(repo),
+        "dirty_count": len(files),
+        "files": files[:200],
+    }
+
+
+def git_diff(path: str | Path | None = None, ref: str = "", max_chars: int = 32000) -> dict[str, Any]:
+    """Return unified diff for the enclosing git repo (working tree, or against `ref`)."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    target_ref = (ref or "").strip()
+    args = ["diff"]
+    if target_ref:
+        if not _SAFE_REF_RE.match(target_ref) or ".." in target_ref or target_ref.startswith("-"):
+            return {"ok": False, "error": f"Invalid git ref: {target_ref!r}"}
+        args.append(target_ref)
+    r = _run_git(repo, args)
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout or "git diff failed").strip()}
+    diff_text = r.stdout or ""
+    # If working tree diff is empty and no ref provided, include staged diff so user sees pending commits
+    if not diff_text and not target_ref:
+        r_cached = _run_git(repo, ["diff", "--cached"])
+        if r_cached.returncode == 0 and r_cached.stdout:
+            diff_text = r_cached.stdout
+    cap = max(1000, min(int(max_chars or 32000), 100000))
+    truncated = len(diff_text) > cap
+    if truncated:
+        diff_text = diff_text[:cap] + f"\n... [diff truncated at {cap} chars]"
+    return {
+        "ok": True,
+        "is_repo": True,
+        "repo_root": str(repo),
+        "branch": _current_branch(repo),
+        "ref": target_ref,
+        "diff": diff_text,
+        "truncated": truncated,
+    }
+
+
+def git_log(path: str | Path | None = None, limit: int = 15) -> dict[str, Any]:
+    """Return recent local commit history for the enclosing git repo."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    n = max(1, min(int(limit or 15), 100))
+    fmt = "%h%x1f%an%x1f%ai%x1f%s"
+    r = _run_git(repo, ["log", f"-n{n}", f"--pretty=format:{fmt}"])
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout or "git log failed").strip()}
+    commits: list[dict[str, str]] = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split("\x1f")
+        if len(parts) >= 4:
+            commits.append({
+                "hash": parts[0],
+                "author": parts[1],
+                "date": parts[2],
+                "subject": parts[3],
+            })
+    return {
+        "ok": True,
+        "is_repo": True,
+        "repo_root": str(repo),
+        "branch": _current_branch(repo),
+        "commits": commits,
+    }
+
+
+def git_branches(path: str | Path | None = None) -> dict[str, Any]:
+    """List local branches and the active branch for the enclosing git repo."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    return {
+        "ok": True,
+        "is_repo": True,
+        "repo_root": str(repo),
+        "branch": _current_branch(repo),
+        "branches": _list_local_branches(repo),
+    }
+
+
+def git_create_branch(path: str | Path | None = None, name: str = "", checkout: bool = True) -> dict[str, Any]:
+    """Create a new local branch (strictly validated name), optionally checking it out."""
+    ok_name, clean_or_err = _validate_branch_name(name)
+    if not ok_name:
+        return {"ok": False, "error": clean_or_err}
+    bname = clean_or_err
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    existing = _list_local_branches(repo)
+    if bname in existing:
+        return {"ok": False, "error": f"Branch '{bname}' already exists"}
+    cmd = ["checkout", "-b", bname] if checkout else ["branch", bname]
+    r = _run_git(repo, cmd)
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout or "git branch create failed").strip()}
+    return {
+        "ok": True,
+        "repo_root": str(repo),
+        "created_branch": bname,
+        "branch": _current_branch(repo),
+        "branches": _list_local_branches(repo),
+    }
+
+
+def git_switch_branch(path: str | Path | None = None, name: str = "") -> dict[str, Any]:
+    """Switch to an existing local branch. Refuses if the working tree is dirty."""
+    ok_name, clean_or_err = _validate_branch_name(name)
+    if not ok_name:
+        return {"ok": False, "error": clean_or_err}
+    bname = clean_or_err
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "error": st_err}
+    if files:
+        return {
+            "ok": False,
+            "error": f"Working tree has {len(files)} uncommitted change(s). Commit or stash before switching branches.",
+            "dirty_count": len(files),
+        }
+    r = _run_git(repo, ["checkout", bname])
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout or "git checkout failed").strip()}
+    return {
+        "ok": True,
+        "repo_root": str(repo),
+        "branch": _current_branch(repo),
+        "branches": _list_local_branches(repo),
+    }
+
+
+def git_commit(path: str | Path | None = None, message: str = "") -> dict[str, Any]:
+    """Commit local changes in the enclosing repository (reusing git_checkpoint semantics)."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    res = git_checkpoint(repo, message=message)
+    if res.get("ok"):
+        res["repo_root"] = str(repo)
+        res["branch"] = _current_branch(repo)
+    return res
+
+
+def git_merge(path: str | Path | None = None, source_branch: str = "") -> dict[str, Any]:
+    """Merge `source_branch` into the current branch. Refuses when dirty; reports conflicts cleanly."""
+    ok_name, clean_or_err = _validate_branch_name(source_branch)
+    if not ok_name:
+        return {"ok": False, "error": clean_or_err}
+    src = clean_or_err
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "error": err}
+    if repo is None:
+        return {"ok": False, "error": "Not inside a git repository"}
+    cur = _current_branch(repo)
+    if src == cur:
+        return {"ok": False, "error": f"Cannot merge branch '{src}' into itself"}
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "error": st_err}
+    if files:
+        return {
+            "ok": False,
+            "error": f"Working tree has {len(files)} uncommitted change(s). Commit changes before merging.",
+            "dirty_count": len(files),
+        }
+    r = _run_git(repo, ["merge", "--no-edit", src])
+    output = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    if r.returncode != 0:
+        has_conflict = "conflict" in output.lower() or "merge conflict" in output.lower()
+        return {
+            "ok": False,
+            "conflict": has_conflict,
+            "repo_root": str(repo),
+            "branch": cur,
+            "source_branch": src,
+            "error": output or "git merge failed",
+        }
+    head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    return {
+        "ok": True,
+        "conflict": False,
+        "repo_root": str(repo),
+        "branch": cur,
+        "source_branch": src,
+        "commit_hash": (head.stdout or "").strip() if head.returncode == 0 else "",
+        "output": output,
+    }
