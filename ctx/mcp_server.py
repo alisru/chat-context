@@ -3980,6 +3980,17 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
+def _read_app_version() -> str:
+    """Read version from repo-root VERSION file."""
+    try:
+        v = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        if v:
+            return v
+    except OSError:
+        pass
+    return "0.0.0"
+
+
 # ── Per-URL MCP Permission Tiers (/mcp/chats, /mcp/canvases, /mcp/files, /mcp/git) ──
 
 MCP_TIERS = ("chats", "canvases", "files", "git")
