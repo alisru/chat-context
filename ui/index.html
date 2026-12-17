@@ -2847,13 +2847,15 @@ load().then(() => {
         <div id="share-keys-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;"></div>
       </div>
 
-      <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;">
+      <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;min-width:0;overflow:hidden;box-sizing:border-box;">
         <div style="font-weight:600;margin-bottom:4px;">📁 Source Folders &amp; Canvases</div>
         <div style="color:#94a3b8;font-size:12px;margin-bottom:8px;">Add local folders of Markdown, HTML, code, or Canvas files to index into Chat Context and expose read-only to MCP.</div>
-        <div style="display:flex;gap:6px;margin-bottom:8px;">
-          <input id="inp-source-folder" placeholder="Add folder path (e.g. E:\Notes or ~/docs)" style="flex:1;min-width:0;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
-          <button id="btn-browse-source-folder" title="Open Folder Explorer" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap;">📂 Browse</button>
-          <button id="btn-add-source-folder" style="background:#0284c7;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap;">➕ Add</button>
+        <div style="display:flex;gap:6px;margin-bottom:8px;min-width:0;flex-wrap:wrap;align-items:center;">
+          <input id="inp-source-folder" placeholder="Add folder path (e.g. E:\Notes or ~/docs)" style="flex:1 1 160px;min-width:0;max-width:100%;box-sizing:border-box;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button id="btn-browse-source-folder" title="Open Folder Explorer" style="flex-shrink:0;background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap;">📂 Browse</button>
+            <button id="btn-add-source-folder" style="flex-shrink:0;background:#0284c7;color:#fff;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap;">➕ Add</button>
+          </div>
         </div>
         <div id="folder-explorer-box" style="display:none;margin-bottom:10px;padding:8px;background:#090d13;border:1px solid #1e3a5f;border-radius:6px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
