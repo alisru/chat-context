@@ -526,8 +526,19 @@ function renderList() {
 
       h.append(titleSpan, rightBadges);
       const body = el('div');
-      chats.forEach(c => body.append(chatRow(c)));
-      h.onclick = () => body.hidden = !body.hidden;
+      body.hidden = true;
+      let rendered = false;
+      h.onclick = () => {
+        if (body.hidden) {
+          if (!rendered) {
+            chats.forEach(c => body.append(chatRow(c)));
+            rendered = true;
+          }
+          body.hidden = false;
+        } else {
+          body.hidden = true;
+        }
+      };
       d.append(h, body);
       return d;
     };
