@@ -2772,6 +2772,126 @@ def api_app_harness_open_popup(canvas_id: str, request: Request, con=Depends(get
     except Exception as exc:
         return {"ok": False, "url": url, "error": str(exc)}
 
+
+@app.post("/api/app/{canvas_id}/share-link")
+def api_app_harness_share_link(canvas_id: str, request: Request, con=Depends(get_con)):
+    """Reuse or create a scoped read-only public share link for this canvas."""
+    from urllib.parse import quote
+    from .share_keys import create_share_key, list_share_keys
+
+    row = con.execute("SELECT id, title FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Canvas not found: {canvas_id}")
+    cid = str(row["id"])
+    title = str(row["title"] or cid)
+
+    active_keys = [
+        k for k in list_share_keys()
+        if k.get("active") and "canvases" in (k.get("scopes") or [])
+    ]
+    matched = next(
+        (k for k in active_keys if cid in (k.get("canvas_ids") or []) and len(k.get("canvas_ids") or []) == 1),
+        None,
+    )
+    if matched is None:
+        matched = next((k for k in active_keys if cid in (k.get("canvas_ids") or [])), None)
+    reused = matched is not None
+    if matched is None:
+        matched = create_share_key(
+            label=f"Canvas: {title[:48]}",
+            scopes=["canvases"],
+            canvas_ids=[cid],
+            workspace="default",
+        )
+
+    base, is_tunnel, base_src = _resolve_public_base_url(request)
+    tok = str(matched["token"])
+    share_url = f"{base}/app/{quote(cid, safe='')}?token={tok}"
+    viewer_url = f"{base}/public?token={tok}"
+    return {
+        "ok": True,
+        "canvas_id": cid,
+        "share_url": share_url,
+        "viewer_url": viewer_url,
+        "public_base_url": base,
+        "tunnel_detected": is_tunnel,
+        "base_url_source": base_src,
+        "reused": reused,
+        "label": matched.get("label", ""),
+    }
+
+
+@app.post("/api/app/{canvas_id}/open-folder")
+def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(get_con)):
+    """Open the canvas backing file's folder in the OS file explorer (local-only)."""
+    import subprocess
+    import sys
+
+    client_host = request.client.host if request.client else ""
+    forwarded = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("forwarded")
+    )
+    is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
+    if not is_local:
+        raise HTTPException(403, "Open Folder is local-only")
+
+    row = con.execute("SELECT id, title, file_path FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Canvas not found: {canvas_id}")
+
+    root_dir = Path(__file__).resolve().parent.parent
+    raw_fp = str(row["file_path"] or "").strip()
+    candidates: list[Path] = []
+    if raw_fp:
+        p = Path(raw_fp)
+        candidates.append(p)
+        if not p.is_absolute():
+            candidates.append(root_dir / p)
+    for sub in ("data/canvases", "data/apps", "data/uploads", "data"):
+        base_dir = root_dir / sub
+        if base_dir.is_dir():
+            for match in base_dir.glob(f"{canvas_id}*"):
+                candidates.append(match)
+
+    target: Optional[Path] = None
+    for cand in candidates:
+        try:
+            if cand.exists():
+                target = cand.resolve()
+                break
+        except OSError:
+            continue
+
+    if target is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "No backing local file found on disk for this canvas."},
+        )
+
+    try:
+        if os.name == "nt":
+            if target.is_file():
+                subprocess.Popen(f'explorer /select,"{target}"', shell=False)
+            else:
+                subprocess.Popen(["explorer", str(target)], shell=False)
+        elif sys.platform == "darwin":
+            if target.is_file():
+                subprocess.Popen(["open", "-R", str(target)])
+            else:
+                subprocess.Popen(["open", str(target)])
+        else:
+            folder = target.parent if target.is_file() else target
+            subprocess.Popen(["xdg-open", str(folder)])
+        return {"ok": True, "path": str(target), "is_file": target.is_file()}
+    except Exception as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "error": f"Failed to open folder: {exc}", "path": str(target)},
+        )
+
 @app.get("/api/canvases/recent")
 def recent_canvases(
     k: int = 40,

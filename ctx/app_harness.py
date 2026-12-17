@@ -1079,7 +1079,8 @@ def render_app_harness_html(
       <button class="btn" id="mode-source-btn">Source</button>
       <a class="btn" href="{_html.escape(raw_src)}" target="_blank">Raw</a>
       <button class="btn" id="download-btn">Download</button>
-      <button class="btn" id="copy-url-btn">Copy URL</button>
+      {"" if readonly else '<button class="btn" id="open-folder-btn" title="Reveal backing file in Explorer">Open Folder</button>'}
+      <button class="btn" id="copy-url-btn" title="Copy public read-only share link">Share</button>
       <button class="btn" id="hide-bar-btn" title="Full viewport">Hide Bar</button>
     </div>
   </div>
