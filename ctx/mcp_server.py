@@ -3980,6 +3980,252 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
+# ── Per-URL MCP Permission Tiers (/mcp/chats, /mcp/canvases, /mcp/files, /mcp/git) ──
+
+MCP_TIERS = ("chats", "canvases", "files", "git")
+
+_TIER_CHAT_TOOLS = frozenset({
+    "list_recent",
+    "get_chat",
+    "get_chat_by_url",
+    "get_chats_bulk",
+    "get_recent_turns",
+    "get_context_pack",
+    "search_chats",
+    "get_related",
+    "continue_chat",
+    "get_digest",
+    "build_baton_handoff",
+    "sync_chat",
+    "export_prompts_doc",
+    "list_topics",
+    "concept_evolution",
+    "unfinished_ideas",
+    "get_morning_radar",
+    "find_stalled_ideas",
+    "compare_ai_council",
+    "past_self_critic",
+    "cross_ai_insights",
+    "idea_and_lineage",
+})
+
+_TIER_CANVAS_MODES = frozenset({
+    "list",
+    "get",
+    "save",
+    "outline",
+    "get_node",
+    "patch_node",
+    "upload_zip",
+    "queue_unsummarized",
+    "save_annotation",
+    "assign_project",
+    "list_by_project",
+    "get_taxonomy",
+    "hydrate_gdrive",
+})
+
+_TIER_CANVAS_DIRECT_TOOLS = frozenset({
+    "list_canvases",
+    "get_canvas",
+    "get_canvas_outline",
+    "get_canvas_node",
+    "patch_canvas_node",
+    "save_canvas",
+    "upload_zip_artifact",
+    "organize_items",
+    "orphaned_canvases",
+})
+
+_TIER_FILE_MODES = _TIER_CANVAS_MODES | frozenset({
+    "list_files",
+    "read_file",
+    "grep_files",
+    "patch_file",
+})
+
+_TIER_FILE_DIRECT_TOOLS = _TIER_CANVAS_DIRECT_TOOLS | frozenset({
+    "list_files",
+    "read_file",
+    "grep_files",
+    "patch_local_file",
+})
+
+_TIER_GIT_MODES = _TIER_FILE_MODES
+
+_TIER_GIT_DIRECT_TOOLS = frozenset({
+    "git",
+    "git_info",
+    "git_repo_info",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_branches",
+    "git_create_branch",
+    "git_switch_branch",
+    "git_commit",
+    "git_merge",
+})
+
+
+def _clone_tool_with_modes(tool_def: dict, allowed_modes: frozenset[str], description_suffix: str = "") -> dict:
+    import copy
+    t = copy.deepcopy(tool_def)
+    props = t.get("inputSchema", {}).get("properties", {})
+    if "mode" in props and isinstance(props["mode"].get("enum"), list):
+        filtered = [m for m in props["mode"]["enum"] if m in allowed_modes]
+        props["mode"]["enum"] = filtered
+        if props["mode"].get("default") not in filtered and filtered:
+            props["mode"]["default"] = filtered[0]
+    if description_suffix:
+        t["description"] = (t.get("description") or "").rstrip() + f" {description_suffix}"
+    return t
+
+
+def get_scoped_tools(tier: str) -> list[dict]:
+    """Return ONLY the MCP tool schemas (with filtered mode enums) allowed for `tier`."""
+    t = (tier or "").strip().lower()
+    if t not in MCP_TIERS:
+        return []
+    out: list[dict] = []
+    for tool in CORE_TOOLS:
+        name = tool.get("name", "")
+        if name in _TIER_CHAT_TOOLS:
+            out.append(tool)
+        elif name == "canvases":
+            if t == "canvases":
+                out.append(_clone_tool_with_modes(tool, _TIER_CANVAS_MODES, "[Tier: canvases — no local file or Git access]"))
+            elif t == "files":
+                out.append(_clone_tool_with_modes(tool, _TIER_FILE_MODES, "[Tier: files — local files enabled, no Git/restart]"))
+            elif t == "git":
+                out.append(_clone_tool_with_modes(tool, _TIER_GIT_MODES, "[Tier: git — local files & Git enabled, no restart]"))
+        elif name == "git" and t == "git":
+            out.append(tool)
+    return out
+
+
+def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, str]:
+    """Verify whether (tool_name, args) is allowed on the given MCP tier."""
+    t = (tier or "").strip().lower()
+    if t not in MCP_TIERS:
+        return False, f"Unknown MCP tier: {tier!r}"
+
+    # Chat tools are allowed on all 4 tiers
+    if tname in _TIER_CHAT_TOOLS:
+        return True, ""
+
+    # Explicitly block server restart & test runner on all scoped tiers
+    if tname in ("request_server_restart", "run_local_tests"):
+        return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
+
+    # Unified canvases tool: strictly enforce mode allowlist
+    if tname == "canvases":
+        if t == "chats":
+            return False, "Tool 'canvases' is not permitted on /mcp/chats (chats only)"
+        mode = str((targs or {}).get("mode") or ("get" if (targs or {}).get("canvas_id") else "list")).strip().lower()
+        if t == "canvases":
+            allowed_modes = _TIER_CANVAS_MODES
+        elif t == "files":
+            allowed_modes = _TIER_FILE_MODES
+        else:  # git
+            allowed_modes = _TIER_GIT_MODES
+        if mode not in allowed_modes:
+            return False, f"canvases mode '{mode}' is not permitted on /mcp/{t}. Allowed modes: {sorted(allowed_modes)}"
+        return True, ""
+
+    # Direct canvas aliases
+    if tname in _TIER_CANVAS_DIRECT_TOOLS:
+        if t == "chats":
+            return False, f"Tool '{tname}' is not permitted on /mcp/chats (chats only)"
+        return True, ""
+
+    # Direct local file aliases
+    if tname in _TIER_FILE_DIRECT_TOOLS:
+        if t in ("chats", "canvases"):
+            return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires /mcp/files or /mcp/git)"
+        return True, ""
+
+    # Git tool and direct git_* aliases
+    if tname in _TIER_GIT_DIRECT_TOOLS:
+        if t != "git":
+            return False, f"Git tool '{tname}' is not permitted on /mcp/{t} (requires /mcp/git or full /mcp)"
+        return True, ""
+
+    return False, f"Tool '{tname}' is not permitted on /mcp/{t}"
+
+
+def handle_scoped_jsonrpc(req: dict, tier: str):
+    """MCP JSON-RPC 2.0 handler strictly scoped to one of: chats, canvases, files, git."""
+    t = (tier or "").strip().lower()
+    if t not in MCP_TIERS:
+        return {"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None, "error": {"code": -32602, "message": f"Invalid MCP tier: {tier}"}}
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    req_id = req.get("id")
+    raw_method = req.get("method")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"}}
+    method = raw_method
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object"}}
+    params = raw_params if isinstance(raw_params, dict) else {}
+
+    if method == "notifications/initialized" or method.startswith("notifications/"):
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion") or "2025-11-25",
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
+                "serverInfo": {
+                    "name": f"chat-context-{t}",
+                    "version": "2.10.0",
+                },
+            },
+        }
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_scoped_tools(t)}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+    if method == "tools/call":
+        tname = str(params.get("name") or "").strip()
+        if not tname:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Tool name is required"},
+            }
+        raw_targs = params.get("arguments")
+        targs = dict(raw_targs) if isinstance(raw_targs, dict) else {}
+        allowed, reason = _check_tier_permission(t, tname, targs)
+        if not allowed:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32003, "message": reason},
+            }
+        try:
+            out = _call_tool(tname, targs)
+            res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
+            if isinstance(out, dict) and out.get("error"):
+                res_payload["isError"] = True
+            return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}
+        except Exception as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"isError": True, "content": [{"type": "text", "text": str(e)}]},
+            }
+    if req_id is None:
+        return None
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
 def main():
     if hasattr(sys.stdin, "reconfigure"):
         try:
