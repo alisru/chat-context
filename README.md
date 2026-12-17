@@ -1,5 +1,7 @@
 # Chat Context `v2.11.6`
 
+> *Developed by and for people with short-term memory loss — and that includes AI.*
+
 **Local-first AI memory, cross-platform chat & Canvas archive, Gen-7 Fractal vector search, surgical Canvas tree patching, read-only public share keys, and a 12-tool MCP server** for Gemini, Claude, ChatGPT, Antigravity, Cursor, Windsurf, and NotebookLM.
 
 Everything runs on your own machine in SQLite + compact local indexes — zero cloud lock-in, zero surveillance daemons, zero background API bills.
