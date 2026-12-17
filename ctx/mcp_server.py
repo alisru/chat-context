@@ -1425,14 +1425,14 @@ CORE_TOOLS = [
     },
     {
         "name": "git",
-        "description": "Local-only Git controls for configured source folders & enclosing repos ('info', 'status', 'diff', 'log', 'branches', 'create_branch', 'switch_branch', 'commit', 'merge'). Strictly local: no push, no force-delete, no hard reset.",
+        "description": "Git controls for configured source folders & enclosing repos ('info', 'status', 'diff', 'log', 'branches', 'create_branch', 'switch_branch', 'commit', 'merge', 'push'). Safe non-force push only: no --force, no force-delete, no hard reset.",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["info", "status", "diff", "log", "branches", "create_branch", "switch_branch", "commit", "merge"],
+                    "enum": ["info", "status", "diff", "log", "branches", "create_branch", "switch_branch", "commit", "merge", "push"],
                     "default": "status",
                 },
                 "path": {"type": "string", "default": "", "description": "Folder or file path inside allowed_folders or repo root"},
@@ -1440,6 +1440,9 @@ CORE_TOOLS = [
                 "source_branch": {"type": "string", "default": "", "description": "Source branch to merge into current branch"},
                 "message": {"type": "string", "default": "", "description": "Commit message for mode='commit'"},
                 "ref": {"type": "string", "default": "", "description": "Optional git ref for mode='diff'"},
+                "remote": {"type": "string", "default": "", "description": "Optional remote name for mode='push' (defaults to 'origin' or configured remote)"},
+                "branch": {"type": "string", "default": "", "description": "Optional branch name for mode='push' (defaults to current branch)"},
+                "set_upstream": {"type": "boolean", "default": False, "description": "Set upstream tracking branch (-u) on first push if no upstream exists"},
                 "checkout": {"type": "boolean", "default": True, "description": "Whether to checkout newly created branch"},
                 "limit": {"type": "integer", "default": 15, "description": "Max commits for mode='log'"},
             },

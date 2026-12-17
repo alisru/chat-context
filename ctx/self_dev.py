@@ -892,3 +892,175 @@ def git_merge(path: str | Path | None = None, source_branch: str = "") -> dict[s
         "commit_hash": (head.stdout or "").strip() if head.returncode == 0 else "",
         "output": output,
     }
+
+
+def _validate_remote_name(name: str) -> tuple[bool, str]:
+    s = (name or "").strip()
+    if not s:
+        return False, "Remote name is required"
+    if not _SAFE_REMOTE_RE.match(s) or ".." in s or s.startswith("-"):
+        return False, f"Invalid remote name: {s!r}"
+    return True, s
+
+
+def git_push(
+    path: str | Path | None = None,
+    remote: str | None = None,
+    branch: str | None = None,
+    set_upstream: bool = False,
+) -> dict[str, Any]:
+    """Safely push commits to a configured remote (strictly non-force; never --force / -f)."""
+    repo, err = _resolve_git_repo(path)
+    if err:
+        return {"ok": False, "remote": "", "branch": "", "stdout": "", "stderr": "", "error": err, "message": err}
+    if repo is None:
+        msg = "Not inside a git repository"
+        return {"ok": False, "remote": "", "branch": "", "stdout": "", "stderr": "", "error": msg, "message": msg}
+
+    remotes = _list_remotes(repo)
+    if not remotes:
+        cur_branch = _current_branch(repo)
+        msg = "No git remote configured for this repository."
+        return {
+            "ok": False,
+            "repo_root": str(repo),
+            "remote": "",
+            "branch": cur_branch,
+            "stdout": "",
+            "stderr": "",
+            "error": msg,
+            "message": msg,
+        }
+
+    if remote and str(remote).strip():
+        ok_rem, rem_or_err = _validate_remote_name(str(remote))
+        if not ok_rem:
+            return {
+                "ok": False,
+                "repo_root": str(repo),
+                "remote": str(remote).strip(),
+                "branch": "",
+                "stdout": "",
+                "stderr": "",
+                "error": rem_or_err,
+                "message": rem_or_err,
+            }
+        target_remote = rem_or_err
+        if target_remote not in remotes:
+            msg = f"Remote '{target_remote}' not found. Available remotes: {', '.join(remotes)}"
+            return {
+                "ok": False,
+                "repo_root": str(repo),
+                "remote": target_remote,
+                "branch": "",
+                "stdout": "",
+                "stderr": "",
+                "error": msg,
+                "message": msg,
+            }
+    else:
+        target_remote = "origin" if "origin" in remotes else remotes[0]
+
+    if branch and str(branch).strip():
+        ok_br, br_or_err = _validate_branch_name(str(branch))
+        if not ok_br:
+            return {
+                "ok": False,
+                "repo_root": str(repo),
+                "remote": target_remote,
+                "branch": str(branch).strip(),
+                "stdout": "",
+                "stderr": "",
+                "error": br_or_err,
+                "message": br_or_err,
+            }
+        target_branch = br_or_err
+    else:
+        target_branch = _current_branch(repo)
+        if not target_branch or target_branch == "HEAD":
+            msg = "Detached HEAD: specify a branch or switch to a branch before pushing."
+            return {
+                "ok": False,
+                "repo_root": str(repo),
+                "remote": target_remote,
+                "branch": target_branch,
+                "stdout": "",
+                "stderr": "",
+                "error": msg,
+                "message": msg,
+            }
+
+    upstream = _branch_upstream(repo, target_branch)
+    cmd = ["push"]
+    used_set_upstream = False
+    if not upstream:
+        if set_upstream:
+            cmd.extend(["-u", target_remote, target_branch])
+            used_set_upstream = True
+        else:
+            msg = (
+                f"Branch '{target_branch}' has no upstream tracking branch. "
+                f"Pass set_upstream=True to run 'git push -u {target_remote} {target_branch}'."
+            )
+            return {
+                "ok": False,
+                "needs_upstream": True,
+                "repo_root": str(repo),
+                "remote": target_remote,
+                "branch": target_branch,
+                "stdout": "",
+                "stderr": "",
+                "error": msg,
+                "message": msg,
+            }
+    else:
+        cmd.extend([target_remote, target_branch])
+
+    try:
+        r = _run_git(repo, cmd, timeout=60.0)
+    except subprocess.TimeoutExpired:
+        msg = f"git push to {target_remote}/{target_branch} timed out after 60s."
+        return {
+            "ok": False,
+            "repo_root": str(repo),
+            "remote": target_remote,
+            "branch": target_branch,
+            "stdout": "",
+            "stderr": "",
+            "error": msg,
+            "message": msg,
+        }
+
+    stdout = (r.stdout or "").strip()
+    stderr = (r.stderr or "").strip()
+    combined = (stdout + "\n" + stderr).strip()
+    if r.returncode != 0:
+        err_msg = stderr or stdout or "git push failed"
+        return {
+            "ok": False,
+            "repo_root": str(repo),
+            "remote": target_remote,
+            "branch": target_branch,
+            "stdout": stdout,
+            "stderr": stderr,
+            "error": err_msg,
+            "message": err_msg,
+        }
+
+    if "everything up-to-date" in combined.lower():
+        msg = f"{target_remote}/{target_branch} is already up-to-date."
+    elif used_set_upstream:
+        msg = f"Pushed {target_branch} to {target_remote} (upstream set)."
+    else:
+        msg = f"Pushed {target_branch} to {target_remote}."
+
+    return {
+        "ok": True,
+        "repo_root": str(repo),
+        "remote": target_remote,
+        "branch": target_branch,
+        "set_upstream": used_set_upstream,
+        "stdout": stdout,
+        "stderr": stderr,
+        "message": msg,
+    }
