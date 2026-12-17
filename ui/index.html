@@ -2873,7 +2873,14 @@ load().then(() => {
             <button id="fe-select-btn" style="background:#059669;color:#fff;border:none;padding:4px 10px;border-radius:5px;font-size:11px;cursor:pointer;">✓ Select This Folder</button>
           </div>
         </div>
-        <div id="source-folders-list" style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px;font-size:11px;"></div>
+        <div id="source-folders-list" style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px;font-size:11px;min-width:0;overflow:hidden;"></div>
+        <div id="folder-git-diff-box" style="display:none;margin-bottom:8px;padding:8px;background:#090d13;border:1px solid #334155;border-radius:6px;min-width:0;overflow:hidden;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+            <span id="folder-git-diff-title" style="font-weight:600;font-size:11px;color:#93c5fd;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Git Diff</span>
+            <button id="btn-close-folder-git-diff" style="background:none;border:none;color:#94a3b8;font-size:13px;cursor:pointer;flex-shrink:0;">✕</button>
+          </div>
+          <pre id="folder-git-diff-pre" style="margin:0;max-height:220px;overflow:auto;font-family:ui-monospace,monospace;font-size:10.5px;line-height:1.4;color:#e2e8f0;white-space:pre-wrap;word-break:break-word;"></pre>
+        </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button id="btn-scan-all-folders" style="background:#7c3aed;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;">🔄 Scan All Source Folders</button>
           <button id="btn-import-canvases" style="background:#334155;color:#e2e8f0;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;">Import canvases/ Only</button>
