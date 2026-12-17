@@ -96,3 +96,12 @@ Run `python -m ctx.mcp_server --full` to expose all 56 flat tools instead of the
 python -m unittest discover -s tests -p "test_*.py"
 ```
 All **215 unit tests** run in ~4 seconds with zero external network calls.
+
+## Credits & License
+
+- **Author:** Jarrod Hamilton ([@alisru](https://github.com/alisru))
+- **License:** [MIT License](LICENSE) — free to use, modify, and distribute with attribution.
+
+## Support / Donations
+
+If you find Chat Context useful, sponsorship/donation links will be listed here (configure `.github/FUNDING.yml` to enable the GitHub **Sponsor** button).
