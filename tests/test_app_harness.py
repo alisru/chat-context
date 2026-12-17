@@ -264,6 +264,30 @@ class TestLocalAppHarness(unittest.TestCase):
         self.assertIn(cid, st.get("open_viewers", []))
         self.assertIn("recent_chats", st)
 
+    def test_open_folder_materializes_db_only_canvas(self):
+        from unittest.mock import patch
+
+        r = self.client.post("/api/apps/save", json={
+            "title": "DB Only Spec.md",
+            "content": "# Hello\n\nStored only in SQLite.\n",
+        })
+        self.assertEqual(r.status_code, 200)
+        cid = r.json()["canvas_id"]
+
+        with patch("subprocess.Popen") as mock_popen:
+            ro = self.client.post(f"/api/app/{cid}/open-folder", json={})
+        self.assertEqual(ro.status_code, 200)
+        data = ro.json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["is_file"])
+        self.assertTrue(data["exported"])
+        self.assertEqual(data["source"], "exported")
+        exported_path = Path(data["path"])
+        self.assertTrue(exported_path.is_file())
+        self.assertEqual(exported_path.suffix, ".md")
+        self.assertEqual(exported_path.read_text(encoding="utf-8"), "# Hello\n\nStored only in SQLite.\n")
+        mock_popen.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
