@@ -109,9 +109,21 @@ def _run_git(repo_dir: Path, args: list[str], timeout: float = 20.0) -> subproce
     return subprocess.run(["git", *args], **kwargs)
 
 
+def _find_enclosing_git_repo(start_dir: Path) -> Path | None:
+    """Walk upward from start_dir and return the nearest directory containing .git."""
+    start = Path(start_dir).resolve()
+    for parent in (start, *start.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
 def _ensure_git_repo(repo_dir: Path) -> tuple[bool, str]:
     if not shutil.which("git"):
         return False, "git executable not found on PATH"
+    enclosing = _find_enclosing_git_repo(repo_dir)
+    if enclosing is not None:
+        repo_dir = enclosing
     git_dir = repo_dir / ".git"
     if not git_dir.exists():
         gitignore = repo_dir / ".gitignore"
