@@ -885,13 +885,20 @@ function renderCanvasCard(cv) {
 function renderMessageContent(text, canvases, referencedSet) {
   const container = document.createDocumentFragment();
   const canvasRegex = /\[\[CANVAS:\s*([^\]]+)\]\]/g;
+  const appendMdSegment = (seg) => {
+    const cleaned = String(seg || '');
+    if (!cleaned.trim()) return;
+    const wrap = el('div', 'msg-md');
+    wrap.innerHTML = renderDashboardMarkdownSafeHtml(cleaned);
+    container.append(wrap);
+  };
   let lastIndex = 0;
   let match;
 
   while ((match = canvasRegex.exec(text)) !== null) {
     const preceding = text.slice(lastIndex, match.index);
     if (preceding) {
-      container.append(document.createTextNode(preceding));
+      appendMdSegment(preceding);
     }
     const rawTitle = match[1].trim();
     const cleanTitle = rawTitle.replace(/\s*(Contents\s*Share\s*&\s*Export\s*Create|Contents|Share\s*&\s*Export|Share|Export|Download|Close|Create)\s*$/i, '').trim();
@@ -917,7 +924,7 @@ function renderMessageContent(text, canvases, referencedSet) {
 
   const trailing = text.slice(lastIndex);
   if (trailing) {
-    container.append(document.createTextNode(trailing));
+    appendMdSegment(trailing);
   }
   return container;
 }
