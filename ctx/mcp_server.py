@@ -4086,6 +4086,7 @@ _TIER_GIT_DIRECT_TOOLS = frozenset({
     "git_switch_branch",
     "git_commit",
     "git_merge",
+    "git_push",
 })
 
 

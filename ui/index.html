@@ -3778,7 +3778,73 @@ load().then(() => {
               gitBar.append(btnMerge);
             }
 
+            const btnCommit = document.createElement('button');
+            btnCommit.textContent = g.dirty_count > 0 ? `Commit (${g.dirty_count})` : 'Commit';
+            btnCommit.title = g.dirty_count > 0 ? `Commit ${g.dirty_count} change(s)` : 'Commit local changes';
+            btnCommit.style.cssText = `flex-shrink:0;background:${g.dirty_count > 0 ? '#854d0e' : '#1e293b'};color:${g.dirty_count > 0 ? '#fef08a' : '#cbd5e1'};border:1px solid ${g.dirty_count > 0 ? '#a16207' : '#334155'};border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer;white-space:nowrap;`;
+            btnCommit.onclick = async () => {
+              const msg = prompt(`Commit message for ${g.repo_name || sf.path} (${g.branch || 'HEAD'}):`);
+              if (!msg || !msg.trim()) return;
+              btnCommit.disabled = true;
+              try {
+                const res = await post('/api/folders/git/commit', { path: sf.path, message: msg.trim() });
+                const out = await res.json();
+                if (!out.ok) {
+                  showGitMsg('Commit failed: ' + (out.error || out.message || 'unknown error'), false);
+                } else if (out.clean) {
+                  showGitMsg('Working tree clean — nothing to commit.', true);
+                } else {
+                  const hashTxt = out.commit_hash ? ` (${out.commit_hash})` : '';
+                  const pushHint = g.has_remote ? ' — click Push to upload.' : '';
+                  showGitMsg(`✓ Committed${hashTxt}${pushHint}`, true);
+                  await refreshSetupStatus();
+                }
+              } catch (e) {
+                showGitMsg('Commit failed: ' + (e?.message || e), false);
+              } finally {
+                if (btnCommit.isConnected) btnCommit.disabled = false;
+              }
+            };
+            gitBar.append(btnCommit);
+
+            const btnPush = document.createElement('button');
+            btnPush.textContent = g.ahead > 0 ? `Push ↑${g.ahead}` : 'Push';
+            btnPush.disabled = !g.has_remote;
+            btnPush.title = g.has_remote
+              ? `Push ${g.branch || 'branch'} to ${g.remotes && g.remotes[0] ? g.remotes[0] : 'origin'} (non-force)`
+              : 'No git remote configured';
+            btnPush.style.cssText = `flex-shrink:0;background:${!g.has_remote ? '#111827' : (g.ahead > 0 ? '#0369a1' : '#1e293b')};color:${!g.has_remote ? '#64748b' : (g.ahead > 0 ? '#e0f2fe' : '#7dd3fc')};border:1px solid ${!g.has_remote ? '#1f2937' : (g.ahead > 0 ? '#0284c7' : '#334155')};border-radius:4px;padding:1px 6px;font-size:10px;cursor:${g.has_remote ? 'pointer' : 'not-allowed'};white-space:nowrap;`;
+            btnPush.onclick = async () => {
+              btnPush.disabled = true;
+              showGitMsg('Pushing...', true);
+              try {
+                let res = await post('/api/folders/git/push', { path: sf.path });
+                let out = await res.json();
+                if (!out.ok && out.needs_upstream) {
+                  const okUp = confirm(`Branch '${out.branch || g.branch}' has no upstream tracking branch.\nPush and set upstream to '${out.remote}/${out.branch}'?`);
+                  if (!okUp) {
+                    showGitMsg('Push cancelled (no upstream set).', false);
+                    return;
+                  }
+                  res = await post('/api/folders/git/push', { path: sf.path, remote: out.remote, branch: out.branch, set_upstream: true });
+                  out = await res.json();
+                }
+                if (!out.ok) {
+                  showGitMsg('Push failed: ' + (out.message || out.error || 'unknown error'), false);
+                } else {
+                  showGitMsg('✓ ' + (out.message || `Pushed ${out.branch} to ${out.remote}`), true);
+                  await refreshSetupStatus();
+                }
+              } catch (e) {
+                showGitMsg('Push failed: ' + (e?.message || e), false);
+              } finally {
+                if (btnPush.isConnected) btnPush.disabled = !g.has_remote;
+              }
+            };
+            gitBar.append(btnPush);
+
             wrap.append(gitBar);
+            wrap.append(gitMsg);
             sfList.append(wrap);
           } else {
             sfList.append(row);
