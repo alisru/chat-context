@@ -2369,6 +2369,46 @@ def _call_tool(name: str, args: dict):
             from .self_dev import request_server_restart
             return request_server_restart(reason=str(args.get("reason") or ""))
 
+        if name == "git" or name in (
+            "git_info", "git_repo_info", "git_status", "git_diff", "git_log",
+            "git_branches", "git_create_branch", "git_switch_branch", "git_commit", "git_merge",
+        ):
+            from .config import get_allowed_folders
+            from . import self_dev as _sd
+
+            gmode = str(args.get("mode") or "status").strip().lower() if name == "git" else name.removeprefix("git_")
+            if gmode == "repo_info":
+                gmode = "info"
+            raw_path = str(args.get("path") or "").strip()
+            target_path = Path(raw_path).expanduser().resolve() if raw_path else db.ROOT.resolve()
+            allowed_roots = [db.ROOT.resolve(), *(p.resolve() for p in get_allowed_folders())]
+            if not any(target_path == ar or target_path.is_relative_to(ar) for ar in allowed_roots):
+                return {"ok": False, "error": f"Path is outside allowed_folders: {target_path}"}
+
+            if gmode == "info":
+                return _sd.git_repo_info(target_path)
+            if gmode == "status":
+                return _sd.git_status(target_path)
+            if gmode == "diff":
+                return _sd.git_diff(target_path, ref=str(args.get("ref") or ""))
+            if gmode == "log":
+                return _sd.git_log(target_path, limit=int(args.get("limit") or 15))
+            if gmode == "branches":
+                return _sd.git_branches(target_path)
+            if gmode == "create_branch":
+                return _sd.git_create_branch(
+                    target_path,
+                    name=str(args.get("name") or ""),
+                    checkout=bool(args.get("checkout", True)),
+                )
+            if gmode == "switch_branch":
+                return _sd.git_switch_branch(target_path, name=str(args.get("name") or ""))
+            if gmode == "commit":
+                return _sd.git_commit(target_path, message=str(args.get("message") or ""))
+            if gmode == "merge":
+                return _sd.git_merge(target_path, source_branch=str(args.get("source_branch") or ""))
+            return {"ok": False, "error": f"Unknown git mode: {gmode}"}
+
         if name == "sync_chat":
             from .sync_status import check_chat_sync, list_unsynced_chats, push_chat_snapshot
             smode = str(args.get("mode") or "check").strip().lower()
