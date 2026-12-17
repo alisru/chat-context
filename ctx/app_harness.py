@@ -1027,6 +1027,12 @@ def render_app_harness_html(
   .doc-wrap pre code {{ background: transparent; padding: 0; }}
   .doc-wrap blockquote {{ border-left: 3px solid var(--cyan); margin: 12px 0; padding: 4px 14px; color: var(--muted); }}
   .doc-wrap a {{ color: var(--cyan); }}
+  .doc-wrap hr {{ border: 0; border-top: 1px solid var(--border); margin: 22px 0; }}
+  .doc-wrap .md-table-wrap {{ overflow-x: auto; margin: 16px 0; border: 1px solid var(--border); border-radius: 8px; }}
+  .doc-wrap table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.5; }}
+  .doc-wrap th, .doc-wrap td {{ padding: 8px 12px; border: 1px solid var(--border); text-align: left; vertical-align: top; }}
+  .doc-wrap th {{ background: #141c2f; color: #f8fafc; font-weight: 600; }}
+  .doc-wrap tbody tr:nth-child(even) td {{ background: rgba(148, 163, 184, 0.04); }}
   .code-view {{
     margin: 0;
     padding: 18px 20px;
