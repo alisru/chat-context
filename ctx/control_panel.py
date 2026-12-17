@@ -958,10 +958,48 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         root.after(200, ui_tick)
 
     main_app_proc: dict[str, subprocess.Popen | None] = {"proc": None}
+    tray_state: dict[str, Any] = {"icon": None}
 
-    def shutdown_app() -> None:
+    def _restore_console() -> None:
+        root.after(0, lambda: (root.deiconify(), root.state("normal"), root.lift(), root.focus_force()))
+
+    def _ensure_tray_icon() -> bool:
+        if tray_state["icon"] is not None:
+            return True
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return False
+        try:
+            img = Image.new("RGBA", (64, 64), (11, 15, 23, 255))
+            draw = ImageDraw.Draw(img)
+            draw.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(34, 211, 238, 255))
+            draw.rounded_rectangle([18, 18, 46, 46], radius=6, fill=(11, 15, 23, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem("Open Console", lambda _icon, _item: _restore_console(), default=True),
+                pystray.MenuItem("Open Main Workspace", lambda _icon, _item: root.after(0, lambda: open_app_popup(f"{ctrl.base_url}/"))),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit", lambda _icon, _item: root.after(0, lambda: shutdown_app(force=True))),
+            )
+            icon = pystray.Icon("chat_context_console", img, f"Chat Context v{app_ver}", menu)
+            tray_state["icon"] = icon
+            threading.Thread(target=icon.run, daemon=True).start()
+            return True
+        except Exception:
+            tray_state["icon"] = None
+            return False
+
+    def shutdown_app(force: bool = False) -> None:
         stop_event.set()
-        if not keep_running_var.get():
+        icon = tray_state.get("icon")
+        if icon is not None:
+            tray_state["icon"] = None
+            try:
+                icon.stop()
+            except Exception:
+                pass
+        if force or not keep_running_var.get():
             ctrl.shutdown_all()
         try:
             root.destroy()
@@ -969,10 +1007,17 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             pass
 
     def on_close() -> None:
-        # If Main Workspace is still open, closing Console minimizes it to the taskbar
+        # If Main Workspace is still open, keep Console alive in the taskbar
         mp = main_app_proc.get("proc")
         if mp is not None and mp.poll() is None:
             root.iconify()
+            return
+        # If keeping server running, hide to system tray (preserving live logs) or fall back to taskbar minimize
+        if keep_running_var.get():
+            if _ensure_tray_icon():
+                root.withdraw()
+            else:
+                root.iconify()
             return
         shutdown_app()
 
