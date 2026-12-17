@@ -1109,7 +1109,7 @@ function escHtml(s) {{
 }}
 
 function renderMarkdown(md) {{
-  const lines = String(md || "").split("\\n");
+  const lines = String(md || "").replace(/\\r\\n/g, "\\n").split("\\n");
   let out = [];
   let inCode = false;
   let codeBuf = [];
@@ -1119,11 +1119,32 @@ function renderMarkdown(md) {{
   const inlineFmt = (s) => escHtml(s)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\\*([^*\\n]+)\\*(?!\\*)/g, "$1<em>$2</em>")
     .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+
+  const splitTableRow = (row) => {{
+    let r = row.trim();
+    if (r.startsWith("|")) r = r.slice(1);
+    if (r.endsWith("|") && !r.endsWith("\\\\|")) r = r.slice(0, -1);
+    return r.split("|").map(c => c.trim());
+  }};
+  const isTableSep = (row) => {{
+    const t = row.trim();
+    if (!t.includes("|")) return false;
+    const cells = splitTableRow(t);
+    return cells.length > 0 && cells.every(c => /^:?-{3,}:?$/.test(c));
+  }};
+  const getAlign = (cell) => {{
+    const c = cell.trim();
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  }};
 
   for (let i = 0; i < lines.length; i++) {{
     const line = lines[i];
-    if (line.trim().startsWith("```")) {{
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {{
       flushList();
       if (!inCode) {{ inCode = true; codeBuf = []; }}
       else {{
@@ -1133,6 +1154,38 @@ function renderMarkdown(md) {{
       continue;
     }}
     if (inCode) {{ codeBuf.push(line); continue; }}
+    if (/^(\\*{3,}|-{3,}|_{3,})$/.test(trimmed)) {{
+      flushList();
+      out.push("<hr>");
+      continue;
+    }}
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {{
+      flushList();
+      const headers = splitTableRow(trimmed);
+      const aligns = splitTableRow(lines[i + 1]).map(getAlign);
+      let tbl = '<div class="md-table-wrap"><table><thead><tr>';
+      headers.forEach((h, idx) => {{
+        const al = aligns[idx] || "left";
+        const style = al !== "left" ? ` style="text-align:${{al}}"` : "";
+        tbl += `<th${{style}}>${{inlineFmt(h)}}</th>`;
+      }});
+      tbl += "</tr></thead><tbody>";
+      i += 1;
+      while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].trim().includes("|")) {{
+        i += 1;
+        const rowCells = splitTableRow(lines[i]);
+        tbl += "<tr>";
+        headers.forEach((_, idx) => {{
+          const al = aligns[idx] || "left";
+          const style = al !== "left" ? ` style="text-align:${{al}}"` : "";
+          tbl += `<td${{style}}>${{inlineFmt(rowCells[idx] !== undefined ? rowCells[idx] : "")}}</td>`;
+        }});
+        tbl += "</tr>";
+      }}
+      tbl += "</tbody></table></div>";
+      out.push(tbl);
+      continue;
+    }}
     const hm = line.match(/^(#{{1,6}})\\s+(.*)$/);
     if (hm) {{
       flushList();
@@ -1147,9 +1200,9 @@ function renderMarkdown(md) {{
       continue;
     }}
     flushList();
-    if (line.trim().startsWith(">")) {{
+    if (trimmed.startsWith(">")) {{
       out.push(`<blockquote>${{inlineFmt(line.replace(/^\\s*>\\s?/, ""))}}</blockquote>`);
-    }} else if (line.trim()) {{
+    }} else if (trimmed) {{
       out.push(`<p>${{inlineFmt(line)}}</p>`);
     }}
   }}

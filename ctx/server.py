@@ -2744,6 +2744,34 @@ def api_app_harness_restore(canvas_id: str, version_num: int, con=Depends(get_co
         raise HTTPException(404, res["error"])
     return res
 
+
+@app.post("/api/app/{canvas_id}/open-popup")
+def api_app_harness_open_popup(canvas_id: str, request: Request, con=Depends(get_con)):
+    """Open a Canvas /app/<id> URL in a standalone native popup window (local-only)."""
+    from urllib.parse import quote
+    client_host = request.client.host if request.client else ""
+    forwarded = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("forwarded")
+    )
+    is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
+    if not is_local:
+        raise HTTPException(403, "Popup launcher is local-only")
+    row = con.execute("SELECT id, title FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Canvas not found: {canvas_id}")
+    title = str(row["title"] or row["id"] or "Chat Context")
+    port = request.url.port or 8767
+    url = f"http://127.0.0.1:{port}/app/{quote(str(row['id']), safe='')}"
+    try:
+        from .control_panel import open_app_popup
+        open_app_popup(url, title=title)
+        return {"ok": True, "url": url, "title": title}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
+
 @app.get("/api/canvases/recent")
 def recent_canvases(
     k: int = 40,
