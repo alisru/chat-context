@@ -3343,16 +3343,40 @@ def _call_tool(name: str, args: dict):
                     if fp.stat().st_size > 2 * 1024 * 1024:
                         return
                     files_scanned += 1
-                    with fp.open("r", encoding="utf-8", errors="replace") as fh:
-                        for ln, line in enumerate(fh, 1):
-                            if rx.search(line):
+                    if not use_zoom_slicer:
+                        with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                            for ln, line in enumerate(fh, 1):
+                                if rx.search(line):
+                                    matches.append({
+                                        "path": str(fp),
+                                        "line_num": ln,
+                                        "snippet": line.rstrip("\r\n")[:240],
+                                    })
+                                    if len(matches) >= lim:
+                                        return
+                    else:
+                        content = fp.read_text(encoding="utf-8", errors="replace")
+                        pos = 0
+                        for ln, line in enumerate(content.splitlines(keepends=True), 1):
+                            m = rx.search(line)
+                            if m:
+                                sliced = slice_match_span(
+                                    content,
+                                    pos + m.start(),
+                                    pos + m.end(),
+                                    zoom=zoom_mode,
+                                    size=eff_context,
+                                )
                                 matches.append({
                                     "path": str(fp),
                                     "line_num": ln,
-                                    "snippet": line.rstrip("\r\n")[:240],
+                                    "snippet": sliced["snippet"][:1200],
+                                    "zoom": sliced["zoom"],
+                                    "span_size": sliced["span_size"],
                                 })
                                 if len(matches) >= lim:
                                     return
+                            pos += len(line)
                 except OSError:
                     return
 
