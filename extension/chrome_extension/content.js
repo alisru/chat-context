@@ -5278,20 +5278,21 @@
 
   function isGeminiPermissionCard(elOrText) {
     const isEl = elOrText && typeof elOrText === 'object' && typeof elOrText.querySelector === 'function';
+    const hasPermLinkEl = isEl && Boolean(elOrText.querySelector('a[href*="lm_task_permissions"]'));
+    if (hasPermLinkEl) return true;
     const raw = isEl
       ? (elOrText.innerText || elOrText.textContent || '')
       : String(elOrText || '');
     const text = raw.replace(/\s+/g, ' ').trim();
-    if (!text || text.length > 2000) return false;
+    if (!text) return false;
+    if (/support\.google\.com\/gemini\?p=lm_task_permissions/i.test(text)) return true;
+    if (text.length > 2000) return false;
     const hasAsk = /\bLet Gemini use\b/i.test(text);
     const hasButtons = /\bDon['’]t allow\b/i.test(text) && /\b(?:Allow once|Always allow)\b/i.test(text);
     const hasPermDisclaimer =
       /\bChoose to let Gemini take action on this app without asking again\b/i.test(text) &&
       /\bReview permissions\b/i.test(text);
-    const hasPermLink =
-      /support\.google\.com\/gemini\?p=lm_task_permissions/i.test(text) ||
-      (isEl && Boolean(elOrText.querySelector('a[href*="lm_task_permissions"]')));
-    return (hasAsk && hasButtons) || hasPermDisclaimer || hasPermLink;
+    return (hasAsk && hasButtons) || hasPermDisclaimer;
   }
 
   function extractCanvases() {
