@@ -180,56 +180,159 @@ python -m ctx.setup_mcp
 # Add --full for all 54 tools, or use http://127.0.0.1:8767/mcp</pre>
     </section>
 
-    <!-- Step 6 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">6. One-Click Cloud Sync (Google Drive &amp; Git)</h2>
-      <p class="mt-1 text-sm text-slate-300">Open the Dashboard (<code class="font-mono-code text-cyan-200">http://127.0.0.1:8767</code>) &rarr; <strong>⚙️ Setup</strong> &rarr; <strong>☁️ Cloud Sync &amp; 1-Click Sign-In</strong>:</p>
-      <ol class="mt-2 list-decimal space-y-1.5 pl-5 text-sm text-slate-300">
-        <li>Click <strong>Install</strong> next to any missing tool (<code class="font-mono-code text-slate-200">rclone</code>, <code class="font-mono-code text-slate-200">git</code>, <code class="font-mono-code text-slate-200">pandoc</code>, <code class="font-mono-code text-slate-200">gh</code>, <code class="font-mono-code text-slate-200">ngrok</code>). Portable <code class="font-mono-code text-slate-200">rclone</code> downloads straight into <code class="font-mono-code text-slate-200">tools/</code> if <code class="font-mono-code text-slate-200">winget</code>/<code class="font-mono-code text-slate-200">brew</code> isn&rsquo;t present.</li>
-        <li>Click <strong>🔵 Sign into Google Drive</strong> &mdash; opens Google&rsquo;s official browser OAuth screen via <code class="font-mono-code text-slate-200">rclone config create gdrive drive</code> and enables <code class="font-mono-code text-slate-200">gdrive_sync</code> in <code class="font-mono-code text-slate-200">config.json</code> automatically.</li>
-        <li>Click <strong>🐙 Sign into GitHub</strong> (runs <code class="font-mono-code text-slate-200">gh auth login --web</code>), paste your repo URL, and click <strong>Connect Git</strong>.</li>
-      </ol>
-      <pre class="mt-3"># Optional CLI wizard fallback:
+    <!-- 5. Features, Effectively Infinite Context Window & Usage -->
+    <section id="features" class="card rounded-2xl p-6 space-y-5 scroll-mt-20">
+      <div>
+        <h2 class="text-xl font-bold text-white">5. Features &amp; Everyday Usage Walkthrough</h2>
+        <p class="mt-1 text-sm text-slate-300">Once running, open your dashboard at <code class="text-cyan-200">http://127.0.0.1:8767</code> or use the browser side drawer inside any supported AI tab.</p>
+      </div>
+      <div class="rounded-2xl border border-indigo-500/35 bg-gradient-to-r from-indigo-950/35 via-slate-900/80 to-cyan-950/30 p-5">
+        <span class="inline-flex items-center rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-mono-code text-indigo-200">Core Concept</span>
+        <h3 class="mt-2 text-base sm:text-lg font-bold text-white">Effectively Infinite Context Window</h3>
+        <p class="mt-1.5 text-xs sm:text-sm leading-relaxed text-slate-300">Instead of stuffing every old message into one chat window until the model forgets, compacts, or hits token limits, Chat Context indexes years of Gemini, ChatGPT, Claude, and local Canvas history on disk and pulls in only the exact excerpts needed on demand via token-budgeted context packs.</p>
+        <p class="mt-1.5 text-xs leading-relaxed text-slate-400">It doesn&rsquo;t literally expand an LLM&rsquo;s native context window &mdash; instead, it gives your AI an <strong class="text-slate-200">effectively unlimited working memory</strong> across all your past threads: smaller prompts, less forgetting, and continuity across fresh chats and different AI models.</p>
+      </div>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">Hybrid Search (Meaning + Exact Words)</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Combine SQLite FTS5 keyword matching with local semantic embeddings to find exact quotes, filenames, or concepts you only half-remember. Switch between <strong>Hybrid</strong>, <strong>Semantic</strong>, and <strong>Text</strong> modes, group by chat or paragraph, and filter by source, speaker role, topic, or date range.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">In-Page Side Drawer (<code class="text-cyan-200">Alt+C</code>)</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Slide open your offline library right over Gemini, Claude, ChatGPT, or NotebookLM. Switch between <strong>Related</strong>, <strong>Search</strong>, <strong>Canvases</strong>, and <strong>Topics</strong> tabs. Use <strong>Insert Full</strong>, <strong>Insert Brief</strong>, <strong>Link</strong> (MCP ID), or <strong>Continue</strong> to hand context straight to your active chat.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">Living Canvases &amp; Surgical Patching</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Long-form drafts, Markdown docs, and interactive HTML apps are captured cleanly to <code class="text-slate-200">canvases/</code> and can be previewed live on localhost. Connected AIs can inspect a Canvas outline (<code class="text-slate-200">outline</code>), read one section (<code class="text-slate-200">get_node</code>), and apply targeted edits (<code class="text-slate-200">patch_node</code>) with live DOM sync when the panel is open.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">Projects, Tags &amp; AI Annotations</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Cards show summary status badges, project pills, and tags. Click <strong>Summary</strong> (or ask your AI to run <code class="text-slate-200">canvases(mode="queue_unsummarized")</code>) to generate and batch-save summaries, tags, and project assignments via <code class="text-slate-200">save_annotation</code>. The side drawer auto-refreshes as annotations arrive.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">Native Desktop Control Panel</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">On Windows, <code class="text-slate-200">start_chat_context.bat</code> opens a clean native workspace and companion Control Panel that minimizes neatly to your taskbar. Start, restart, stop, or reopen your local hub and tunnel in a single click without keeping terminal windows cluttered.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-white">Context Packs, Exports &amp; Bulk Imports</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Tick past chats to build a compact <strong>Context Pack</strong> ready to paste into a new thread. Export any chat (or your whole library) as Markdown, HTML, JSON, TXT, or ZIP. To import old histories, open <strong>Dashboard &rarr; Setup &amp; Tools &rarr; Import AI Exports</strong> and pick Google Takeout, ChatGPT, Claude, or Markdown files/folders.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Read-Only Sharing & Local Git Controls -->
+    <section id="sharing-git" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <h2 class="text-xl font-bold text-white">6. Read-Only Share Keys &amp; Local Git Controls</h2>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-emerald-300">Read-Only Public Share Keys (<code class="text-emerald-200">ctx_ro_...</code>)</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Open <strong>Dashboard &rarr; Setup &amp; Tools &rarr; Read-Only Public Share Keys</strong> to create a key scoped to specific Canvas IDs (or all Canvases), with optional expiry. Local disk paths are stripped and all write/edit/upload tools are blocked.</p>
+          <ul class="mt-2.5 list-disc space-y-1 pl-5 text-xs text-slate-300">
+            <li><strong>Read-Only MCP:</strong> <code class="text-cyan-200">/mcp/readonly?token=ctx_ro_...</code></li>
+            <li><strong>Public REST API:</strong> <code class="text-cyan-200">/api/public/canvases?token=ctx_ro_...</code></li>
+            <li><strong>Web Viewer:</strong> <code class="text-cyan-200">/public?token=ctx_ro_...</code> (revocable in one click)</li>
+          </ul>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-bold text-indigo-300">Guarded Local Git Controls</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300">Chat Context includes safe Git helpers for your configured source folders and enclosing repositories, accessible in the Dashboard UI or via the <code class="text-slate-200">/mcp/git</code> endpoint.</p>
+          <ul class="mt-2.5 list-disc space-y-1 pl-5 text-xs text-slate-300">
+            <li><strong>Supported operations:</strong> status, diff, log, branch listing, create/switch branch, commit, merge, and safe non-force push.</li>
+            <li><strong>Built-in safety rails:</strong> blocks <code class="text-slate-200">--force</code> pushes, force-deletes, and hard resets to protect your history.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+        <h3 class="text-sm font-semibold text-white">Handy MCP Workflows Once Connected</h3>
+        <ul class="mt-2 space-y-1.5 text-xs text-slate-300 font-mono-code">
+          <li><strong class="text-cyan-300">Resume a thread:</strong> continue_chat(mode="continue", chat_id="...")</li>
+          <li><strong class="text-cyan-300">Compare AI takes:</strong> cross_ai_insights(mode="council", query="...")</li>
+          <li><strong class="text-cyan-300">Export verbatim prompts:</strong> get_chat(mode="export_prompts", query="...", match_messages_only=True, clean=False)</li>
+          <li><strong class="text-cyan-300">Safe ZIP upload:</strong> canvases(mode="upload_zip", filename="bundle.zip", zip_b64="...", project_name="My Project")</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- 7. Cloud Sync & Moving PCs -->
+    <section id="sync-move" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <h2 class="text-xl font-bold text-white">7. Optional Cloud Sync &amp; Moving to Another PC</h2>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div>
+          <h3 class="text-sm font-semibold text-cyan-300">One-Click Google Drive &amp; GitHub Sync</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-300">Open <strong>Dashboard &rarr; Setup &rarr; Cloud Sync &amp; 1-Click Sign-In</strong>:</p>
+          <ol class="mt-2 list-decimal space-y-1.5 pl-5 text-xs sm:text-sm text-slate-300">
+            <li>Click <strong>Install</strong> next to any missing helper (<code class="text-slate-200">rclone</code>, <code class="text-slate-200">git</code>, <code class="text-slate-200">pandoc</code>, <code class="text-slate-200">gh</code>, <code class="text-slate-200">ngrok</code>).</li>
+            <li>Click <strong>Sign into Google Drive</strong> to authenticate via Google&rsquo;s official browser OAuth flow and enable automatic backup.</li>
+            <li>Click <strong>Sign into GitHub</strong> (<code class="text-slate-200">gh auth login --web</code>), paste your repo URL, and click <strong>Connect Git</strong>.</li>
+          </ol>
+          <pre class="mt-3"># Optional CLI wizard
 python setup_sync.py
 python setup_sync.py --status</pre>
+        </div>
+        <div>
+          <h3 class="text-sm font-semibold text-cyan-300">Moving Your Archive to Another Computer</h3>
+          <ol class="mt-2 list-decimal space-y-1.5 pl-5 text-xs sm:text-sm text-slate-300">
+            <li><strong>Stop the server on both computers first</strong> so SQLite WAL files (<code class="text-slate-200">-wal</code> / <code class="text-slate-200">-shm</code>) flush cleanly.</li>
+            <li>Copy <code class="text-slate-200">data/chats.sqlite</code>, <code class="text-slate-200">data/scribe.sqlite</code> (if used), <code class="text-slate-200">data/chunks.pdx</code>, <code class="text-slate-200">canvases/</code>, and <code class="text-slate-200">config.json</code>.</li>
+            <li>Update any folder paths in <code class="text-slate-200">config.json</code> (or re-pick folders in <strong>Setup &rarr; Browse</strong>).</li>
+            <li>For ongoing multi-PC sync, use <code class="text-slate-200">ctx.oplog_sync</code> JSONL deltas rather than syncing a live SQLite file over Dropbox or OneDrive.</li>
+          </ol>
+        </div>
+      </div>
     </section>
 
-    <!-- Step 7 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">7. Moving from Another PC</h2>
-      <ol class="mt-2 list-decimal space-y-1.5 pl-5 text-sm text-slate-300">
-        <li><strong>Stop the server on both PCs first</strong> so SQLite WAL files (<code class="font-mono-code text-slate-200">-wal</code> / <code class="font-mono-code text-slate-200">-shm</code>) flush cleanly.</li>
-        <li>Copy <code class="font-mono-code text-slate-200">data/chats.sqlite</code>, <code class="font-mono-code text-slate-200">data/scribe.sqlite</code> (if using Auto-Scribe), <code class="font-mono-code text-slate-200">data/chunks.pdx</code>, <code class="font-mono-code text-slate-200">canvases/</code>, and <code class="font-mono-code text-slate-200">config.json</code> to the new PC.</li>
-        <li>Update any drive-letter paths in <code class="font-mono-code text-slate-200">config.json</code> (or re-pick folders in <strong>⚙️ Setup &rarr; 📂 Browse</strong>).</li>
-        <li>For ongoing multi-PC chat sync, use <code class="font-mono-code text-slate-200">ctx.oplog_sync</code> JSONL deltas rather than syncing live SQLite files over Dropbox/OneDrive.</li>
-      </ol>
-    </section>
-  
-    <section class="mt-8 rounded-2xl border border-cyan-500/30 bg-slate-900/80 p-6">
-      <h2 class="text-lg font-bold text-white">8. v2.10.0 Quick MCP Commands</h2>
-      <p class="mt-2 text-sm text-slate-300">Once connected, your AI can organize your archive and export verbatim prompts directly over the 12-tool MCP:</p>
-      <ul class="mt-3 space-y-2 text-xs text-slate-300 font-mono">
-        <li><strong class="text-cyan-300">Summarize &amp; tag delta queue:</strong> canvases(mode="queue_unsummarized", kind="canvases") &rarr; canvases(mode="save_annotation", items=[...])</li>
-        <li><strong class="text-cyan-300">Export verbatim asks + counts:</strong> get_chat(mode="export_prompts", query="...", match_messages_only=True, clean=False, dedupe_repeated=False)</li>
-        <li><strong class="text-cyan-300">Safe ZIP upload:</strong> canvases(mode="upload_zip", filename="bundle.zip", zip_b64="...", project_name="My Project")</li>
-      </ul>
+    <!-- 8. Troubleshooting & FAQ -->
+    <section id="troubleshooting" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <h2 class="text-xl font-bold text-white">8. Troubleshooting &amp; FAQ</h2>
+      <div class="grid gap-3 md:grid-cols-2 text-sm">
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">Extension shows an old version or doesn&rsquo;t attach</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Open <code class="text-cyan-200">chrome://extensions</code>, click <strong>Reload (&#x21bb;)</strong> on Chat Context, and hard-refresh (<code class="text-slate-200">Ctrl+Shift+R</code> / <code class="text-slate-200">Cmd+Shift+R</code>) your Gemini, Claude, ChatGPT, or NotebookLM tab.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">Port 8767 is already in use</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Close any other running Control Panel or <code class="text-slate-200">ctx.server</code> instance, or change <code class="text-slate-200">"port"</code> in <code class="text-slate-200">config.json</code> and update your tunnel command to match.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">AI client doesn&rsquo;t see newly added tools</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Restart your AI desktop client (Claude Desktop, Cursor, etc.) so it re-fetches <code class="text-slate-200">tools/list</code> from Chat Context. For remote web AIs, toggle or refresh the MCP connector.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">Database locked errors</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Make sure only one <code class="text-slate-200">ctx.server</code> process is running against your <code class="text-slate-200">data/</code> folder, and avoid syncing live <code class="text-slate-200">.sqlite</code> files directly with cloud drive apps.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">Does secret scanning run automatically?</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Yes. Built-in secret detection blocks common API keys, private tokens, and credentials from being saved into your memory bank.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="font-semibold text-white">Run built-in environment diagnostics</h3>
+          <p class="mt-1 text-xs sm:text-sm text-slate-400">Check Python version, SQLite FTS5, embeddings, and port availability any time with:</p>
+          <pre class="mt-2">python -m ctx.env_doctor</pre>
+        </div>
+      </div>
     </section>
 
-  
-    <section class="mt-10 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-      <h2 class="text-xl font-bold text-white">Importing Past Exports (Google Takeout · Claude · ChatGPT)</h2>
-      <p class="mt-2 text-sm text-slate-300">Open <strong>Dashboard &rarr; Setup &amp; Tools &rarr; Import AI Exports</strong>. Drop any mix of Google Takeout <code>.zip</code>/<code>MyActivity.html</code>/<code>MyActivity.json</code>, ChatGPT <code>conversations.json</code>/<code>.zip</code>, Claude exports, and <code>.md</code>/<code>.txt</code> files into a single folder (or pick one file) using <strong>Pick Folder</strong>, <strong>Pick File</strong>, or browser <strong>Upload Files / Upload Folder</strong> (no extra Python packages required).</p>
+    <!-- Support / Community Callout -->
+    <section class="rounded-2xl border border-rose-500/25 bg-gradient-to-r from-rose-950/25 via-slate-900/80 to-indigo-950/25 p-6">
+      <div class="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+        <div>
+          <h2 class="text-base sm:text-lg font-bold text-white">Enjoying Chat Context?</h2>
+          <p class="mt-1 text-xs sm:text-sm text-slate-300">Chat Context is free and open source. If it saves you time across Gemini, Claude, and ChatGPT, you can help support ongoing development on Ko-fi.</p>
+        </div>
+        <a href="https://ko-fi.com/alisru" target="_blank" rel="noopener" class="shrink-0 inline-flex items-center gap-2 rounded-xl border border-rose-400/50 bg-rose-500/15 px-4 py-2.5 text-xs sm:text-sm font-semibold text-rose-100 transition hover:bg-rose-500/25 hover:text-white">&#x2615; Support on Ko-fi</a>
+      </div>
     </section>
 
-    <section class="mt-6 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-      <h2 class="text-xl font-bold text-white">Sharing Canvases Safely with Read-Only Public Share Keys</h2>
-      <p class="mt-2 text-sm text-slate-300">In <strong>Dashboard &rarr; Setup &amp; Tools &rarr; Read-Only Public Share Keys</strong>, create a <code>ctx_ro_...</code> key scoped to specific Canvas IDs (or all Canvases). Chat Context auto-detects your active ngrok/tunnel URL and gives you one-click links for:</p>
-      <ul class="mt-3 list-disc pl-5 text-sm text-slate-300 space-y-1">
-        <li><strong>Read-Only MCP</strong> (<code>/mcp/readonly?token=ctx_ro_...</code>): Guests' AI clients only see <code>list_canvases</code> and <code>get_canvas</code>; all write, edit, and upload tools are blocked with JSON-RPC <code>-32003</code>.</li>
-        <li><strong>Public REST API</strong> (<code>/api/public/canvases?token=ctx_ro_...</code>): Read-only JSON with local disk paths stripped.</li>
-        <li><strong>Read-Only Web Viewer</strong> (<code>/public?token=ctx_ro_...</code>): Clean browser viewer for friends or collaborators, revocable in one click.</li>
-      </ul>
-    </section>
+    <footer class="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800/80 pt-6 text-xs text-slate-400">
+      <a href="../index.html" class="font-semibold text-cyan-300 hover:text-cyan-200">&larr; Back to Chat Context Overview</a>
+      <div class="flex flex-wrap items-center gap-5">
+        <a href="https://github.com/alisru/chat-context" target="_blank" rel="noopener" class="hover:text-cyan-300">GitHub</a>
+        <a href="https://github.com/alisru/chat-context/releases" target="_blank" rel="noopener" class="hover:text-cyan-300">Releases</a>
+        <a href="https://github.com/alisru/chat-context/archive/refs/heads/main.zip" class="hover:text-cyan-300">Download ZIP</a>
+        <a href="https://ko-fi.com/alisru" target="_blank" rel="noopener" class="text-rose-300 hover:text-rose-200">Support on Ko-fi</a>
+      </div>
+    </footer>
   </main>
 </body>
 </html>
