@@ -1402,7 +1402,7 @@ CORE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
                 "recursive": {"type": "boolean", "default": False, "description": "Optional recursive traversal for mode='list_files'"},
                 "old_text": {"type": "string", "default": "", "description": "Exact unique text to replace for mode='patch_file'"},
                 "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
@@ -1412,6 +1412,7 @@ CORE_TOOLS = [
                 "patches": {"type": "array", "description": "Optional all-or-nothing multi-file batch edits (mode='patch_file'): [{path, edits?|old_text?, new_text?, expected_sha256?}]", "items": {"type": "object"}},
                 "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
                 "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob for mode='run_tests'"},
+                "lines": {"type": "integer", "default": 100, "description": "Tail line count for mode='read_logs' (1-500, always secret-masked)"},
                 "content": {"type": "string", "default": "", "description": "Full HTML/Markdown/code content for mode='save'"},
                 "artifact_type": {"type": "string", "enum": ["", "html", "markdown", "code", "text"], "default": "", "description": "Optional type for mode='save' (auto-detected if omitted)"},
                 "node_id": {"type": "string", "default": "", "description": "Node ID for get_node/patch_node"},
@@ -1697,6 +1698,8 @@ def _call_tool(name: str, args: dict):
             name = "run_local_tests"
         elif _mode == "restart_server":
             name = "request_server_restart"
+        elif _mode == "read_logs":
+            name = "read_console_logs"
         elif _mode == "outline":
             name = "get_canvas_outline"
         elif _mode == "get_node":
@@ -2412,6 +2415,10 @@ def _call_tool(name: str, args: dict):
         if name == "request_server_restart":
             from .self_dev import request_server_restart
             return request_server_restart(reason=str(args.get("reason") or ""))
+
+        if name == "read_console_logs":
+            from .self_dev import read_console_logs
+            return read_console_logs(lines=args.get("lines", 100))
 
         if name == "git" or name in (
             "git_info", "git_repo_info", "git_status", "git_diff", "git_log",
@@ -4213,8 +4220,8 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
     if tname in _TIER_CHAT_TOOLS:
         return True, ""
 
-    # Explicitly block server restart & test runner on all scoped tiers
-    if tname in ("request_server_restart", "run_local_tests"):
+    # Explicitly block server restart, test runner & console log inspection on all scoped tiers
+    if tname in ("request_server_restart", "run_local_tests", "read_console_logs"):
         return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
 
     # Unified canvases tool: strictly enforce mode allowlist
