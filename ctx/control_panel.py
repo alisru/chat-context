@@ -906,6 +906,67 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     make_btn(rhead, "Clear Logs", clear_logs).pack(side="right")
 
+    update_lbl = tk.Label(rhead, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8))
+    update_lbl.pack(side="right", padx=(6, 8))
+
+    def _set_update_ui(text: str, fg_color: str = MUTED, can_update: bool = False) -> None:
+        def _apply() -> None:
+            update_lbl.configure(text=text, fg=fg_color)
+            update_btn.configure(state="normal" if can_update else "disabled")
+        root.after(0, _apply)
+
+    def do_check_update(silent: bool = False) -> None:
+        from .self_dev import check_git_update
+        if not silent:
+            _set_update_ui("Checking updates...", MUTED, False)
+        res = check_git_update(ctrl.root_dir)
+        if not res.get("ok"):
+            if not silent:
+                err = str(res.get("error") or "Update check failed")
+                log_q.put(f"[update] {err}")
+                _set_update_ui("Update check failed", RED, False)
+            return
+        behind = int(res.get("behind") or 0)
+        dirty = bool(res.get("dirty"))
+        warn = str(res.get("fetch_warning") or "")
+        if behind > 0:
+            note = f"Update available ({behind} behind)" + (" — dirty tree" if dirty else "")
+            _set_update_ui(note, AMBER, not dirty)
+            log_q.put(f"[update] {note} on {res.get('branch')} ({res.get('upstream')}).")
+        else:
+            if not silent:
+                msg = "Up to date" if not warn else "Check incomplete (offline?)"
+                _set_update_ui(msg, GREEN if not warn else MUTED, False)
+                log_q.put(f"[update] {msg}" + (f": {warn}" if warn else f" ({res.get('branch')})"))
+            elif warn:
+                _set_update_ui("", MUTED, False)
+
+    def do_apply_update() -> None:
+        from .self_dev import apply_git_update
+        _set_update_ui("Updating...", CYAN, False)
+        res = apply_git_update(ctrl.root_dir)
+        if not res.get("ok"):
+            err = str(res.get("error") or "Update failed")
+            log_q.put(f"[update] Failed: {err}")
+            _set_update_ui("Update failed", RED, False)
+            return
+        if not res.get("updated"):
+            log_q.put("[update] Already up to date.")
+            _set_update_ui("Up to date", GREEN, False)
+            return
+        msg = f"Updated {res.get('prev_head')} -> {res.get('new_head')}"
+        if res.get("requirements_changed"):
+            msg += " (requirements.txt changed — run pip install -r requirements.txt)"
+        log_q.put(f"[update] {msg}. Restarting server...")
+        _set_update_ui(f"Updated to {res.get('new_head')}", GREEN, False)
+        ctrl.restart_server()
+
+    update_btn = make_btn(rhead, "Update", lambda: run_bg(do_apply_update), bg="#064e3b", fg="#6ee7b7")
+    update_btn.configure(state="disabled")
+    update_btn.pack(side="right", padx=(0, 4))
+    make_btn(rhead, "Check Update", lambda: run_bg(lambda: do_check_update(silent=False))).pack(side="right", padx=(0, 4))
+    run_bg(lambda: do_check_update(silent=True))
+
     # Background status poller thread (keeps tkinter UI 100% responsive)
     status_q: queue.Queue[dict[str, Any]] = queue.Queue()
     stop_event = threading.Event()
