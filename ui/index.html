@@ -3664,20 +3664,36 @@ load().then(() => {
 
         (d.source_folders || []).forEach((sf) => {
           const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
           rmBtn.textContent = '✕';
           rmBtn.title = 'Remove folder';
+          rmBtn.dataset.folderPath = sf.path || '';
           rmBtn.style.cssText = 'flex-shrink:0;background:#450a0a;color:#fecaca;border:1px solid #7f1d1d;border-radius:4px;padding:1px 6px;cursor:pointer;font-size:10px;';
-          rmBtn.onclick = async () => {
+          rmBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const targetPath = rmBtn.dataset.folderPath || '';
+            const statusOut = document.getElementById('import-canvases-out');
+            if (!targetPath) {
+              if (statusOut) statusOut.textContent = 'Remove folder failed: missing folder path.';
+              return;
+            }
             rmBtn.disabled = true;
             try {
-              await post('/api/setup/folders', { action: 'remove', path: sf.path });
+              const resp = await post('/api/setup/folders', { action: 'remove', path: targetPath });
+              const data = await resp.json().catch(() => ({}));
+              if (!data || data.ok === false) {
+                const msg = (data && data.error) ? data.error : 'folder was not removed';
+                if (statusOut) statusOut.textContent = `Remove folder failed: ${msg}`;
+                return;
+              }
+              if (statusOut) statusOut.textContent = `Removed source folder: ${targetPath}`;
               await refreshSetupStatus();
             } catch (e) {
-              alert('Remove folder failed: ' + (e?.message || e));
+              if (statusOut) statusOut.textContent = 'Remove folder failed: ' + (e?.message || e);
             } finally {
               if (rmBtn.isConnected) rmBtn.disabled = false;
             }
-          };
+          });
 
           const row = mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', rmBtn);
           const g = gitInfoMap[sf.path] || gitInfoMap[sf.resolved];
