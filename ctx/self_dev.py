@@ -486,8 +486,10 @@ def _resolve_writable_file(path_str: str, cfg: dict[str, Any], root_dir: Path) -
             rel = resolved.relative_to(ar)
             matched_root = ar
             for part in rel.parts:
-                if part in _FORBIDDEN_PARTS:
+                if part.lower() in _FORBIDDEN_PARTS:
                     return None, None, f"Refusing to modify protected path segment: {part}"
+            if resolved.name.lower() in _FORBIDDEN_FILENAMES:
+                return None, None, f"Refusing to modify protected config/secret file: {resolved.name}"
             break
         except ValueError:
             continue

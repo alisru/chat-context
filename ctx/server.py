@@ -183,10 +183,30 @@ async def _remote_auth_guard(request, call_next):
 
     c_ok = bool(c_tok) and secrets.compare_digest(c_tok, API_TOKEN)
     bearer_admin_ok = bool(bearer_tok) and secrets.compare_digest(bearer_tok, API_TOKEN)
-    q_admin_ok = bool(q_tok) and secrets.compare_digest(q_tok, API_TOKEN)
+    # Restrict admin ?token= to /mcp* (kept for MCP connector compatibility);
+    # /public, /app/*, and /api/app/* only accept ctx_ro_... share keys via query param.
+    q_admin_ok = bool(q_tok) and is_mcp_path and secrets.compare_digest(q_tok, API_TOKEN)
 
     request.state.auth_role = "admin" if (is_local or c_ok or bearer_admin_ok or q_admin_ok) else "anonymous"
     request.state.share_key = None
+
+    # CSRF defense-in-depth for cookie-authenticated state-changing requests (not Bearer/extension).
+    if (
+        c_ok
+        and not bearer_admin_ok
+        and not q_admin_ok
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and not is_unlock_post
+    ):
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        host_hdr = (request.headers.get("host") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return Response(status_code=403, content="Forbidden: cross-site cookie request blocked")
+        if origin_hdr and host_hdr:
+            origin_host = urllib.parse.urlparse(origin_hdr).netloc.lower()
+            if origin_host and origin_host != host_hdr:
+                return Response(status_code=403, content="Forbidden: origin mismatch on cookie-authenticated request")
 
     # Check if a read-only share key (ctx_ro_...) was presented via Bearer or ?token=
     candidate_ro_tok = bearer_tok if bearer_tok.startswith("ctx_ro_") else (q_tok if q_tok.startswith("ctx_ro_") else "")
