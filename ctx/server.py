@@ -305,8 +305,8 @@ app.add_middleware(
     ],
     allow_origin_regex=r"^(chrome-extension://[a-z0-9]+|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com)|http://(127\.0\.0\.1|localhost)(:\d+)?)$",
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "Mcp-Session-Id", "Last-Event-Id"],
 )
 UI = ROOT / "ui"
 
