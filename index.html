@@ -244,28 +244,76 @@
               <td class="px-4 py-3.5 text-emerald-300">Local Markdown vault you own</td>
             </tr>
             <tr>
-              <td class="px-4 py-3.5 font-semibold text-white">Live HTML / Markdown Canvases</td>
-              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Captures, hosts live locally &amp; supports surgical node patching</td>
+              <td class="px-4 py-3.5 font-semibold text-white">Hierarchical Grep &amp; Span Zoom</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium"><code class="font-mono-code text-cyan-200">word</code>/<code class="font-mono-code text-cyan-200">sentence</code>/<code class="font-mono-code text-cyan-200">block</code>/<code class="font-mono-code text-cyan-200">turn</code> zoom across both chats &amp; local files</td>
+              <td class="px-4 py-3.5 text-slate-400">Basic chat search only</td>
+              <td class="px-4 py-3.5 text-slate-400">Semantic Q&amp;A over uploaded sources</td>
+              <td class="px-4 py-3.5 text-slate-400">Vector / fact lookup only</td>
+              <td class="px-4 py-3.5 text-slate-300">Vault grep via core/plugins (no AI turn zoom)</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Token-Budgeted Context Packs &amp; Handoffs</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Packs &amp; cross-AI handoffs to switch Gemini, ChatGPT &amp; Claude mid-project</td>
+              <td class="px-4 py-3.5 text-slate-400">Locked inside one vendor&rsquo;s thread</td>
+              <td class="px-4 py-3.5 text-slate-400">Manual copy/export out of notebook</td>
+              <td class="px-4 py-3.5 text-slate-300">Individual retrieved memory snippets</td>
+              <td class="px-4 py-3.5 text-slate-400">Manual copy or community AI plugins</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Live Canvas Hosting &amp; Surgical Patching</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Captures, hosts live HTML/MD locally &amp; patches individual sections by ID</td>
               <td class="px-4 py-3.5 text-slate-400">Trapped inside individual chats</td>
               <td class="px-4 py-3.5 text-slate-400">Study notes &amp; audio overviews</td>
               <td class="px-4 py-3.5 text-slate-400">Memory facts only; no Canvas hosting</td>
               <td class="px-4 py-3.5 text-slate-400">Static Markdown notes &amp; previews</td>
             </tr>
             <tr>
-              <td class="px-4 py-3.5 font-semibold text-white">Scoped MCP Permissions</td>
-              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Per-URL scoped endpoints (chats, canvases, files, git, readonly)</td>
+              <td class="px-4 py-3.5 font-semibold text-white">Per-URL Scoped MCP Permission Tiers</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium break-words"><code class="font-mono-code text-cyan-200">/mcp</code>, <code class="font-mono-code text-cyan-200">/mcp/readonly</code>, <code class="font-mono-code text-cyan-200">/mcp/chats</code>, <code class="font-mono-code text-cyan-200">/mcp/canvases</code>, <code class="font-mono-code text-cyan-200">/mcp/files</code>, <code class="font-mono-code text-cyan-200">/mcp/git</code></td>
               <td class="px-4 py-3.5 text-slate-400">No external MCP server</td>
               <td class="px-4 py-3.5 text-slate-400">No external MCP server</td>
               <td class="px-4 py-3.5 text-slate-400">Single memory API / MCP scope</td>
-              <td class="px-4 py-3.5 text-slate-400">Via community plugins</td>
+              <td class="px-4 py-3.5 text-slate-400">Via community MCP plugins</td>
             </tr>
             <tr>
-              <td class="px-4 py-3.5 font-semibold text-white">Read-Only Share Links &amp; Tunnels</td>
-              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Revocable <code class="font-mono-code text-cyan-200">ctx_ro_</code> keys, web viewer &amp; tunnel helpers</td>
+              <td class="px-4 py-3.5 font-semibold text-white">Guarded Local Git Controls</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Checkpoints, diffs, branches, merges &amp; safe non-force push</td>
+              <td class="px-4 py-3.5 text-slate-400">No Git integration</td>
+              <td class="px-4 py-3.5 text-slate-400">No Git integration</td>
+              <td class="px-4 py-3.5 text-slate-400">No Git integration</td>
+              <td class="px-4 py-3.5 text-slate-300">Partial via community Obsidian Git plugin</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Expiring Read-Only Share Keys</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Canvas-specific revocable/expiring <code class="font-mono-code text-cyan-200">ctx_ro_</code> keys &amp; tunnels (archive stays private)</td>
               <td class="px-4 py-3.5 text-slate-400">Static chat share links only</td>
               <td class="px-4 py-3.5 text-slate-300">Built-in notebook sharing</td>
               <td class="px-4 py-3.5 text-slate-400">Developer API keys</td>
               <td class="px-4 py-3.5 text-slate-300">Paid Obsidian Publish</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Offline Bulk Imports</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Google Takeout, ChatGPT &amp; Claude exports into one normalized local DB</td>
+              <td class="px-4 py-3.5 text-slate-400">No cross-vendor bulk import</td>
+              <td class="px-4 py-3.5 text-slate-400">Manual file uploads per notebook</td>
+              <td class="px-4 py-3.5 text-slate-400">Custom script / API ingestion</td>
+              <td class="px-4 py-3.5 text-slate-300">Community converter plugins (Markdown)</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Native Desktop Workspace &amp; Canvas Popups</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Desktop window, instant Canvas popups &amp; one-click local file reveal</td>
+              <td class="px-4 py-3.5 text-slate-400">Browser tabs &amp; standard chat apps</td>
+              <td class="px-4 py-3.5 text-slate-400">Web app only</td>
+              <td class="px-4 py-3.5 text-slate-400">API / web dashboard</td>
+              <td class="px-4 py-3.5 text-emerald-300">Native desktop app with file reveal</td>
+            </tr>
+            <tr>
+              <td class="px-4 py-3.5 font-semibold text-white">Local Self-Dev &amp; Test Loop</td>
+              <td class="px-4 py-3.5 bg-cyan-950/20 text-emerald-300 font-medium">Guarded file patching, new file creation, test runs &amp; supervised restarts</td>
+              <td class="px-4 py-3.5 text-slate-400">Not available</td>
+              <td class="px-4 py-3.5 text-slate-400">Not available</td>
+              <td class="px-4 py-3.5 text-slate-400">Memory layer only; no dev loop</td>
+              <td class="px-4 py-3.5 text-slate-400">Note editor; no guarded MCP dev/test loop</td>
             </tr>
             <tr>
               <td class="px-4 py-3.5 font-semibold text-white">Storage &amp; Search API Fees</td>
