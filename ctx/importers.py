@@ -778,6 +778,22 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 if ex_title == title and ex_fp == str(f) and decompress_text(ex_content) == db_content:
                     skipped += 1
                     continue
+            else:
+                # Deduplicate identical content imported from a different path/folder under the same title.
+                content_digest = _hl.sha1(content.encode("utf-8", errors="replace")).hexdigest()
+                same_title_rows = con.execute(
+                    "SELECT id, content FROM canvases WHERE lower(COALESCE(title, '')) = lower(?) AND COALESCE(workspace, 'default') = ?",
+                    (title, ws),
+                ).fetchall()
+                is_dup = False
+                for _sid, _sc in same_title_rows:
+                    _existing_text = decompress_text(_sc).strip()
+                    if _existing_text == content or _hl.sha1(_existing_text.encode("utf-8", errors="replace")).hexdigest() == content_digest:
+                        is_dup = True
+                        break
+                if is_dup:
+                    skipped += 1
+                    continue
 
             con.execute(
                 """INSERT INTO canvases(id, chat_id, title, content, type, file_path, workspace, updated)
