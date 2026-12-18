@@ -512,6 +512,7 @@ TOOLS = [
                 "start_line": {"type": "integer", "default": 0, "description": "1-based start line (if not using old_text)"},
                 "end_line": {"type": "integer", "default": 0, "description": "1-based inclusive end line (if not using old_text)"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional optimistic concurrency SHA-256 guard"},
+                "agent_id": {"type": "string", "default": "", "description": "Optional caller/agent identifier recorded in data/edit_ledger.jsonl"},
                 "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet"},
                 "edits": {
                     "type": "array",
@@ -1402,7 +1403,7 @@ CORE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
                 "recursive": {"type": "boolean", "default": False, "description": "Optional recursive traversal for mode='list_files'"},
                 "old_text": {"type": "string", "default": "", "description": "Exact unique text to replace for mode='patch_file'"},
                 "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
@@ -1413,6 +1414,7 @@ CORE_TOOLS = [
                 "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
                 "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob for mode='run_tests'"},
                 "lines": {"type": "integer", "default": 100, "description": "Tail line count for mode='read_logs' (1-500, always secret-masked)"},
+                "agent_id": {"type": "string", "default": "", "description": "Optional agent identifier for mode='patch_file' attribution or mode='read_ledger' filter"},
                 "content": {"type": "string", "default": "", "description": "Full HTML/Markdown/code content for mode='save'"},
                 "artifact_type": {"type": "string", "enum": ["", "html", "markdown", "code", "text"], "default": "", "description": "Optional type for mode='save' (auto-detected if omitted)"},
                 "node_id": {"type": "string", "default": "", "description": "Node ID for get_node/patch_node"},
@@ -1700,6 +1702,8 @@ def _call_tool(name: str, args: dict):
             name = "request_server_restart"
         elif _mode == "read_logs":
             name = "read_console_logs"
+        elif _mode == "read_ledger":
+            name = "read_edit_ledger"
         elif _mode == "outline":
             name = "get_canvas_outline"
         elif _mode == "get_node":
@@ -2394,6 +2398,7 @@ def _call_tool(name: str, args: dict):
                 return patch_local_files_batch(
                     patches=args.get("patches") or [],
                     reason=str(args.get("reason") or ""),
+                    agent_id=str(args.get("agent_id") or ""),
                 )
             from .self_dev import patch_local_file
             return patch_local_file(
@@ -2406,6 +2411,7 @@ def _call_tool(name: str, args: dict):
                 create_if_missing=bool(args.get("create_if_missing", False)),
                 edits=args.get("edits") if "edits" in args else None,
                 reason=str(args.get("reason") or ""),
+                agent_id=str(args.get("agent_id") or ""),
             )
 
         if name == "run_local_tests":
@@ -2419,6 +2425,14 @@ def _call_tool(name: str, args: dict):
         if name == "read_console_logs":
             from .self_dev import read_console_logs
             return read_console_logs(lines=args.get("lines", 100))
+
+        if name == "read_edit_ledger":
+            from .self_dev import read_edit_ledger
+            return read_edit_ledger(
+                limit=args.get("limit", 50),
+                path=(str(args.get("path") or "") or None),
+                agent_id=(str(args.get("agent_id") or "") or None),
+            )
 
         if name == "git" or name in (
             "git_info", "git_repo_info", "git_status", "git_diff", "git_log",
@@ -4147,6 +4161,7 @@ _TIER_FILE_MODES = _TIER_CANVAS_MODES | frozenset({
     "read_file",
     "grep_files",
     "patch_file",
+    "read_ledger",
 })
 
 _TIER_FILE_DIRECT_TOOLS = _TIER_CANVAS_DIRECT_TOOLS | frozenset({
