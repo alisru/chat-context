@@ -5313,6 +5313,7 @@
         if (panel.parentElement && panel.parentElement.closest('immersive-entry-chip, immersive-panel, immersive-editor')) {
           return;
         }
+        if (isGeminiPermissionCard(panel)) return;
 
         let title = getCanvasTitleFromElement(panel);
 
