@@ -246,9 +246,33 @@ class CanvasCloudSync:
             print(f"[canvas-sync] Retrying {len(paths)} cached/pending canvas upload(s)", flush=True)
             threading.Thread(target=self._run_sync, args=(titles, paths), daemon=True).start()
 
+    def _is_already_synced_locked(self, rel_path: str, content_hash: str) -> bool:
+        """Return True when content_hash is already synced to every enabled backend with no pending failure (caller holds _lock)."""
+        if not rel_path or not content_hash:
+            return False
+        git_enabled = bool(get_git_config().get("enabled", False))
+        gdrive_enabled = bool(get_gdrive_config().get("enabled", False))
+        if not git_enabled and not gdrive_enabled:
+            return False
+        if git_enabled and (
+            self._synced_hashes["git"].get(rel_path) != content_hash
+            or rel_path in self._failed_paths["git"]
+        ):
+            return False
+        if gdrive_enabled and (
+            self._synced_hashes["gdrive"].get(rel_path) != content_hash
+            or rel_path in self._failed_paths["gdrive"]
+        ):
+            return False
+        return True
+
     def add_change(self, canvas_title: str, rel_path: str = ""):
         """Register & locally cache a changed canvas without starting a debounced timer."""
         with self._lock:
+            if rel_path:
+                content_hash = self._hash_canvas_file(rel_path)
+                if content_hash and self._is_already_synced_locked(rel_path, content_hash):
+                    return
             self._changed_titles.add(canvas_title)
             if rel_path:
                 self._changed_paths.add(rel_path)
@@ -257,7 +281,13 @@ class CanvasCloudSync:
     def notify_change(self, canvas_title: str, rel_path: str = ""):
         """Caches working copy immediately and batches Git/Drive push (every 3m or 5+ dirty files)."""
         flush_now = False
+        titles: list[str] = []
+        paths: list[str] = []
         with self._lock:
+            if rel_path:
+                content_hash = self._hash_canvas_file(rel_path)
+                if content_hash and self._is_already_synced_locked(rel_path, content_hash):
+                    return
             self._changed_titles.add(canvas_title)
             if rel_path:
                 self._changed_paths.add(rel_path)
@@ -431,7 +461,25 @@ class CanvasCloudSync:
                             errors="replace",
                             timeout=15,
                         )
-                        has_changes = bool(status_res.stdout.strip())
+                        status_lines = [ln for ln in status_res.stdout.splitlines() if ln.strip()]
+                        has_changes = bool(status_lines)
+                        if has_changes and target_paths:
+                            only_meta_changes = all(
+                                ln[3:].strip().strip('"').lower().endswith(".meta.json")
+                                for ln in status_lines
+                                if len(ln) > 3
+                            )
+                            if only_meta_changes:
+                                with self._lock:
+                                    all_targets_synced = all(
+                                        self._synced_hashes["git"].get(rp) == self._hash_canvas_file(rp)
+                                        and rp not in self._failed_paths["git"]
+                                        for rp in target_paths
+                                    )
+                                if all_targets_synced:
+                                    print("[canvas-sync] Git: only unchanged .meta.json timestamps touched; skipping commit/push.", flush=True)
+                                    has_changes = False
+                                    git_ok = True
                         if has_changes:
                             _run_quiet(
                                 [git_bin, "add", git_add_target],
