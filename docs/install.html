@@ -24,22 +24,38 @@
     </div>
   </header>
 
-  <main class="mx-auto max-w-4xl space-y-6 px-4 py-10 sm:px-6">
+  <main class="mx-auto max-w-5xl space-y-6 px-4 py-10 sm:px-6">
     <div>
-      <p class="text-xs font-mono-code uppercase tracking-widest text-cyan-400">From Blank PC to Full Sync</p>
-      <h1 class="mt-1 text-3xl font-extrabold text-white sm:text-4xl">Step-by-Step Install, Tunnel &amp; Cloud Sync Guide</h1>
-      <p class="mt-2 text-sm text-slate-400">Everything needed on a fresh Windows, macOS, or Linux machine: Python, Chrome Extension, MCP tunnel URLs, 1-click Google Drive / GitHub sign-in, and moving an existing archive.</p>
+      <p class="text-xs font-mono-code uppercase tracking-widest text-cyan-400">From Blank PC to Full Cross-AI Memory</p>
+      <h1 class="mt-1 text-3xl font-extrabold text-white sm:text-4xl">Complete Install, Usage &amp; Features Guide</h1>
+      <p class="mt-2 max-w-3xl text-sm leading-relaxed text-slate-400">Everything you need to install, connect, and get the most out of Chat Context on Windows, macOS, or Linux: local server setup, browser extension, HTTPS tunnels, MCP connections, daily features, read-only sharing, local Git controls, cloud sync, and troubleshooting.</p>
       <div class="mt-4 flex flex-wrap gap-3">
-        <a href="https://github.com/alisru/chat-context" target="_blank" rel="noopener" class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-cyan-300 hover:border-cyan-400">View Repo on GitHub &rarr;</a>
-        <a href="https://github.com/alisru/chat-context/archive/refs/heads/main.zip" class="inline-flex items-center gap-2 rounded-lg bg-cyan-400 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300">Download ZIP (main.zip)</a>
+        <a href="https://github.com/alisru/chat-context" target="_blank" rel="noopener" class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-cyan-300 transition hover:border-cyan-400">View Repo on GitHub &rarr;</a>
+        <a href="https://github.com/alisru/chat-context/archive/refs/heads/main.zip" class="inline-flex items-center gap-2 rounded-lg bg-cyan-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-300">Download ZIP (main.zip)</a>
+        <a href="https://github.com/alisru/chat-context/releases" target="_blank" rel="noopener" class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:border-emerald-400">Releases</a>
+        <a href="https://ko-fi.com/alisru" target="_blank" rel="noopener" class="inline-flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:border-rose-400 hover:text-white">&#x2615; Support on Ko-fi</a>
       </div>
+      <nav aria-label="Guide sections" class="mt-5 flex flex-wrap gap-2 text-xs">
+        <a href="#install" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">1. Install</a>
+        <a href="#extension" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">2. Extension</a>
+        <a href="#tunnels" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">3. Tunnels</a>
+        <a href="#mcp" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">4. MCP Clients</a>
+        <a href="#features" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">5. Features &amp; Context Window</a>
+        <a href="#sharing-git" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">6. Sharing &amp; Git</a>
+        <a href="#sync-move" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">7. Cloud Sync &amp; Moving PCs</a>
+        <a href="#troubleshooting" class="rounded-full border border-slate-800 bg-slate-900/80 px-3 py-1 text-slate-300 hover:border-cyan-400 hover:text-cyan-200">8. Troubleshooting &amp; FAQ</a>
+      </nav>
     </div>
 
-    <!-- Step 1 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">1. Clone (or Unzip) &amp; Install Python Dependencies</h2>
-      <p class="mt-1 text-sm text-slate-300">Requires Python 3.10&ndash;3.13. On Windows, <code class="font-mono-code text-cyan-200">start_chat_context.bat</code> can auto-install Python 3.12 + VC++ Redistributable via <code class="font-mono-code text-slate-200">winget</code> and create <code class="font-mono-code text-slate-200">.venv</code> automatically.</p>
-      <pre class="mt-3"># Clone the repository
+    <!-- 1. Install & Launch -->
+    <section id="install" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <div>
+        <h2 class="text-xl font-bold text-white">1. Install &amp; Launch the Local Server</h2>
+        <p class="mt-1 text-sm text-slate-300">Requires Python 3.10&ndash;3.13 and a Chromium browser (Chrome, Edge, or Brave) for automatic capture. No Docker or paid API keys are needed. On Windows, <code class="text-cyan-200">start_chat_context.bat</code> can bootstrap Python 3.12 and the <code class="text-slate-200">.venv</code> environment automatically.</p>
+      </div>
+      <div>
+        <h3 class="text-sm font-semibold text-cyan-300">Option A &mdash; Clone with Git (Recommended for easy updates)</h3>
+        <pre class="mt-2"># Clone the repository
 git clone https://github.com/alisru/chat-context.git
 cd chat-context
 
@@ -50,52 +66,102 @@ pip install -r requirements.txt
 
 # macOS / Linux
 python3 -m venv .venv &amp;&amp; source .venv/bin/activate
-pip install -r requirements.txt
-
-# Update later
-git pull origin main</pre>
-    </section>
-
-    <!-- Step 2 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">2. Start the Local Server</h2>
-      <p class="mt-1 text-sm text-slate-300">Starts SQLite WAL (<code class="font-mono-code text-slate-200">data/chats.sqlite</code> + optional <code class="font-mono-code text-slate-200">data/scribe.sqlite</code>), the MCP endpoint, and the Dashboard on <code class="font-mono-code text-cyan-200">http://127.0.0.1:8767</code>, and auto-generates <code class="font-mono-code text-slate-200">data/api_token.txt</code> on first run (downloads the local ONNX embedding model once).</p>
-      <pre class="mt-3"># Windows (also auto-launches ngrok if installed)
+pip install -r requirements.txt</pre>
+      </div>
+      <div>
+        <h3 class="text-sm font-semibold text-cyan-300">Option B &mdash; Download ZIP (No Git required)</h3>
+        <p class="mt-1 text-sm text-slate-300">Download <a href="https://github.com/alisru/chat-context/archive/refs/heads/main.zip" class="text-cyan-300 underline hover:text-cyan-200">main.zip</a>, extract it to a permanent folder (for example <code class="text-slate-200">~/chat-context</code> or a dedicated tools folder), and run the setup step above.</p>
+      </div>
+      <div>
+        <h3 class="text-sm font-semibold text-cyan-300">Start the Server</h3>
+        <p class="mt-1 text-sm text-slate-300">Starts your local SQLite WAL database (<code class="text-slate-200">data/chats.sqlite</code> + optional <code class="text-slate-200">data/scribe.sqlite</code>), the MCP endpoint, and the Web Dashboard on <code class="text-cyan-200">http://127.0.0.1:8767</code>. On first launch, it auto-generates <code class="text-slate-200">data/api_token.txt</code> and downloads the local ONNX embedding model once for offline search.</p>
+        <pre class="mt-2"># Windows (workspace-first launcher; delegates to Control Panel and starts ngrok if configured)
 start_chat_context.bat
 
-# macOS / Linux / manual
-python3 -m ctx.server</pre>
+# macOS / Linux / manual foreground start
+python3 -m ctx.server
+
+# Update later without losing data/ or config.json
+git pull origin main</pre>
+      </div>
+      <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs sm:text-sm text-slate-300">
+        <strong class="text-white">Updating safely:</strong> Pull updates with <code class="text-cyan-200">git pull origin main</code> (or extract a newer release), restart the server, and click <strong>Reload (&#x21bb;)</strong> on the Chat Context card in <code class="text-cyan-200">chrome://extensions</code>. Database migrations run automatically on startup and preserve your existing chats and Canvases.
+      </div>
     </section>
 
-    <!-- Step 3 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">3. Load the Chrome Extension</h2>
-      <ol class="mt-2 list-decimal space-y-1 pl-5 text-sm text-slate-300">
-        <li>Open <code class="font-mono-code text-cyan-200">chrome://extensions</code> in Chrome, Edge, or Brave.</li>
+    <!-- 2. Chrome Extension -->
+    <section id="extension" class="card rounded-2xl p-6 scroll-mt-20">
+      <h2 class="text-xl font-bold text-white">2. Load the Chrome Extension</h2>
+      <p class="mt-1 text-sm text-slate-300">The extension captures conversations and Canvases silently in the background across Gemini (including Agent Mode), Claude, ChatGPT, and NotebookLM. Localhost (<code class="text-slate-200">127.0.0.1:8767</code>) needs no token.</p>
+      <ol class="mt-3 list-decimal space-y-1.5 pl-5 text-sm text-slate-300">
+        <li>Open <code class="text-cyan-200">chrome://extensions</code> in Chrome, Edge, or Brave.</li>
         <li>Enable <strong>Developer mode</strong> (top right).</li>
-        <li>Click <strong>Load unpacked</strong> and select <code class="font-mono-code text-cyan-200">extension/chrome_extension/</code>.</li>
-        <li>Refresh any already-open Gemini, Claude, ChatGPT, or NotebookLM tab so auto-capture &amp; the side drawer attach (localhost <code class="font-mono-code text-slate-200">127.0.0.1:8767</code> requires no token).</li>
+        <li>Click <strong>Load unpacked</strong> and select <code class="text-cyan-200">extension/chrome_extension/</code> inside your Chat Context folder.</li>
+        <li>Pin the <strong>Chat Context</strong> icon to your browser toolbar.</li>
+        <li>Refresh any already-open Gemini, Claude, ChatGPT, or NotebookLM tabs so auto-capture and the side drawer attach.</li>
       </ol>
+      <div class="mt-4 grid gap-3 sm:grid-cols-3 text-xs">
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+          <div class="font-semibold text-slate-200">Context (Gray)</div>
+          <p class="mt-1 text-slate-400">Extension is active and listening on the tab.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+          <div class="font-semibold text-amber-300">Syncing... (Yellow)</div>
+          <p class="mt-1 text-slate-400">Saving newly visible messages or Canvases locally.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+          <div class="font-semibold text-emerald-300">Synced (N) (Green)</div>
+          <p class="mt-1 text-slate-400">All turns captured safely with non-destructive merging.</p>
+        </div>
+      </div>
     </section>
 
-    <!-- Step 4 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">4. Suggested Tunnels (Get an HTTPS URL for Web AIs)</h2>
-      <p class="mt-1 text-sm text-slate-300">Web AIs (Gemini, Claude.ai, ChatGPT) require a public <code class="font-mono-code text-cyan-200">https://</code> URL forwarding port <code class="font-mono-code text-cyan-200">8767</code>. <strong>Any</strong> localhost tunneler works&mdash;the URL is the only thing that changes. Pick a static-URL option below:</p>
-      <pre class="mt-3"># ngrok (1 free static *.ngrok-free.app domain; 1 GB/mo, 20k reqs/mo)
+    <!-- 3. Tunnels -->
+    <section id="tunnels" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <div>
+        <h2 class="text-xl font-bold text-white">3. Remote HTTPS Tunnels (For Web AIs)</h2>
+        <p class="mt-1 text-sm text-slate-300">Local IDEs connect directly to <code class="text-cyan-200">http://127.0.0.1:8767</code> or stdio with no tunnel. Web AIs (Gemini, Claude.ai, ChatGPT) require a public <code class="text-cyan-200">https://</code> URL forwarding port <code class="text-cyan-200">8767</code>. Any localhost tunneler works &mdash; pick whichever fits your workflow:</p>
+      </div>
+      <pre># ngrok (1 free static *.ngrok-free.app domain; save your domain to data/ngrok_url.txt for auto-start)
 ngrok config add-authtoken &lt;YOUR_NGROK_AUTHTOKEN&gt;
-# Optional: save your static domain to data/ngrok_url.txt so start_chat_context.bat auto-starts it
 ngrok http 8767
 
-# Tailscale Funnel (free Personal plan, permanent *.ts.net URL, ports 443/8443/10000)
-tailscale funnel 8767
-
-# zrok (5 GB/day free, supports reserved permanent URLs)
+# zrok (generous free daily quota; supports reserved permanent URLs)
 zrok enable &lt;YOUR_ZROK_TOKEN&gt;
 zrok share public http://127.0.0.1:8767
 
-# Microsoft Dev Tunnels (5 GB/mo, persistent URL, MS/GitHub login)
-devtunnel host -p 8767 --allow-anonymous</pre>
+# Cloudflare Tunnel (quick ephemeral URL or named persistent tunnel)
+cloudflared tunnel --url http://127.0.0.1:8767
+
+# Tailscale Funnel (free Personal plan, permanent *.ts.net URL)
+tailscale funnel 8767
+
+# Microsoft Dev Tunnels (persistent URL, Microsoft or GitHub login)
+devtunnel host -p 8767 --allow-anonymous
+
+# Zero-install SSH options (temporary URLs)
+ssh -p 443 -R0:127.0.0.1:8767 a.pinggy.io
+ssh -R 80:127.0.0.1:8767 nokey@localhost.run</pre>
+      <div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/75">
+        <table class="w-full min-w-[620px] text-left text-xs">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-400">
+              <th class="px-3 py-2.5">Tunnel</th>
+              <th class="px-3 py-2.5">Built-In Helper</th>
+              <th class="px-3 py-2.5">Static URL</th>
+              <th class="px-3 py-2.5">Notes</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-800/70 text-slate-300">
+            <tr><td class="px-3 py-2 font-semibold text-white">ngrok (Free)</td><td class="px-3 py-2 text-emerald-300">Yes (.bat / Panel)</td><td class="px-3 py-2">1 free dev domain</td><td class="px-3 py-2 text-slate-400">Free monthly cap; browser interstitial</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">Tailscale Funnel</td><td class="px-3 py-2 text-emerald-300">Yes (CLI / Panel)</td><td class="px-3 py-2">Yes (*.ts.net)</td><td class="px-3 py-2 text-slate-400">Free Personal plan; ports 443/8443/10000</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">zrok</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">Yes (reserved)</td><td class="px-3 py-2 text-slate-400">Free daily quota; interstitial until card added</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">Cloudflare Tunnel</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">With your own domain</td><td class="px-3 py-2 text-slate-400">Quick <code class="text-slate-200">trycloudflare.com</code> URL changes on restart</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">MS Dev Tunnels</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">Yes</td><td class="px-3 py-2 text-slate-400">Requires Microsoft or GitHub login</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">Pinggy / localhost.run</td><td class="px-3 py-2 text-slate-400">Zero-install SSH</td><td class="px-3 py-2">Paid / Account</td><td class="px-3 py-2 text-slate-400">Best for quick testing (session time limits)</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <!-- Step 5 -->
