@@ -453,7 +453,32 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
 
     adapter = FractalV7PDXAdapter(tier="pdx74_simd", dim=384, use_c_simd=True)
     adapter.fit(vecs, chunk_ids, chat_ids, workspaces)
-    adapter.save_mmap(dest_dir)
+    tmp_dir = dest_dir.parent / f"{dest_dir.name}.tmp"
+    old_dir = dest_dir.parent / f"{dest_dir.name}.old"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    adapter.save_mmap(tmp_dir)
+    if dest_dir.exists():
+        try:
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+            dest_dir.rename(old_dir)
+            tmp_dir.rename(dest_dir)
+            shutil.rmtree(old_dir, ignore_errors=True)
+        except OSError:
+            # On Windows, live read-only mmap handles can prevent replacing the directory in place.
+            # Leave tmp_dir ready and clean up on next restart/rebuild instead of throwing Errno 22.
+            del vecs, chunk_ids, chat_ids, workspaces, adapter
+            gc.collect()
+            return {
+                "built": False,
+                "staged": True,
+                "vectors": int(write_pos),
+                "dir": str(tmp_dir),
+                "error": "Active mmap holds existing sidecar open; staged update in .tmp",
+            }
+    else:
+        tmp_dir.rename(dest_dir)
     max_cid = int(chunk_ids.max()) if write_pos > 0 else 0
     del vecs, chunk_ids, chat_ids, workspaces, adapter
     gc.collect()
