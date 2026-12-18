@@ -628,9 +628,19 @@ def harvest_from_payload(
             parsed = _skill_md_from_card(ctitle, ccontent, allow_placeholder=True)
             if parsed:
                 slug, raw_name, _desc, full_md = parsed
+                if slug in {"delete-draft", "discard-draft", "edit-draft", "send-email", "cancel", "copy-code"}:
+                    continue
                 dest_dir = lib_dir / slug
                 dest_md = dest_dir / "SKILL.md"
                 source_marker = dest_dir / ".source"
+                if dest_md.exists():
+                    try:
+                        existing_md = dest_md.read_text(encoding="utf-8", errors="replace").strip()
+                        if existing_md == full_md.strip():
+                            seen_slugs.add(slug)
+                            continue
+                    except OSError:
+                        pass
                 should_overwrite = overwrite
                 if not should_overwrite and dest_md.exists():
                     try:
