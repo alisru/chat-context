@@ -397,6 +397,7 @@ class TestHierarchicalSpanSlicer(unittest.TestCase):
 
 class TestAtomicBatchPatch(unittest.TestCase):
     def setUp(self):
+        import json
         self._tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self._tmp.name).resolve()
         (self.repo / "data").mkdir(parents=True, exist_ok=True)
