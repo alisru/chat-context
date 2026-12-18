@@ -3666,6 +3666,45 @@ load().then(() => {
         }
 
         (d.source_folders || []).forEach((sf) => {
+          const ctrlWrap = document.createElement('div');
+          ctrlWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;';
+
+          const rwBtn = document.createElement('button');
+          rwBtn.type = 'button';
+          const isWritable = Boolean(sf.writable);
+          rwBtn.dataset.folderPath = sf.path || '';
+          rwBtn.dataset.writable = isWritable ? '1' : '0';
+          rwBtn.textContent = isWritable ? 'Writable' : 'Read-Only';
+          rwBtn.title = isWritable
+            ? 'MCP/AI can create and edit files in this folder (click to switch to Read-Only)'
+            : 'Read-Only for MCP/AI (click to allow creating and editing files here)';
+          rwBtn.style.cssText = isWritable
+            ? 'flex-shrink:0;background:#451a03;color:#fde68a;border:1px solid #b45309;border-radius:4px;padding:1px 7px;cursor:pointer;font-size:10px;font-weight:600;'
+            : 'flex-shrink:0;background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:4px;padding:1px 7px;cursor:pointer;font-size:10px;';
+          rwBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const targetPath = rwBtn.dataset.folderPath || '';
+            const nextWritable = rwBtn.dataset.writable !== '1';
+            const statusOut = document.getElementById('import-canvases-out');
+            if (!targetPath) return;
+            rwBtn.disabled = true;
+            try {
+              const resp = await post('/api/setup/folders', { action: 'set_writable', path: targetPath, writable: nextWritable });
+              const data = await resp.json().catch(() => ({}));
+              if (!data || data.ok === false) {
+                const msg = (data && data.error) ? data.error : 'could not update folder permission';
+                if (statusOut) statusOut.textContent = `Update failed: ${msg}`;
+                return;
+              }
+              if (statusOut) statusOut.textContent = `Set ${targetPath} to ${data.writable ? 'Writable' : 'Read-Only'}`;
+              await refreshSetupStatus();
+            } catch (e) {
+              if (statusOut) statusOut.textContent = 'Update failed: ' + (e?.message || e);
+            } finally {
+              if (rwBtn.isConnected) rwBtn.disabled = false;
+            }
+          });
+
           const rmBtn = document.createElement('button');
           rmBtn.type = 'button';
           rmBtn.textContent = '✕';
@@ -3698,7 +3737,8 @@ load().then(() => {
             }
           });
 
-          const row = mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', rmBtn);
+          ctrlWrap.append(rwBtn, rmBtn);
+          const row = mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', ctrlWrap);
           const g = gitInfoMap[sf.path] || gitInfoMap[sf.resolved];
           if (g && g.is_repo) {
             const wrap = document.createElement('div');

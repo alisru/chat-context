@@ -5743,11 +5743,29 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
         if removed_count > 0:
             folders = kept
             cfg["allowed_folders"] = folders
+            writable_list = [str(x) for x in (cfg.get("writable_folders") or []) if str(x).strip()]
+            kept_writable: list[str] = []
+            for w in writable_list:
+                w_keys = {_norm_folder_key(w)}
+                try:
+                    w_keys.add(_norm_folder_key(str(Path(w).expanduser().resolve())))
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                if not (target_keys & w_keys):
+                    kept_writable.append(w)
+            if len(kept_writable) != len(writable_list):
+                cfg["writable_folders"] = kept_writable
             save_config(cfg)
+        writable_keys = {_norm_folder_key(w) for w in (cfg.get("writable_folders") or []) if str(w).strip()}
         out_folders = []
         for f in folders:
             p = Path(f).expanduser()
-            out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir()})
+            fk = {_norm_folder_key(f)}
+            try:
+                fk.add(_norm_folder_key(str(p.resolve())))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir(), "writable": bool(fk & writable_keys)})
         if removed_count == 0:
             return {
                 "ok": False,
@@ -5756,6 +5774,63 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
                 "source_folders": out_folders,
             }
         return {"ok": True, "removed": removed_count, "source_folders": out_folders}
+    elif action == "set_writable":
+        if not raw_path or "\x00" in raw_path:
+            raise HTTPException(400, "Folder path is required")
+        want_writable = bool((body or {}).get("writable", False))
+        target_keys = {_norm_folder_key(raw_path)}
+        try:
+            target_keys.add(_norm_folder_key(str(Path(raw_path).expanduser().resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        target_keys.discard("")
+        matched_entry = None
+        for f in folders:
+            f_keys = {_norm_folder_key(f)}
+            try:
+                f_keys.add(_norm_folder_key(str(Path(f).expanduser().resolve())))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if target_keys & f_keys:
+                matched_entry = f
+                break
+        if matched_entry is None:
+            return {"ok": False, "error": f"Folder must be added to Source Folders first: {raw_path}"}
+        writable_list = [str(x) for x in (cfg.get("writable_folders") or []) if str(x).strip()]
+        kept_writable: list[str] = []
+        for w in writable_list:
+            w_keys = {_norm_folder_key(w)}
+            try:
+                w_keys.add(_norm_folder_key(str(Path(w).expanduser().resolve())))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if not (target_keys & w_keys):
+                kept_writable.append(w)
+        if want_writable:
+            try:
+                resolved_entry = str(Path(matched_entry).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                resolved_entry = matched_entry
+            kept_writable.append(resolved_entry)
+        cfg["writable_folders"] = kept_writable
+        save_config(cfg)
+        writable_keys = {_norm_folder_key(w) for w in kept_writable}
+        out_folders = []
+        for f in folders:
+            p = Path(f).expanduser()
+            fk = {_norm_folder_key(f)}
+            try:
+                fk.add(_norm_folder_key(str(p.resolve())))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir(), "writable": bool(fk & writable_keys)})
+        return {
+            "ok": True,
+            "path": matched_entry,
+            "writable": want_writable,
+            "writable_folders": kept_writable,
+            "source_folders": out_folders,
+        }
     elif action == "scan":
         targets = list(folders)
         if not targets or (body or {}).get("include_default"):
