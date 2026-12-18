@@ -449,6 +449,28 @@ async def mcp_info(request: Request):
     }
 
 
+def _mcp_call_log_meta(payload: dict, request: Request) -> str:
+    """Return compact sanitized `tool= mode= agent=` metadata for tools/call logs (never logs bodies/secrets)."""
+    if not isinstance(payload, dict) or payload.get("method") != "tools/call":
+        return ""
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    def _clean(val: object) -> str:
+        s = re.sub(r"[^A-Za-z0-9._:/-]+", "-", str(val or "").strip()).strip("-")
+        return s[:48]
+    parts: list[str] = []
+    tname = _clean(params.get("name"))
+    if tname:
+        parts.append(f"tool={tname}")
+    tmode = _clean(args.get("mode"))
+    if tmode:
+        parts.append(f"mode={tmode}")
+    agent = _clean(args.get("agent_id") or request.headers.get("x-agent-id"))
+    if agent:
+        parts.append(f"agent={agent}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 @app.post("/mcp")
 def mcp_http(request: Request, payload: dict = Body(...)):
     """Streamable HTTP MCP JSON-RPC 2.0 endpoint so any local or tunneled AI client can connect."""
@@ -463,7 +485,8 @@ def mcp_http(request: Request, payload: dict = Body(...)):
         compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
         resp = handle_jsonrpc(payload, compact=compact)
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"[mcp] method={method} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+    meta = _mcp_call_log_meta(payload, request)
+    print(f"[mcp] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
     sid = request.headers.get("mcp-session-id") or "chat-context-session-1"
     if resp is None:
         return Response(status_code=202, headers={"Mcp-Session-Id": sid})
@@ -544,7 +567,8 @@ def _register_scoped_mcp_routes(tier: str):
         method = payload.get("method", "") if isinstance(payload, dict) else ""
         resp = handle_scoped_jsonrpc(payload, tier)
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"[mcp/{tier}] method={method} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+        meta = _mcp_call_log_meta(payload, request)
+        print(f"[mcp/{tier}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
         sid = request.headers.get("mcp-session-id") or f"chat-context-{tier}-1"
         if resp is None:
             return Response(status_code=202, headers={"Mcp-Session-Id": sid})
