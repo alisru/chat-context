@@ -3696,8 +3696,16 @@ load().then(() => {
                 if (statusOut) statusOut.textContent = `Update failed: ${msg}`;
                 return;
               }
-              if (statusOut) statusOut.textContent = `Set ${targetPath} to ${data.writable ? 'Writable' : 'Read-Only'}`;
-              await refreshSetupStatus();
+              const next = Boolean(data.writable);
+              rwBtn.dataset.writable = next ? '1' : '0';
+              rwBtn.textContent = next ? 'Writable' : 'Read-Only';
+              rwBtn.title = next
+                ? 'MCP/AI can create and edit files in this folder (click to switch to Read-Only)'
+                : 'Read-Only for MCP/AI (click to allow creating and editing files here)';
+              rwBtn.style.cssText = next
+                ? 'flex-shrink:0;background:#451a03;color:#fde68a;border:1px solid #b45309;border-radius:4px;padding:1px 7px;cursor:pointer;font-size:10px;font-weight:600;'
+                : 'flex-shrink:0;background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:4px;padding:1px 7px;cursor:pointer;font-size:10px;';
+              if (statusOut) statusOut.textContent = `Set ${targetPath} to ${next ? 'Writable' : 'Read-Only'}`;
             } catch (e) {
               if (statusOut) statusOut.textContent = 'Update failed: ' + (e?.message || e);
             } finally {
