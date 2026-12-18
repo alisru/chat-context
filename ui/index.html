@@ -3527,10 +3527,13 @@ load().then(() => {
     }
   });
 
+  let _setupStatusReqSeq = 0;
   async function refreshSetupStatus() {
+    const mySeq = ++_setupStatusReqSeq;
     try {
       const r = await api('/api/setup/status');
       const d = await r.json();
+      if (mySeq !== _setupStatusReqSeq) return;
       refreshSyncToolsStatus().catch(() => {});
       const titleEl = document.getElementById('setup-modal-title');
       if (titleEl && d.version) titleEl.textContent = `Chat Context v${d.version} — Setup & Tools`;
