@@ -1034,7 +1034,22 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     tray_state: dict[str, Any] = {"icon": None}
 
     def _restore_console() -> None:
-        root.after(0, lambda: (root.deiconify(), root.state("normal"), root.lift(), root.focus_force()))
+        def _bring() -> None:
+            root.deiconify()
+            root.state("normal")
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            root.lift()
+            root.focus_force()
+            root.after(150, lambda: _drop_topmost())
+        def _drop_topmost() -> None:
+            try:
+                root.attributes("-topmost", False)
+            except Exception:
+                pass
+        root.after(0, _bring)
 
     def _ensure_tray_icon() -> bool:
         if tray_state["icon"] is not None:
