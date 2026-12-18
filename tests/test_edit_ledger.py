@@ -83,6 +83,64 @@ class TestEditLedgerAndLocking(unittest.TestCase):
             ledger = self_dev.read_edit_ledger(limit=10, root_dir=root)
             self.assertEqual(ledger["count"], 0)
 
+    def test_staging_queue_fast_path_auto_stage_apply_and_drop(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, target = self._setup_repo(td)
+
+            # 1. Fast path: applies directly when idle and no pending staged edits
+            fast = self_dev.patch_local_file(
+                path=str(target),
+                old_text="GAMMA = 3",
+                new_text="GAMMA = 30",
+                agent_id="fast-agent",
+                root_dir=root,
+            )
+            self.assertTrue(fast["ok"])
+            self.assertNotEqual(fast.get("status"), "staged")
+            self.assertIn("GAMMA = 30", target.read_text(encoding="utf-8"))
+
+            # 2. Explicit stage=True parks first edit
+            s1 = self_dev.patch_local_file(
+                path=str(target),
+                old_text="ALPHA = 1",
+                new_text="ALPHA = 100",
+                agent_id="claude-staged",
+                stage=True,
+                root_dir=root,
+            )
+            self.assertTrue(s1["ok"])
+            self.assertEqual(s1["status"], "staged")
+            self.assertIn("ALPHA = 1", target.read_text(encoding="utf-8"))
+
+            # 3. Second edit to the same file auto-stages behind s1 instead of skipping ahead
+            s2 = self_dev.patch_local_file(
+                path=str(target),
+                old_text="BETA = 2",
+                new_text="BETA = 200",
+                agent_id="gemini-queued",
+                root_dir=root,
+            )
+            self.assertTrue(s2["ok"])
+            self.assertEqual(s2["status"], "staged")
+            self.assertEqual(len(s2["pending_for_file"]), 2)
+            self.assertIn("BETA = 2", target.read_text(encoding="utf-8"))
+
+            # 4. list_staged_edits shows both pending edits
+            listed = self_dev.list_staged_edits(path=str(target), root_dir=root)
+            self.assertEqual(listed["count"], 2)
+
+            # 5. apply_staged_edit applies s1 and records original agent_id in edit_ledger.jsonl
+            applied = self_dev.apply_staged_edit(staged_id=s1["staged_id"], root_dir=root)
+            self.assertTrue(applied["ok"])
+            self.assertIn("ALPHA = 100", target.read_text(encoding="utf-8"))
+            ledger = self_dev.read_edit_ledger(limit=5, path=str(target), root_dir=root)
+            self.assertEqual(ledger["entries"][0]["agent_id"], "claude-staged")
+
+            # 6. drop_staged_edit removes s2 cleanly
+            dropped = self_dev.drop_staged_edit(staged_id=s2["staged_id"], root_dir=root)
+            self.assertTrue(dropped["ok"])
+            self.assertEqual(self_dev.list_staged_edits(path=str(target), root_dir=root)["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
