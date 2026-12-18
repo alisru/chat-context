@@ -893,7 +893,22 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                         root.after(0, root.destroy)
                         return
                     elif act_name == "show_console":
-                        root.after(0, lambda: (root.deiconify(), root.state("normal"), root.lift(), root.focus_force()))
+                        def _show_front() -> None:
+                            root.deiconify()
+                            root.state("normal")
+                            try:
+                                root.attributes("-topmost", True)
+                            except Exception:
+                                pass
+                            root.lift()
+                            root.focus_force()
+                            root.after(150, lambda: _clear_topmost())
+                        def _clear_topmost() -> None:
+                            try:
+                                root.attributes("-topmost", False)
+                            except Exception:
+                                pass
+                        root.after(0, _show_front)
                 except Exception as e:
                     log_q.put(f"[supervisor] Command error: {e}")
 
