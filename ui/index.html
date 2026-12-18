@@ -612,10 +612,11 @@ function renderDashboardMarkdownSafeHtml(md) {
     let out = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, href) => {
       const idx = linkTokens.length;
       const formattedLbl = formatInlineBasic(lbl);
+      const safeHref = /^https?:\/\//i.test(href) ? escapeDashboardHtml(href.replace(/&amp;/g, '&')) : '#';
       linkTokens.push(
         sameTab
-          ? `<a href="${href}" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
-          : `<a href="${href}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
+          ? `<a href="${safeHref}" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
+          : `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
       );
       return `\u0000LINK_${idx}\u0000`;
     });
