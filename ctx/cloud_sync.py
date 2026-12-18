@@ -594,7 +594,7 @@ class CanvasCloudSync:
                         canvases_root = CANVASES_DIR.resolve()
                         staging_root = GDOCS_STAGING_DIR.resolve()
                         files_to_sync = []
-                        max_gdrive_kb = float(gdrive_cfg.get("max_file_kb", 512) or 512)
+                        max_gdrive_kb = float(gdrive_cfg.get("max_file_kb", 2048) or 2048)
                         max_gdrive_bytes = int(max(32.0, max_gdrive_kb) * 1024)
                         state_changed = False
                         for rel_p in target_paths:
@@ -664,7 +664,7 @@ class CanvasCloudSync:
                                     text=True,
                                     encoding="utf-8",
                                     errors="replace",
-                                    timeout=20,
+                                    timeout=60,
                                 )
                                 if p_res.returncode != 0:
                                     print(f"[canvas-sync] Pandoc failed for {md_file.name} (rc={p_res.returncode}): {p_res.stderr.strip()}", flush=True)
