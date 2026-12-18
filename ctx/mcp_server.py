@@ -1408,6 +1408,8 @@ CORE_TOOLS = [
                 "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional SHA-256 guard for mode='patch_file'"},
                 "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet (mode='patch_file')"},
+                "edits": {"type": "array", "description": "Optional multi-hunk atomic edits for a single file (mode='patch_file'): [{old_text, new_text, mode?}]", "items": {"type": "object"}},
+                "patches": {"type": "array", "description": "Optional all-or-nothing multi-file batch edits (mode='patch_file'): [{path, edits?|old_text?, new_text?, expected_sha256?}]", "items": {"type": "object"}},
                 "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
                 "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob for mode='run_tests'"},
                 "content": {"type": "string", "default": "", "description": "Full HTML/Markdown/code content for mode='save'"},
