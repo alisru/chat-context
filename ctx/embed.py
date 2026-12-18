@@ -4,6 +4,7 @@ import gc
 import hashlib
 import inspect
 import os
+from pathlib import Path
 import threading
 import time
 import numpy as np
@@ -18,6 +19,7 @@ from .storage_codec import (
 
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
 RERANKER_MODEL_NAME = "BAAI/bge-reranker-base"
+MODELS_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "models"
 CHUNK_CHARS = 1500
 MODEL_IDLE_SECONDS = 30.0
 
@@ -92,7 +94,9 @@ def _is_cache_miss_error(exc: Exception) -> bool:
 
 
 def _init_fastembed_local_first(cls, model_name: str, **kwargs):
-    """Load a fastembed model from local cache first; only hit HF Hub on cache miss."""
+    """Load a fastembed model from persistent local cache first; only hit HF Hub on cache miss."""
+    MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    kwargs.setdefault("cache_dir", str(MODELS_CACHE_DIR))
     accepts_local_only = False
     try:
         sig = inspect.signature(cls.__init__)
