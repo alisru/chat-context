@@ -1692,6 +1692,152 @@ def _ahead_behind(repo: Path, branch: str = "") -> tuple[int, int, str]:
     return 0, 0, upstream
 
 
+def check_git_update(repo_root: str | Path | None = None, fetch_timeout: float = 15.0) -> dict[str, Any]:
+    """Safely fetch upstream and report whether fast-forward updates are available."""
+    base = Path(repo_root or ROOT_DIR).resolve()
+    if not shutil.which("git"):
+        return {"ok": False, "update_available": False, "error": "git executable not found on PATH"}
+    repo = _find_enclosing_git_repo(base)
+    if repo is None:
+        return {"ok": False, "update_available": False, "error": f"Not a git repository: {base}"}
+
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "update_available": False, "error": st_err}
+    dirty_count = len(files)
+    branch = _current_branch(repo)
+    if not branch or branch == "HEAD":
+        return {
+            "ok": True,
+            "update_available": False,
+            "behind": 0,
+            "ahead": 0,
+            "dirty": dirty_count > 0,
+            "dirty_count": dirty_count,
+            "branch": branch or "HEAD",
+            "upstream": "",
+            "fetch_warning": "Detached HEAD; no upstream branch tracked.",
+        }
+
+    _pre_ahead, _pre_behind, upstream = _ahead_behind(repo, branch)
+    fetch_warning = ""
+    if upstream:
+        parts = upstream.split("/", 1)
+        remote_name = parts[0]
+        remote_branch = parts[1] if len(parts) > 1 else branch
+        try:
+            fr = _run_git(repo, ["fetch", "--quiet", remote_name, remote_branch], timeout=fetch_timeout)
+            if fr.returncode != 0:
+                fetch_warning = (fr.stderr or fr.stdout or "git fetch failed").strip()[:240]
+        except subprocess.TimeoutExpired:
+            fetch_warning = f"git fetch timed out after {int(fetch_timeout)}s"
+        except Exception as exc:
+            fetch_warning = str(exc)[:240]
+
+    ahead, behind, upstream = _ahead_behind(repo, branch)
+    return {
+        "ok": True,
+        "update_available": behind > 0,
+        "behind": behind,
+        "ahead": ahead,
+        "dirty": dirty_count > 0,
+        "dirty_count": dirty_count,
+        "branch": branch,
+        "upstream": upstream,
+        **({"fetch_warning": fetch_warning} if fetch_warning else {}),
+    }
+
+
+def apply_git_update(
+    repo_root: str | Path | None = None,
+    *,
+    install_deps: bool = False,
+    pull_timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Safely fast-forward update via `git pull --ff-only` (refuses dirty tree or diverged history)."""
+    base = Path(repo_root or ROOT_DIR).resolve()
+    if not shutil.which("git"):
+        return {"ok": False, "updated": False, "error": "git executable not found on PATH"}
+    repo = _find_enclosing_git_repo(base)
+    if repo is None:
+        return {"ok": False, "updated": False, "error": f"Not a git repository: {base}"}
+
+    files, st_err = _parse_porcelain_status(repo)
+    if st_err:
+        return {"ok": False, "updated": False, "error": st_err}
+    if files:
+        return {
+            "ok": False,
+            "updated": False,
+            "dirty": True,
+            "dirty_count": len(files),
+            "error": f"Working tree has {len(files)} uncommitted change(s). Commit or stash before updating.",
+        }
+
+    branch = _current_branch(repo)
+    if not branch or branch == "HEAD":
+        return {"ok": False, "updated": False, "error": "Detached HEAD — checkout a branch before updating."}
+
+    _ahead, _behind, upstream = _ahead_behind(repo, branch)
+    if not upstream:
+        return {"ok": False, "updated": False, "error": f"Branch '{branch}' has no upstream tracking branch configured."}
+
+    head_before_r = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    prev_head = (head_before_r.stdout or "").strip() if head_before_r.returncode == 0 else ""
+
+    req_path = repo / "requirements.txt"
+    req_before = _sha256_text(req_path.read_text(encoding="utf-8", errors="replace")) if req_path.is_file() else ""
+
+    parts = upstream.split("/", 1)
+    remote_name = parts[0]
+    remote_branch = parts[1] if len(parts) > 1 else branch
+    try:
+        pr = _run_git(repo, ["pull", "--ff-only", remote_name, remote_branch], timeout=pull_timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "updated": False, "error": f"git pull --ff-only timed out after {int(pull_timeout)}s"}
+    except Exception as exc:
+        return {"ok": False, "updated": False, "error": f"git pull --ff-only failed: {exc}"}
+
+    if pr.returncode != 0:
+        err_msg = (pr.stderr or pr.stdout or "git pull --ff-only failed").strip()[:400]
+        return {"ok": False, "updated": False, "prev_head": prev_head, "error": err_msg}
+
+    head_after_r = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    new_head = (head_after_r.stdout or "").strip() if head_after_r.returncode == 0 else ""
+    req_after = _sha256_text(req_path.read_text(encoding="utf-8", errors="replace")) if req_path.is_file() else ""
+    req_changed = req_before != req_after
+
+    deps_installed = False
+    deps_error = ""
+    if install_deps and req_changed and req_path.is_file():
+        try:
+            pip_res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(req_path)],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=180,
+                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}),
+            )
+            deps_installed = pip_res.returncode == 0
+            if not deps_installed:
+                deps_error = (pip_res.stderr or pip_res.stdout or "pip install failed").strip()[:300]
+        except Exception as exc:
+            deps_error = str(exc)[:300]
+
+    return {
+        "ok": True,
+        "updated": bool(prev_head and new_head and prev_head != new_head),
+        "branch": branch,
+        "upstream": upstream,
+        "prev_head": prev_head,
+        "new_head": new_head,
+        "requirements_changed": req_changed,
+        **({"deps_installed": deps_installed} if install_deps and req_changed else {}),
+        **({"deps_error": deps_error} if deps_error else {}),
+    }
+
+
 def git_repo_info(path: str | Path | None = None) -> dict[str, Any]:
     """Return compact metadata for the enclosing git repository of `path`."""
     repo, err = _resolve_git_repo(path)
