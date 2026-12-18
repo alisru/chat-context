@@ -164,20 +164,35 @@ ssh -R 80:127.0.0.1:8767 nokey@localhost.run</pre>
       </div>
     </section>
 
-    <!-- Step 5 -->
-    <section class="card rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white">5. Paste Your URL into Gemini (or Other AI&rsquo;s MCP Settings)</h2>
-      <ol class="mt-2 list-decimal space-y-1 pl-5 text-sm text-slate-300">
-        <li>Copy your API token from <code class="font-mono-code text-slate-200">data/api_token.txt</code>.</li>
-        <li>In <strong>Gemini &rarr; Settings &rarr; Connected Apps &rarr; Connect to an MCP server</strong> (or Claude / ChatGPT), paste your URL:</li>
-      </ol>
-      <pre class="mt-3 text-emerald-300">https://&lt;your-tunnel-domain&gt;/mcp?token=&lt;YOUR_API_TOKEN&gt;
-# Example: https://purple-monkey-dishwasher/mcp?token=G4MY0UJU5710577H3G4M34M3
-
-# Local IDEs (Claude Desktop, Cursor, Windsurf, Claude Code, VS Code, Gemini CLI):
-# Click Dashboard -> Setup -> "Configure All MCP Clients" or run:
-python -m ctx.setup_mcp
-# Add --full for all 54 tools, or use http://127.0.0.1:8767/mcp</pre>
+    <!-- 4. MCP Client Connection -->
+    <section id="mcp" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+      <h2 class="text-xl font-bold text-white">4. Connect AI Clients (MCP Setup)</h2>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-semibold text-cyan-300">Local IDEs &amp; Desktop Clients</h3>
+          <p class="mt-1 text-xs text-slate-300">Auto-configure Claude Desktop, Cursor, Windsurf, VS Code, Claude Code, Gemini CLI, and more from <strong>Dashboard &rarr; Setup</strong> or by running:</p>
+          <pre class="mt-2">python -m ctx.setup_mcp</pre>
+          <p class="mt-2 text-xs text-slate-400">For manual stdio config, point <code class="text-slate-200">command</code> at your <code class="text-slate-200">.venv</code> Python executable with <code class="text-slate-200">["-m", "ctx.mcp_server"]</code>. Add <code class="text-slate-200">"--full"</code> to expose all individual tools instead of the compact 12-tool core.</p>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 class="text-sm font-semibold text-emerald-300">Web AIs (Gemini, Claude.ai, ChatGPT)</h3>
+          <p class="mt-1 text-xs text-slate-300">Copy your generated API token from <code class="text-slate-200">data/api_token.txt</code> and paste your tunneled MCP URL into your AI&rsquo;s <strong>Connected Apps / Custom MCP</strong> settings:</p>
+          <pre class="mt-2 text-emerald-300">https://&lt;your-tunnel-domain&gt;/mcp?token=&lt;YOUR_API_TOKEN&gt;</pre>
+          <p class="mt-2 text-xs text-slate-400">Never share your full-access token publicly. Use a read-only <code class="text-slate-200">ctx_ro_...</code> share key when granting guest access.</p>
+        </div>
+      </div>
+      <div>
+        <h3 class="text-sm font-semibold text-white">Scoped Permission Endpoints</h3>
+        <p class="mt-1 text-xs sm:text-sm text-slate-300">Give different AI clients only the access they need by picking a scoped endpoint path instead of <code class="text-slate-200">/mcp</code>:</p>
+        <div class="mt-2 grid gap-2 sm:grid-cols-3 text-xs">
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-cyan-300">/mcp</code><p class="mt-1 text-slate-400">Full personal workspace (compact core tools).</p></div>
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-emerald-300">/mcp/readonly</code><p class="mt-1 text-slate-400">Guest read-only access with <code class="text-slate-200">ctx_ro_...</code> keys.</p></div>
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-indigo-300">/mcp/chats</code><p class="mt-1 text-slate-400">Search, read, and continue conversations only.</p></div>
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-indigo-300">/mcp/canvases</code><p class="mt-1 text-slate-400">Browse, save, annotate, and patch Canvases.</p></div>
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-indigo-300">/mcp/files</code><p class="mt-1 text-slate-400">Browse configured local <code class="text-slate-200">allowed_folders</code>.</p></div>
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3"><code class="text-indigo-300">/mcp/git</code><p class="mt-1 text-slate-400">Safe local-only Git controls (no force push).</p></div>
+        </div>
+      </div>
     </section>
 
     <!-- 5. Features, Effectively Infinite Context Window & Usage -->
