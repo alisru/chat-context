@@ -614,6 +614,7 @@ def patch_local_file(
     end_line: int = 0,
     expected_sha256: str = "",
     create_if_missing: bool = False,
+    edits: list[dict[str, Any]] | None = None,
     reason: str = "",
     root_dir: Path | None = None,
 ) -> dict[str, Any]:
