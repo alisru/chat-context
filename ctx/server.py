@@ -5814,6 +5814,11 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
             kept_writable.append(resolved_entry)
         cfg["writable_folders"] = kept_writable
         save_config(cfg)
+        try:
+            from .self_dev import save_self_dev_config
+            save_self_dev_config({"writable_folders": kept_writable}, root_dir=ROOT)
+        except Exception:
+            pass
         writable_keys = {_norm_folder_key(w) for w in kept_writable}
         out_folders = []
         for f in folders:
