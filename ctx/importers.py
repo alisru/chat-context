@@ -1146,6 +1146,20 @@ def import_claude_export_json(json_path, con=None, workspace: str = "default") -
         tmp_zip.unlink(missing_ok=True)
 
 
+def _read_zip_member_capped(zf, member: str, max_bytes: int = 150 * 1024 * 1024) -> bytes:
+    """Read a ZIP member incrementally and abort if decompressed size exceeds max_bytes."""
+    buf = bytearray()
+    with zf.open(member, "r") as src:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"ZIP entry {member!r} exceeds max uncompressed limit ({max_bytes // (1024 * 1024)} MB)")
+    return bytes(buf)
+
+
 def import_takeout_zip(zip_path, con=None, semantic_split: bool = True) -> dict:
     """Import a Google Takeout .zip archive directly by scanning for Gemini MyActivity.html / MyActivity.json."""
     import tempfile
@@ -1175,9 +1189,13 @@ def import_takeout_zip(zip_path, con=None, semantic_split: bool = True) -> dict:
             with tempfile.TemporaryDirectory(prefix="ctx_takeout_") as td:
                 for member in target_names:
                     matched_members.append(member)
-                    ext = Path(member).suffix.lower()
-                    out_p = Path(td) / Path(member).name
-                    out_p.write_bytes(z.read(member))
+                    norm_member = member.replace("\\", "/")
+                    safe_base = Path(norm_member).name
+                    if not safe_base or safe_base in (".", ".."):
+                        continue
+                    ext = Path(safe_base).suffix.lower()
+                    out_p = Path(td) / safe_base
+                    out_p.write_bytes(_read_zip_member_capped(z, member))
                     if ext == ".html":
                         r = import_takeout_html(out_p, con=con, semantic_split=semantic_split)
                     else:
@@ -1228,7 +1246,7 @@ def _detect_and_import_single_file(
                     }
                 if "conversations.json" in lower_basenames:
                     member = lower_basenames["conversations.json"]
-                    sample = json.loads(z.read(member).decode("utf-8", errors="replace"))
+                    sample = json.loads(_read_zip_member_capped(z, member).decode("utf-8", errors="replace"))
                     first = sample[0] if isinstance(sample, list) and sample else {}
                     if isinstance(first, dict) and "mapping" in first:
                         r = import_chatgpt_export(sample, con=con, workspace=workspace)
@@ -1248,7 +1266,7 @@ def _detect_and_import_single_file(
                                 tmp_z = Path(tf.name)
                             try:
                                 with zipfile.ZipFile(tmp_z, "w") as zout:
-                                    zout.writestr("conversations.json", z.read(member))
+                                    zout.writestr("conversations.json", _read_zip_member_capped(z, member))
                                 r = import_claude_export_zip(tmp_z, con=con)
                             finally:
                                 tmp_z.unlink(missing_ok=True)
@@ -1263,7 +1281,7 @@ def _detect_and_import_single_file(
                             "error": r.get("error", ""),
                         }
             return {"file": p.name, "format": "unknown_zip", "ok": False, "imported": 0, "canvases": 0, "error": "Unrecognized ZIP archive structure"}
-        except (OSError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
             return {"file": p.name, "format": "zip_error", "ok": False, "imported": 0, "canvases": 0, "error": str(exc)}
 
     if ext == ".json":

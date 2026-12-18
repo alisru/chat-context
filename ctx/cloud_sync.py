@@ -71,12 +71,17 @@ def _build_rclone_copyto_cmd(
     root_folder_id: str = "",
     import_docx: bool = False,
 ) -> list[str]:
-    cmd = [(resolve_tool("rclone") or "rclone"), "copyto", str(src), dest]
+    if dest.startswith("-") or any(ch in dest for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Invalid rclone destination: {dest!r}")
+    if root_folder_id and (root_folder_id.startswith("-") or any(ch in root_folder_id for ch in ("\x00", "\n", "\r"))):
+        raise ValueError(f"Invalid root_folder_id: {root_folder_id!r}")
+    cmd = [(resolve_tool("rclone") or "rclone"), "copyto"]
     if import_docx:
         cmd.extend(["--drive-import-formats", "docx"])
     cmd.extend(_RCLONE_COMMON_FLAGS)
     if root_folder_id:
         cmd.extend(["--drive-root-folder-id", root_folder_id])
+    cmd.extend(["--", str(src), dest])
     return cmd
 
 
@@ -378,33 +383,51 @@ class CanvasCloudSync:
 
             # --- 1. Git Auto-Commit and Push ---
             if git_enabled:
-                git_remote = git_cfg.get("remote", "origin")
-                git_branch = git_cfg.get("branch", "main")
+                git_remote = str(git_cfg.get("remote", "origin") or "").strip()
+                git_branch = str(git_cfg.get("branch", "main") or "").strip()
                 git_repo_url = (git_cfg.get("repo_url") or "").strip()
                 custom_sub = (git_cfg.get("subpath") or "").strip().strip("/")
                 git_bin = resolve_tool("git") or "git"
 
-                if custom_sub and git_repo_url:
-                    git_repo_dir = ROOT / "data" / "git_sync_repo"
-                    git_dest_dir = git_repo_dir / custom_sub
-                    git_add_target = custom_sub
-                    if not (git_repo_dir / ".git").exists():
-                        git_repo_dir.parent.mkdir(parents=True, exist_ok=True)
-                        _run_quiet(
-                            [git_bin, "clone", "--depth", "1", "--branch", git_branch, git_repo_url, str(git_repo_dir)],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
-                        )
-                        if not (git_repo_dir / ".git").exists():
-                            _run_quiet([git_bin, "init"], cwd=git_repo_dir, capture_output=True, timeout=15)
-                            _run_quiet([git_bin, "remote", "add", git_remote, git_repo_url], cwd=git_repo_dir, capture_output=True, timeout=10)
+                _bad_git_cfg = (
+                    not git_remote or git_remote.startswith("-") or ".." in git_remote
+                    or not git_branch or git_branch.startswith("-") or ".." in git_branch
+                    or (git_repo_url and (git_repo_url.startswith("-") or git_repo_url.lower().startswith("ext::")))
+                    or ".." in custom_sub.replace("\\", "/").split("/")
+                    or any(ch in f"{git_remote}{git_branch}{git_repo_url}{custom_sub}" for ch in ("\x00", "\n", "\r"))
+                )
+                if _bad_git_cfg:
+                    print("[canvas-sync] Invalid Git sync config values; skipping Git sync.", flush=True)
+                    git_enabled = False
+                    git_ok = False
+                elif custom_sub and git_repo_url:
+                    git_repo_dir = (ROOT / "data" / "git_sync_repo").resolve()
+                    git_dest_dir = (git_repo_dir / custom_sub).resolve()
+                    if not git_dest_dir.is_relative_to(git_repo_dir):
+                        print("[canvas-sync] Git sync subpath escapes repo root; skipping Git sync.", flush=True)
+                        git_enabled = False
+                        git_ok = False
                     else:
-                        _run_quiet([git_bin, "remote", "set-url", git_remote, git_repo_url], cwd=git_repo_dir, capture_output=True, timeout=10)
+                        git_add_target = custom_sub
+                        if not (git_repo_dir / ".git").exists():
+                            git_repo_dir.parent.mkdir(parents=True, exist_ok=True)
+                            _run_quiet(
+                                [git_bin, "clone", "--depth", "1", "--branch", git_branch, "--", git_repo_url, str(git_repo_dir)],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+                            )
+                            if not (git_repo_dir / ".git").exists():
+                                _run_quiet([git_bin, "init"], cwd=git_repo_dir, capture_output=True, timeout=15)
+                                _run_quiet([git_bin, "remote", "add", "--", git_remote, git_repo_url], cwd=git_repo_dir, capture_output=True, timeout=10)
+                        else:
+                            _run_quiet([git_bin, "remote", "set-url", "--", git_remote, git_repo_url], cwd=git_repo_dir, capture_output=True, timeout=10)
                 else:
                     git_repo_dir = CANVASES_DIR
                     git_dest_dir = CANVASES_DIR
                     git_add_target = "."
 
-                if not (git_repo_dir / ".git").exists():
+                if not git_enabled:
+                    pass
+                elif not (git_repo_dir / ".git").exists():
                     print(f"[canvas-sync] Git sync is enabled, but {git_repo_dir} is not a git repo.", flush=True)
                     git_ok = False
                 else:

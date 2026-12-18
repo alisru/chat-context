@@ -54,8 +54,18 @@ ALLOWED_TOOLS: dict[str, dict[str, str]] = {
     },
 }
 
-_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,64}$")
+_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$")
+
+
+def _validate_git_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean or clean.startswith("-") or any(ch in clean for ch in ("\x00", "\n", "\r")):
+        raise ValueError("Invalid Git repository URL.")
+    low = clean.lower()
+    if low.startswith("ext::") or low.startswith("file://"):
+        raise ValueError("Unsupported Git URL protocol.")
+    return clean
 
 
 def _windows_fresh_path() -> str:
@@ -773,6 +783,10 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
     clean_url = (repo_url or "").strip()
     if not clean_url:
         return {"ok": False, "error": "Enter or select a Git repository URL first."}
+    try:
+        clean_url = _validate_git_url(clean_url)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
 
     git_bin = resolve_tool("git")
     branches: list[str] = []
@@ -780,7 +794,7 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
         try:
             env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
             ls_res = subprocess.run(
-                [git_bin, "ls-remote", "--heads", clean_url],
+                [git_bin, "ls-remote", "--heads", "--", clean_url],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -797,7 +811,11 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
             pass
 
     clean_branch = (branch or "").strip() or (branches[0] if branches else "main")
+    if not _BRANCH_RE.match(clean_branch) or ".." in clean_branch:
+        return {"ok": False, "error": "Invalid Git branch name.", "branches": branches}
     clean_path = (path or "").strip().strip("/")
+    if ".." in clean_path.split("/") or any(ch in clean_path for ch in ("\x00", "\n", "\r")):
+        return {"ok": False, "error": "Invalid repository path.", "branches": branches}
     dirs: list[dict[str, str]] = []
     api_ok = False
 
@@ -805,12 +823,14 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
     slug = _parse_github_slug(clean_url)
     if slug:
         import json as _json
+        from urllib.parse import quote as _url_quote
         gh_bin = resolve_tool("gh")
         if gh_bin and _gh_authenticated(gh_bin):
             try:
-                api_path = f"repos/{slug}/contents/{clean_path}" if clean_path else f"repos/{slug}/contents"
+                enc_path_gh = "/".join(_url_quote(seg, safe="") for seg in clean_path.split("/") if seg)
+                api_path = f"repos/{slug}/contents/{enc_path_gh}" if enc_path_gh else f"repos/{slug}/contents"
                 if clean_branch:
-                    api_path += f"?ref={clean_branch}"
+                    api_path += f"?ref={_url_quote(clean_branch, safe='')}"
                 res = subprocess.run(
                     [gh_bin, "api", api_path],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12,
@@ -1003,11 +1023,13 @@ def connect_git(
         return {"ok": False, "error": "git is not installed yet. Click Install git first."}
 
     clean_branch = (branch or "main").strip() or "main"
-    if not _BRANCH_RE.match(clean_branch):
+    if not _BRANCH_RE.match(clean_branch) or ".." in clean_branch:
         raise ValueError("Invalid Git branch name.")
     clean_url = (repo_url or "").strip()
+    if clean_url:
+        clean_url = _validate_git_url(clean_url)
     clean_subpath = (subpath or "").strip().strip("/")
-    if ".." in clean_subpath.split("/"):
+    if ".." in clean_subpath.split("/") or any(ch in clean_subpath for ch in ("\x00", "\n", "\r")):
         raise ValueError("Invalid repository subpath.")
 
     CANVASES_DIR.mkdir(parents=True, exist_ok=True)
@@ -1028,7 +1050,7 @@ def connect_git(
 
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         verify_res = subprocess.run(
-            [git_bin, "ls-remote", "--heads", clean_url],
+            [git_bin, "ls-remote", "--heads", "--", clean_url],
             cwd=str(CANVASES_DIR),
             capture_output=True,
             text=True,

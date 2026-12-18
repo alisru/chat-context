@@ -177,8 +177,13 @@ def _detect_mime_from_bytes(raw: bytes, hint_mime: str = "", hint_name: str = ""
         return "image/gif", ".gif"
     if raw.startswith(b"BM"):
         return "image/bmp", ".bmp"
-    head = raw[:256].lstrip()
-    if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head[:256]):
+    head = raw[:512].lstrip()
+    head_low = head.lower()
+    if (
+        head_low.startswith(b"<svg")
+        or head_low.startswith(b"<!doctype svg")
+        or (head_low.startswith(b"<?xml") and b"<svg" in head_low)
+    ):
         return "image/svg+xml", ".svg"
 
     hm = (hint_mime or "").split(";")[0].strip().lower()
@@ -421,8 +426,9 @@ def convert_stored_media(
         if d["ext"].lstrip(".") == fmt:
             skipped += 1
             continue
-        old_path = data_root / d["rel_path"]
-        if not old_path.is_file():
+        data_root_resolved = data_root.resolve()
+        old_path = (data_root_resolved / d["rel_path"]).resolve()
+        if not old_path.is_relative_to(data_root_resolved) or not old_path.is_file():
             skipped += 1
             continue
         try:
@@ -475,8 +481,9 @@ def delete_media_asset(con, media_id: str, root_dir: Path | None = None) -> bool
     con.commit()
     still_used = con.execute("SELECT COUNT(*) FROM media_assets WHERE rel_path = ?", (rel_path,)).fetchone()[0]
     if still_used == 0:
-        fp = _data_dir(root_dir) / rel_path
-        if fp.is_file():
+        data_root_resolved = _data_dir(root_dir).resolve()
+        fp = (data_root_resolved / rel_path).resolve()
+        if fp.is_relative_to(data_root_resolved) and fp.is_file():
             fp.unlink(missing_ok=True)
     return True
 

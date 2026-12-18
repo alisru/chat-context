@@ -351,8 +351,11 @@ def patch_canvas_node(
     fp_str = str(row["file_path"] or "").strip()
     if fp_str:
         try:
-            fp_path = Path(fp_str)
-            if fp_path.is_file():
+            from .config import get_allowed_folders
+            from .db import CANVASES_DIR, ROOT
+            fp_path = Path(fp_str).resolve()
+            safe_roots = [CANVASES_DIR.resolve(), ROOT.resolve(), *(p.resolve() for p in get_allowed_folders())]
+            if any(fp_path == r or fp_path.is_relative_to(r) for r in safe_roots) and fp_path.is_file():
                 fp_path.write_text(assembled, encoding="utf-8")
         except OSError:
             pass

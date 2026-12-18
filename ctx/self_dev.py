@@ -1788,6 +1788,9 @@ def check_git_update(repo_root: str | Path | None = None, fetch_timeout: float =
     }
 
 
+_UPDATE_LOCK = threading.Lock()
+
+
 def apply_git_update(
     repo_root: str | Path | None = None,
     *,
@@ -1795,6 +1798,20 @@ def apply_git_update(
     pull_timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Safely fast-forward update via `git pull --ff-only` (refuses dirty tree or diverged history)."""
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {"ok": False, "updated": False, "error": "An update is already in progress."}
+    try:
+        return _apply_git_update_locked(repo_root, install_deps=install_deps, pull_timeout=pull_timeout)
+    finally:
+        _UPDATE_LOCK.release()
+
+
+def _apply_git_update_locked(
+    repo_root: str | Path | None = None,
+    *,
+    install_deps: bool = False,
+    pull_timeout: float = 30.0,
+) -> dict[str, Any]:
     base = Path(repo_root or ROOT_DIR).resolve()
     if not shutil.which("git"):
         return {"ok": False, "updated": False, "error": "git executable not found on PATH"}
