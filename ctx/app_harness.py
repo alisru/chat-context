@@ -1222,7 +1222,7 @@ function renderStage() {{
   }}
   if (STATE.type === "html") {{
     const bust = (STATE.raw_src.includes("?") ? "&" : "?") + "v=" + encodeURIComponent(STATE.content_hash);
-    stage.innerHTML = `<iframe id="app-frame" src="${{STATE.raw_src + bust}}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-same-origin"></iframe>`;
+    stage.innerHTML = `<iframe id="app-frame" src="${{STATE.raw_src + bust}}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"></iframe>`;
     return;
   }}
   if (STATE.type === "markdown") {{
