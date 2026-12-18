@@ -499,11 +499,19 @@ def upload_zip_artifact(
         except Exception as e:
             return {"error": f"Invalid base64 zip payload: {e}"}
     elif source_path:
+        from .config import get_allowed_folders
+        from .db import CANVASES_DIR
         sp = Path(source_path).expanduser().resolve()
+        allowed_roots = [Path(root_dir).resolve(), CANVASES_DIR.resolve(), *(p.resolve() for p in get_allowed_folders())]
+        if not any(sp == r or sp.is_relative_to(r) for r in allowed_roots):
+            return {"error": "source_path must be inside canvases or configured allowed_folders"}
         if not sp.exists() or not sp.is_file():
             return {"error": f"source_path not found: {source_path}"}
         if sp.suffix.lower() != ".zip":
             return {"error": "source_path must point to a .zip file"}
+        max_bytes_pre = max_zip_mb * 1024 * 1024
+        if sp.stat().st_size > max_bytes_pre:
+            return {"error": f"ZIP exceeds max size of {max_zip_mb} MB ({sp.stat().st_size} bytes)"}
         raw_bytes = sp.read_bytes()
         if not filename:
             filename = sp.name
@@ -552,23 +560,47 @@ def upload_zip_artifact(
         used_preview = 0
 
         if extract:
-            extracted_dir.mkdir(parents=True, exist_ok=True)
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                member = info.filename.replace("\\", "/")
-                target = (extracted_dir / member).resolve()
-                if not str(target).startswith(str(extracted_dir.resolve())):
-                    return {"error": f"Blocked path escape during extract: {info.filename}"}
-                target.parent.mkdir(parents=True, exist_ok=True)
-                data = zf.read(info.filename)
-                target.write_bytes(data)
-                if target.suffix.lower() in _TEXT_EXTS and used_preview < preview_budget:
-                    snippet = data.decode("utf-8", errors="replace").strip()
-                    if snippet:
-                        chunk = f"### {member}\n{snippet[:1500]}"
-                        text_previews.append(chunk)
-                        used_preview += len(chunk)
+            import shutil as _shutil
+            import tempfile as _tempfile
+            extracted_root = extracted_dir.resolve()
+            real_total = 0
+            try:
+                with _tempfile.TemporaryDirectory(dir=str(uploads_root)) as tmp_dir:
+                    tmp_root = Path(tmp_dir).resolve()
+                    staged_items: list[tuple[str, Path]] = []
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        member = info.filename.replace("\\", "/")
+                        target_tmp = (tmp_root / member).resolve()
+                        if not target_tmp.is_relative_to(tmp_root):
+                            return {"error": f"Blocked path escape during extract: {info.filename}"}
+                        target_tmp.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as zsrc, open(target_tmp, "wb") as dst:
+                            while True:
+                                chunk = zsrc.read(65536)
+                                if not chunk:
+                                    break
+                                real_total += len(chunk)
+                                if real_total > max_uncompressed:
+                                    return {"error": f"ZIP uncompressed content exceeds {max_uncompressed_mb} MB limit"}
+                                dst.write(chunk)
+                        staged_items.append((member, target_tmp))
+                    extracted_dir.mkdir(parents=True, exist_ok=True)
+                    for member, target_tmp in staged_items:
+                        dest = (extracted_root / member).resolve()
+                        if not dest.is_relative_to(extracted_root):
+                            return {"error": f"Blocked path escape during extract: {member}"}
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        _shutil.move(str(target_tmp), str(dest))
+                        if dest.suffix.lower() in _TEXT_EXTS and used_preview < preview_budget:
+                            snippet = dest.read_bytes()[:4096].decode("utf-8", errors="replace").strip()
+                            if snippet:
+                                chunk_txt = f"### {member}\n{snippet[:1500]}"
+                                text_previews.append(chunk_txt)
+                                used_preview += len(chunk_txt)
+            except Exception as exc:
+                return {"error": f"Failed to extract ZIP archive safely: {exc}"}
 
     now = _now_iso()
     chat_id = f"mcp-uploads-{proj_slug}"
@@ -1040,7 +1072,16 @@ def _http_fetch_text(url: str, headers: dict[str, str] | None = None, timeout: i
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
-            raw = resp.read()
+            max_fetch_bytes = 20 * 1024 * 1024
+            buf = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_fetch_bytes:
+                    return 413, ctype, ""
+            raw = bytes(buf)
             if "application/pdf" in ctype.lower() or raw[:4] == b"%PDF":
                 try:
                     import io

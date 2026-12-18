@@ -7,10 +7,12 @@ resource types without ever allowing edits, uploads, or writes.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import secrets
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -20,6 +22,46 @@ from .db import DB_PATH
 DATA_DIR = DB_PATH.parent
 SHARE_KEYS_PATH = DATA_DIR / "share_keys.json"
 _LOCK = threading.Lock()
+_TOUCH_FLUSH_INTERVAL_S = 30.0
+_PENDING_TOUCHES: dict[str, dict[str, dict[str, Any]]] = {}
+_LAST_FLUSH_TS: dict[str, float] = {}
+
+
+def _flush_touches_unlocked(path: Path, force: bool = False) -> None:
+    pkey = str(path)
+    pending = _PENDING_TOUCHES.get(pkey)
+    if not pending:
+        return
+    now_mono = time.monotonic()
+    last = _LAST_FLUSH_TS.get(pkey, 0.0)
+    if not force and (now_mono - last) < _TOUCH_FLUSH_INTERVAL_S:
+        return
+    keys = _load_keys_unlocked(path)
+    changed = False
+    for k in keys:
+        kid = str(k.get("id") or "")
+        delta = pending.get(kid)
+        if delta:
+            k["use_count"] = int(k.get("use_count") or 0) + int(delta.get("count") or 0)
+            if delta.get("last_used_at"):
+                k["last_used_at"] = delta["last_used_at"]
+            changed = True
+    _PENDING_TOUCHES.pop(pkey, None)
+    _LAST_FLUSH_TS[pkey] = now_mono
+    if changed:
+        _save_keys_unlocked(path, keys)
+
+
+def _flush_all_pending_touches() -> None:
+    with _LOCK:
+        for pkey in list(_PENDING_TOUCHES.keys()):
+            try:
+                _flush_touches_unlocked(Path(pkey), force=True)
+            except Exception:
+                pass
+
+
+atexit.register(_flush_all_pending_touches)
 
 VALID_SCOPES: frozenset[str] = frozenset({"canvases", "chats", "memory", "skills"})
 
@@ -167,12 +209,18 @@ def list_share_keys(store_path: Optional[Path] = None) -> list[dict[str, Any]]:
     path = _store_path(store_path)
     with _LOCK:
         keys = _load_keys_unlocked(path)
-    out = []
-    for k in keys:
-        item = dict(k)
-        item["active"] = is_key_active(k)
-        item["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(k))
-        out.append(item)
+        pending = _PENDING_TOUCHES.get(str(path), {})
+        out = []
+        for k in keys:
+            item = dict(k)
+            delta = pending.get(str(k.get("id") or ""))
+            if delta:
+                item["use_count"] = int(item.get("use_count") or 0) + int(delta.get("count") or 0)
+                if delta.get("last_used_at"):
+                    item["last_used_at"] = delta["last_used_at"]
+            item["active"] = is_key_active(item)
+            item["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(item))
+            out.append(item)
     return out
 
 
@@ -185,6 +233,7 @@ def verify_share_key(
     if not tok or not tok.startswith("ctx_ro_"):
         return None
     path = _store_path(store_path)
+    pkey = str(path)
     with _LOCK:
         keys = _load_keys_unlocked(path)
         matched_idx = None
@@ -198,11 +247,20 @@ def verify_share_key(
         rec = keys[matched_idx]
         if not is_key_active(rec):
             return None
+        pending_map = _PENDING_TOUCHES.get(pkey, {})
+        kid = str(rec.get("id") or "")
+        cur_delta = pending_map.get(kid) or {"count": 0, "last_used_at": None}
         if touch:
-            rec["use_count"] = int(rec.get("use_count") or 0) + 1
-            rec["last_used_at"] = _now_iso()
-            _save_keys_unlocked(path, keys)
+            now_iso = _now_iso()
+            cur_delta = {"count": int(cur_delta["count"]) + 1, "last_used_at": now_iso}
+            _PENDING_TOUCHES.setdefault(pkey, {})[kid] = cur_delta
+            if pkey not in _LAST_FLUSH_TS:
+                _LAST_FLUSH_TS[pkey] = time.monotonic()
+            _flush_touches_unlocked(path, force=False)
         result = dict(rec)
+        result["use_count"] = int(rec.get("use_count") or 0) + (0 if pkey not in _PENDING_TOUCHES else int((_PENDING_TOUCHES.get(pkey, {}).get(kid) or {}).get("count") or 0))
+        if cur_delta.get("last_used_at"):
+            result["last_used_at"] = cur_delta["last_used_at"]
         result["active"] = True
         result["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(rec))
         return result

@@ -522,24 +522,15 @@ class ProcessController:
         with self._lock:
             stopped = False
             if self.ngrok_proc is not None and self.ngrok_proc.poll() is None:
+                pid = self.ngrok_proc.pid
                 try:
                     self.ngrok_proc.terminate()
                     self.ngrok_proc.wait(timeout=2.0)
                 except Exception:
-                    terminate_pid(self.ngrok_proc.pid)
+                    terminate_pid(pid)
                 self.ngrok_proc = None
                 stopped = True
-            if platform.system().lower() == "windows":
-                res = subprocess.run(
-                    ["taskkill", "/IM", "ngrok.exe", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
-                )
-                if res.returncode == 0:
-                    stopped = True
-            else:
+            elif platform.system().lower() != "windows":
                 res = subprocess.run(["pkill", "-f", f"ngrok http {self.port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 if res.returncode == 0:
                     stopped = True

@@ -629,17 +629,24 @@ def sync_chats_to_gdrive(source_dir: Optional[Path] = None) -> Dict[str, Any]:
     target_dir = source_dir or (ROOT / export_rel)
     count = export_all_to_directory(target_dir, by_topic=True)
 
-    rclone_remote = cfg.get("rclone_remote", "gdrive").strip(":")
-    folder_name = cfg.get("folder_name", "AI_Chats").strip("/")
+    rclone_remote = str(cfg.get("rclone_remote", "gdrive") or "").strip().strip(":")
+    folder_name = str(cfg.get("folder_name", "AI_Chats") or "").strip().strip("/")
+    root_folder_id = str(cfg.get("root_folder_id", "") or "").strip()
+    if not rclone_remote or rclone_remote.startswith("-") or any(ch in rclone_remote for ch in ("\x00", "\n", "\r")):
+        return {"ok": False, "count": count, "error": "Invalid rclone_remote", "message": "Invalid rclone_remote configured in config.json"}
+    if folder_name.startswith("-") or any(ch in folder_name for ch in ("\x00", "\n", "\r")):
+        return {"ok": False, "count": count, "error": "Invalid folder_name", "message": "Invalid folder_name configured in config.json"}
+    if root_folder_id and (root_folder_id.startswith("-") or any(ch in root_folder_id for ch in ("\x00", "\n", "\r"))):
+        return {"ok": False, "count": count, "error": "Invalid root_folder_id", "message": "Invalid root_folder_id configured in config.json"}
     target_dest = f"{rclone_remote}:{folder_name}"
-    root_folder_id = cfg.get("root_folder_id", "").strip()
 
     cmd = [
-        "rclone", "copy", str(target_dir), target_dest,
-        "--tpslimit", "5", "--contimeout", "15s", "--timeout", "120s"
+        "rclone", "copy",
+        "--tpslimit", "5", "--contimeout", "15s", "--timeout", "120s",
     ]
     if root_folder_id:
         cmd.extend(["--drive-root-folder-id", root_folder_id])
+    cmd.extend(["--", str(target_dir), target_dest])
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
@@ -683,11 +690,19 @@ def sync_chats_to_git(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
     target_dir = repo_dir or (ROOT / export_rel)
     count = export_all_to_directory(target_dir, by_topic=True)
 
-    git_remote = cfg.get("remote", "origin")
-    git_branch = cfg.get("branch", "main")
+    git_remote = str(cfg.get("remote", "origin") or "").strip()
+    git_branch = str(cfg.get("branch", "main") or "").strip()
+    for lbl, val in (("remote", git_remote), ("branch", git_branch)):
+        if not val or val.startswith("-") or ".." in val or any(ch in val for ch in ("\x00", "\n", "\r")):
+            return {
+                "ok": False,
+                "count": count,
+                "error": f"Invalid git {lbl}: {val!r}",
+                "message": f"Invalid git {lbl} configured in config.json",
+            }
 
     if not (target_dir / ".git").exists():
-        repo_url = cfg.get("repo_url", "").strip()
+        repo_url = str(cfg.get("repo_url", "") or "").strip()
         if not repo_url:
             return {
                 "ok": False,
@@ -695,9 +710,26 @@ def sync_chats_to_git(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
                 "error": "Git repository not initialized and no repo_url configured",
                 "message": f"Exported {count} chats to '{target_dir}'. Configure repo_url in config.json or run 'python setup_sync.py' to initialize Git."
             }
+        if repo_url.startswith("-") or any(ch in repo_url for ch in ("\x00", "\n", "\r")) or repo_url.lower().startswith("ext::"):
+            return {
+                "ok": False,
+                "count": count,
+                "error": f"Invalid repo_url: {repo_url!r}",
+                "message": "Invalid repo_url configured in config.json",
+            }
         try:
-            subprocess.run(["git", "init", "-b", git_branch], cwd=target_dir, check=True)
-            subprocess.run(["git", "remote", "add", git_remote, repo_url], cwd=target_dir, check=True)
+            init_res = subprocess.run(
+                ["git", "init", "-b", git_branch],
+                cwd=target_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            if init_res.returncode != 0:
+                raise RuntimeError((init_res.stderr or init_res.stdout or "git init failed").strip())
+            rem_res = subprocess.run(
+                ["git", "remote", "add", "--", git_remote, repo_url],
+                cwd=target_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            if rem_res.returncode != 0:
+                raise RuntimeError((rem_res.stderr or rem_res.stdout or "git remote add failed").strip())
         except Exception as err:
             return {
                 "ok": False,

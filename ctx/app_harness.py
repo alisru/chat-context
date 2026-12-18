@@ -737,7 +737,7 @@ async function loadApps() {
         <div class="card-meta">${it.line_count} lines &bull; ${it.char_count.toLocaleString()} chars &bull; ${esc((it.updated || "").slice(0, 16).replace("T", " "))}</div>
         <div class="card-actions">
           <a class="btn btn-primary" href="${esc(it.app_path)}">Open Live</a>
-          <a class="btn" href="${esc(it.raw_path)}" target="_blank">Raw</a>
+          <a class="btn" href="${esc(it.raw_path)}" target="_blank" rel="noopener noreferrer">Raw</a>
           <button class="btn copy-btn" data-url="${esc(url)}">Copy URL</button>
         </div>
       </div>
@@ -822,10 +822,12 @@ def render_app_harness_html(
     title = str(canvas.get("title") or cid)
     body = str(canvas.get("content") or "")
     atype = detect_artifact_type(body, title, str(canvas.get("type") or ""))
+    from urllib.parse import quote as _url_quote
     chash = compute_content_hash(body)
-    token_q = f"?token={_html.escape(ro_token)}" if (readonly and ro_token) else ""
-    raw_src = f"/app/{cid}/raw{token_q}"
-    meta_src = f"/api/app/{cid}/meta{token_q}"
+    cid_q = _url_quote(cid, safe="")
+    token_q = f"?token={_url_quote(ro_token, safe='')}" if (readonly and ro_token) else ""
+    raw_src = f"/app/{cid_q}/raw{token_q}"
+    meta_src = f"/api/app/{cid_q}/meta{token_q}"
     dl_name = title + ext_for_canvas(atype, title)
 
     sc = source_chat if isinstance(source_chat, dict) else {}
@@ -834,7 +836,7 @@ def render_app_harness_html(
     sc_url = str(sc.get("url") or "").strip()
     sc_source = str(sc.get("source") or "").strip().lower()
     has_real_chat = bool(sc_id) and sc_source != "local-canvas"
-    sc_href = sc_url if (sc_url.startswith("http://") or sc_url.startswith("https://")) else (f"/?chat={_html.escape(sc_id)}" if has_real_chat else "")
+    sc_href = sc_url if (sc_url.startswith("http://") or sc_url.startswith("https://")) else (f"/?chat={_url_quote(sc_id, safe='')}" if has_real_chat else "")
 
     initial_payload = json.dumps({
         "id": cid,
@@ -1077,7 +1079,7 @@ def render_app_harness_html(
       {outline_btn}
       <button class="btn active" id="mode-render-btn">{"Live App" if atype == "html" else "Rendered"}</button>
       <button class="btn" id="mode-source-btn">Source</button>
-      <a class="btn" href="{_html.escape(raw_src)}" target="_blank">Raw</a>
+      <a class="btn" href="{_html.escape(raw_src)}" target="_blank" rel="noopener noreferrer">Raw</a>
       <button class="btn" id="download-btn">Download</button>
       {"" if readonly else '<button class="btn" id="open-folder-btn" title="Reveal backing file in Explorer">Open Folder</button>'}
       <button class="btn" id="copy-url-btn" title="Copy public read-only share link">Share</button>
@@ -1222,7 +1224,7 @@ function renderStage() {{
   }}
   if (STATE.type === "html") {{
     const bust = (STATE.raw_src.includes("?") ? "&" : "?") + "v=" + encodeURIComponent(STATE.content_hash);
-    stage.innerHTML = `<iframe id="app-frame" src="${{STATE.raw_src + bust}}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"></iframe>`;
+    stage.innerHTML = `<iframe id="app-frame" src="${{escHtml(STATE.raw_src + bust)}}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"></iframe>`;
     return;
   }}
   if (STATE.type === "markdown") {{
@@ -1390,7 +1392,16 @@ async function loadVersions() {{
     const data = await res.json();
     const vers = data.versions || [];
     if (!vers.length) return;
-    sel.innerHTML = vers.map((v, idx) => `<option value="${{v.version_num}}" ${{idx === 0 ? "selected" : ""}}>v${{v.version_num}} · #${{(v.content_hash || "").slice(0,6)}}${{v.note ? " (" + v.note + ")" : ""}}</option>`).join("");
+    sel.innerHTML = "";
+    vers.forEach((v, idx) => {{
+      const opt = document.createElement("option");
+      opt.value = String(v.version_num ?? "");
+      if (idx === 0) opt.selected = true;
+      const hashShort = String(v.content_hash || "").slice(0, 6);
+      const note = v.note ? ` (${{v.note}})` : "";
+      opt.textContent = `v${{v.version_num}} · #${{hashShort}}${{note}}`;
+      sel.appendChild(opt);
+    }});
   }} catch {{}}
 }}
 const verSel = document.getElementById("ver-select");
