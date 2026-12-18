@@ -5404,10 +5404,40 @@ def api_setup_status():
 
     cfg = load_config()
     raw_folders = cfg.get("allowed_folders") if isinstance(cfg.get("allowed_folders"), list) else []
+    raw_writable = cfg.get("writable_folders") if isinstance(cfg.get("writable_folders"), list) else []
+
+    def _norm_key(val: str) -> str:
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        try:
+            n = os.path.normcase(os.path.normpath(str(Path(s).expanduser())))
+        except (OSError, RuntimeError, ValueError):
+            n = os.path.normcase(os.path.normpath(s))
+        return n.rstrip("\\/") if len(n) > 3 else n
+
+    writable_keys = {_norm_key(w) for w in raw_writable if str(w).strip()}
+    for w in raw_writable:
+        try:
+            writable_keys.add(_norm_key(str(Path(str(w)).expanduser().resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+    writable_keys.discard("")
+
     source_folders = []
     for raw_p in raw_folders:
         p = Path(str(raw_p)).expanduser()
-        source_folders.append({"path": str(raw_p), "resolved": str(p), "exists": p.is_dir()})
+        p_keys = {_norm_key(str(raw_p))}
+        try:
+            p_keys.add(_norm_key(str(p.resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        source_folders.append({
+            "path": str(raw_p),
+            "resolved": str(p),
+            "exists": p.is_dir(),
+            "writable": bool(p_keys & writable_keys),
+        })
 
     ver_file = ROOT / "VERSION"
     ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else _APP_VERSION
@@ -5421,6 +5451,7 @@ def api_setup_status():
             disabled=cfg.get("watcher_disabled") if isinstance(cfg.get("watcher_disabled"), list) else None,
         ),
         "source_folders": source_folders,
+        "writable_folders": [str(w) for w in raw_writable if str(w).strip()],
         "manual_mcp_json": json.dumps({"mcpServers": {"chat-context": build_server_entry()}}, indent=2),
     }
 
