@@ -5541,6 +5541,7 @@
         // v2.3.0: Inline Skill Cards (<action-card> containing gem-banner-title-slot)
         document.querySelectorAll('action-card').forEach((cardEl, idx) => {
           if (cardEl.closest('remy-output-artifact-card') || cardEl.querySelector('remy-output-artifact-card')) return;
+          if (isGeminiPermissionCard(cardEl)) return;
           const titleSlot = cardEl.querySelector('[data-test-id="gem-banner-title-slot"]');
           if (!titleSlot) return;
           let sTitle = (titleSlot.innerText || titleSlot.textContent || '').replace(/\s+/g, ' ').trim();
@@ -5558,6 +5559,7 @@
           if (sTitle && sContent.startsWith(sTitle)) {
             sContent = sContent.slice(sTitle.length).trim();
           }
+          if (isGeminiPermissionCard(sContent)) return;
           if (sContent.length >= 20) {
             const normTitle = sTitle.toLowerCase();
             const slugId = normTitle.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || String(idx + 1);
