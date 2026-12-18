@@ -682,8 +682,15 @@ def patch_local_file(
             "current_sha256": old_hash,
         }
 
-    # Apply either exact unique text replace OR 1-indexed inclusive line range replace
-    if old_text:
+    # Apply multi-hunk edits, exact unique text replace, OR 1-indexed inclusive line range replace
+    if edits is not None:
+        if old_text or start_line > 0 or end_line > 0:
+            return {"ok": False, "error": "Do not combine edits with old_text or start_line/end_line"}
+        updated_opt, edit_err = _apply_multi_hunk_edits(original, edits)
+        if edit_err or updated_opt is None:
+            return {"ok": False, "error": edit_err or "Multi-hunk edit failed", "current_sha256": old_hash}
+        updated = updated_opt
+    elif old_text:
         count = original.count(old_text)
         if count == 0:
             return {"ok": False, "error": "old_text not found in file", "current_sha256": old_hash}
@@ -703,7 +710,17 @@ def patch_local_file(
             replacement += "\n"
         updated = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:])
     else:
-        return {"ok": False, "error": "Provide either old_text (unique match) or start_line + end_line"}
+        return {"ok": False, "error": "Provide edits, old_text (unique match), or start_line + end_line"}
+
+    # Pre-flight in-memory syntax validation (avoids checkpoint/backup/write on syntax error)
+    pre_ok, pre_err = _validate_syntax_text(target, updated)
+    if not pre_ok:
+        return {
+            "ok": False,
+            "rolled_back": False,
+            "error": f"Syntax validation failed before write: {pre_err}",
+            "current_sha256": old_hash,
+        }
 
     # 1. Auto Git checkpoint BEFORE touching the file
     checkpoint_info: dict[str, Any] = {}
