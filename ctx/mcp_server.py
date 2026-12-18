@@ -3933,7 +3933,20 @@ def _call_tool(name: str, args: dict):
         con.close()
 
 
-def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None):
+def _inject_default_agent_id(tname: str, targs: dict, default_agent_id: str) -> dict:
+    """Attach default_agent_id only for attribution modes (never read/filter modes)."""
+    d = str(default_agent_id or "").strip()
+    if not d or str(targs.get("agent_id") or "").strip():
+        return targs
+    mode = str(targs.get("mode") or "").strip().lower()
+    if (tname == "canvases" and mode in ("patch_file", "apply_staged", "drop_staged")) or tname == "patch_file":
+        out = dict(targs)
+        out["agent_id"] = d
+        return out
+    return targs
+
+
+def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None, default_agent_id: str = ""):
     """Handle one MCP JSON-RPC 2.0 request dict; returns response dict or None for notifications."""
     if not isinstance(req, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -4019,7 +4032,8 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None):
                 "result": {"isError": True, "content": [{"type": "text", "text": "Tool arguments must be a JSON object"}]},
             }
         try:
-            out = _call_tool(tname, targs)
+            call_args = _inject_default_agent_id(tname, targs, default_agent_id)
+            out = _call_tool(tname, call_args)
             res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True
@@ -4444,7 +4458,7 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
     return False, f"Tool '{tname}' is not permitted on /mcp/{t}"
 
 
-def handle_scoped_jsonrpc(req: dict, tier: str):
+def handle_scoped_jsonrpc(req: dict, tier: str, default_agent_id: str = ""):
     """MCP JSON-RPC 2.0 handler strictly scoped to one of: chats, canvases, files, git."""
     t = (tier or "").strip().lower()
     if t not in MCP_TIERS:
@@ -4500,7 +4514,8 @@ def handle_scoped_jsonrpc(req: dict, tier: str):
                 "error": {"code": -32003, "message": reason},
             }
         try:
-            out = _call_tool(tname, targs)
+            call_args = _inject_default_agent_id(tname, targs, default_agent_id)
+            out = _call_tool(tname, call_args)
             res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True

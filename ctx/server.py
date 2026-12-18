@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -587,23 +587,86 @@ async def mcp_info(request: Request):
     }
 
 
-def _mcp_call_log_meta(payload: dict, request: Request) -> str:
+_MCP_SESSION_CLIENTS_MAX = 256
+_MCP_SESSION_CLIENTS_LOCK = threading.Lock()
+_MCP_SESSION_CLIENTS: OrderedDict[str, str] = OrderedDict()
+
+
+def _clean_mcp_label(val: object, max_len: int = 48) -> str:
+    s = re.sub(r"[^A-Za-z0-9._:/#-]+", "-", str(val or "").strip()).strip("-")
+    return s[:max_len]
+
+
+def _mcp_session_key(request: Request) -> str:
+    sid = (request.headers.get("mcp-session-id") or "").strip()
+    if sid:
+        return sid
+    client_host = request.client.host if getattr(request, "client", None) else ""
+    ua = (request.headers.get("user-agent") or "")[:64]
+    if client_host or ua:
+        return "fp:" + hashlib.sha256(f"{client_host}|{ua}".encode("utf-8", "ignore")).hexdigest()[:8]
+    return ""
+
+
+def _record_mcp_client_info(payload: dict, request: Request) -> None:
+    """Remember params.clientInfo.name from MCP initialize payloads in a bounded map."""
+    if not isinstance(payload, dict) or payload.get("method") != "initialize":
+        return
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+    cname = _clean_mcp_label(client_info.get("name"), max_len=36)
+    if not cname:
+        return
+    skey = _mcp_session_key(request)
+    if not skey:
+        return
+    with _MCP_SESSION_CLIENTS_LOCK:
+        _MCP_SESSION_CLIENTS[skey] = cname
+        _MCP_SESSION_CLIENTS.move_to_end(skey)
+        while len(_MCP_SESSION_CLIENTS) > _MCP_SESSION_CLIENTS_MAX:
+            _MCP_SESSION_CLIENTS.popitem(last=False)
+
+
+def resolve_mcp_agent_id(payload: dict, request: Request) -> str:
+    """Resolve caller label: arguments.agent_id > X-Agent-Id > ?client= > clientInfo#sid > ''."""
+    params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else {}
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    explicit = _clean_mcp_label(args.get("agent_id"))
+    if explicit:
+        return explicit
+    hdr = _clean_mcp_label(request.headers.get("x-agent-id"))
+    if hdr:
+        return hdr
+    qclient = _clean_mcp_label(request.query_params.get("client"))
+    if qclient:
+        return qclient
+    skey = _mcp_session_key(request)
+    if skey:
+        with _MCP_SESSION_CLIENTS_LOCK:
+            cname = _MCP_SESSION_CLIENTS.get(skey, "")
+        if cname:
+            sid = (request.headers.get("mcp-session-id") or "").strip()
+            if sid:
+                suffix = _clean_mcp_label(sid[-4:], max_len=4)
+                return f"{cname}#{suffix}" if suffix else cname
+            return cname
+    return ""
+
+
+def _mcp_call_log_meta(payload: dict, request: Request, agent_id: Optional[str] = None) -> str:
     """Return compact sanitized `tool= mode= agent=` metadata for tools/call logs (never logs bodies/secrets)."""
     if not isinstance(payload, dict) or payload.get("method") != "tools/call":
         return ""
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-    def _clean(val: object) -> str:
-        s = re.sub(r"[^A-Za-z0-9._:/-]+", "-", str(val or "").strip()).strip("-")
-        return s[:48]
     parts: list[str] = []
-    tname = _clean(params.get("name"))
+    tname = _clean_mcp_label(params.get("name"))
     if tname:
         parts.append(f"tool={tname}")
-    tmode = _clean(args.get("mode"))
+    tmode = _clean_mcp_label(args.get("mode"))
     if tmode:
         parts.append(f"mode={tmode}")
-    agent = _clean(args.get("agent_id") or request.headers.get("x-agent-id"))
+    agent = _clean_mcp_label(agent_id) if agent_id is not None else resolve_mcp_agent_id(payload, request)
     if agent:
         parts.append(f"agent={agent}")
     return (" " + " ".join(parts)) if parts else ""
@@ -615,15 +678,17 @@ def mcp_http(request: Request, payload: dict = Body(...)):
     share_key = getattr(request.state, "share_key", None)
     t0 = time.perf_counter()
     method = payload.get("method", "")
+    _record_mcp_client_info(payload, request)
+    resolved_agent = resolve_mcp_agent_id(payload, request)
     if share_key:
         from .mcp_server import handle_readonly_jsonrpc
         resp = handle_readonly_jsonrpc(payload, share_key)
     else:
         from .mcp_server import handle_jsonrpc
         compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
-        resp = handle_jsonrpc(payload, compact=compact)
+        resp = handle_jsonrpc(payload, compact=compact, default_agent_id=resolved_agent)
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    meta = _mcp_call_log_meta(payload, request)
+    meta = _mcp_call_log_meta(payload, request, agent_id=resolved_agent)
     print(f"[mcp] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
     sid = request.headers.get("mcp-session-id") or "chat-context-session-1"
     if resp is None:
@@ -703,9 +768,11 @@ def _register_scoped_mcp_routes(tier: str):
         from .mcp_server import handle_scoped_jsonrpc
         t0 = time.perf_counter()
         method = payload.get("method", "") if isinstance(payload, dict) else ""
-        resp = handle_scoped_jsonrpc(payload, tier)
+        _record_mcp_client_info(payload, request)
+        resolved_agent = resolve_mcp_agent_id(payload, request)
+        resp = handle_scoped_jsonrpc(payload, tier, default_agent_id=resolved_agent)
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        meta = _mcp_call_log_meta(payload, request)
+        meta = _mcp_call_log_meta(payload, request, agent_id=resolved_agent)
         print(f"[mcp/{tier}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
         sid = request.headers.get("mcp-session-id") or f"chat-context-{tier}-1"
         if resp is None:
