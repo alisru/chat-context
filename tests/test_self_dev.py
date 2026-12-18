@@ -281,5 +281,119 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertIn("protected", prot["error"].lower())
 
 
+class TestHierarchicalSpanSlicer(unittest.TestCase):
+    def test_word_zoom_and_default_size(self):
+        from ctx.self_dev import slice_match_span
+
+        words = [f"w{i}" for i in range(40)]
+        text = " ".join(words)
+        target = "w20"
+        start = text.index(target)
+        res = slice_match_span(text, start, start + len(target), zoom="word", size=2)
+        self.assertEqual(res["zoom"], "word")
+        self.assertEqual(res["span_size"], 2)
+        self.assertEqual(res["snippet"], "w18 w19 w20 w21 w22")
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["full_chars"], len(text))
+
+        # size <= 0 defaults to 12 words on each side
+        res_def = slice_match_span(text, start, start + len(target), zoom="word", size=0)
+        self.assertEqual(res_def["span_size"], 12)
+        toks = res_def["snippet"].split()
+        self.assertEqual(len(toks), 25)
+        self.assertIn("w20", toks)
+
+    def test_sentence_zoom_preserves_decimals_and_abbrevs(self):
+        from ctx.self_dev import slice_match_span
+
+        text = (
+            "First intro sentence. "
+            "Dr. Smith measured pi at 3.14, e.g. with laser target calibration! "
+            "Final closing remark."
+        )
+        target = "laser target"
+        start = text.index(target)
+        res0 = slice_match_span(text, start, start + len(target), zoom="sentence", size=0)
+        self.assertEqual(
+            res0["snippet"],
+            "Dr. Smith measured pi at 3.14, e.g. with laser target calibration!",
+        )
+        self.assertTrue(res0["truncated"])
+
+        res1 = slice_match_span(text, start, start + len(target), zoom="sentence", size=1)
+        self.assertEqual(res1["snippet"], text)
+        self.assertFalse(res1["truncated"])
+
+    def test_line_block_turn_and_empty_safety(self):
+        from ctx.self_dev import slice_match_span
+
+        lines = [f"line {i}" for i in range(10)]
+        text = "\n".join(lines)
+        start = text.index("line 5")
+        end = start + len("line 5")
+
+        r_line = slice_match_span(text, start, end, zoom="line", size=0)
+        self.assertEqual(r_line["snippet"], "line 5")
+        self.assertTrue(r_line["truncated"])
+
+        r_block = slice_match_span(text, start, end, zoom="block", size=0)
+        self.assertEqual(r_block["span_size"], 2)
+        self.assertEqual(r_block["snippet"], "line 3\nline 4\nline 5\nline 6\nline 7")
+
+        r_turn = slice_match_span(text, start, end, zoom="turn", size=0)
+        self.assertEqual(r_turn["snippet"], text)
+        self.assertFalse(r_turn["truncated"])
+
+        r_empty = slice_match_span("", 0, 5, zoom="sentence", size=1)
+        self.assertEqual(r_empty["snippet"], "")
+        self.assertEqual(r_empty["full_chars"], 0)
+        self.assertFalse(r_empty["truncated"])
+
+        r_oob = slice_match_span("short text", -5, 999, zoom="word", size=2)
+        self.assertEqual(r_oob["snippet"], "short text")
+
+    def test_filter_matching_messages_span_modes(self):
+        from ctx.arm_organize import filter_matching_messages
+
+        msg_text = (
+            "Background setup sentence. "
+            "Alpha beta gamma delta target_token epsilon zeta eta theta. "
+            "Unrelated trailing sentence."
+        )
+        msgs = [{"idx": 0, "role": "user", "ts": "2026-12-18T00:00:00Z", "text": msg_text}]
+
+        # Default span="turn" is unchanged
+        turn_out = filter_matching_messages(msgs, query="target_token", match_mode="exact")
+        self.assertEqual(len(turn_out), 1)
+        self.assertEqual(turn_out[0]["text"], msg_text)
+        self.assertNotIn("span", turn_out[0])
+
+        # word span with regex
+        word_out = filter_matching_messages(
+            msgs, query=r"target_\w+", match_mode="regex", span="word", span_size=1
+        )
+        self.assertEqual(len(word_out), 1)
+        self.assertEqual(word_out[0]["text"], "delta target_token epsilon")
+        self.assertEqual(word_out[0]["span"], "word")
+        self.assertEqual(word_out[0]["span_size"], 1)
+        self.assertEqual(word_out[0]["full_chars"], len(msg_text))
+        self.assertTrue(word_out[0]["truncated"])
+
+        # invalid regex falls back safely to literal substring
+        bad_rx_out = filter_matching_messages(
+            msgs, query="[target_token", match_mode="regex", span="word", span_size=1
+        )
+        self.assertEqual(bad_rx_out, [])
+
+        # sentence span with keyword
+        sent_out = filter_matching_messages(
+            msgs, query="gamma epsilon", match_mode="keyword", span="sentence", span_size=0
+        )
+        self.assertEqual(len(sent_out), 1)
+        self.assertEqual(sent_out[0]["span"], "sentence")
+        self.assertIn("target_token", sent_out[0]["text"])
+        self.assertNotIn("Background setup", sent_out[0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()
