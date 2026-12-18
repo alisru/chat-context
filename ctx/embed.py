@@ -127,6 +127,7 @@ def embed_texts(texts):
         out = np.empty((n, 384), dtype=np.float32)
         emb_model = model()
         for s in range(0, n, 32):
+            _schedule_unload()
             sub_idx = order[s : s + 32]
             sub_texts = [texts_list[i] for i in sub_idx]
             vecs = np.array(list(emb_model.embed(sub_texts, batch_size=8)), dtype=np.float32)
