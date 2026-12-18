@@ -645,12 +645,13 @@ def patch_local_file(
     # 2. Timestamped backup in data/backups/
     backup_dir = repo / "data" / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup_path = backup_dir / f"{ts}_{target.name}.bak"
-    backup_path.write_text(original, encoding="utf-8")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    short_h = old_hash[:8]
+    backup_path = backup_dir / f"{ts}_{short_h}_{target.name}.bak"
+    _atomic_write_text(backup_path, original)
 
-    # 3. Write new content & run syntax check (auto-rollback on error)
-    target.write_text(updated, encoding="utf-8")
+    # 3. Atomically write new content & run syntax check (auto-rollback on error)
+    _atomic_write_text(target, updated)
     syntax_ok, syntax_err = _validate_syntax(target)
     if not syntax_ok:
         target.write_text(original, encoding="utf-8")
