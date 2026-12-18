@@ -1320,6 +1320,8 @@ CORE_TOOLS = [
                 "include_parable": {"type": "boolean", "default": False},
                 "match_messages_only": {"type": "boolean", "default": False, "description": "Filter only individual messages matching query + return ask-count receipt"},
                 "match_mode": {"type": "string", "enum": ["keyword", "exact", "regex", "semantic"], "default": "keyword"},
+                "span": {"type": "string", "enum": ["turn", "word", "sentence"], "default": "turn", "description": "Zoom window around matched text when match_messages_only=true"},
+                "span_size": {"type": "integer", "description": "Optional window radius for span='word' (default 12) or 'sentence' (default 1)"},
                 "out_path": {"type": "string", "description": "Optional .md/.json path (or 'auto') to write directly to disk and return a compact receipt"},
             },
         },
