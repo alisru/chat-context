@@ -21,6 +21,7 @@ _CONFIG_LOCK = threading.Lock()
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "allowed_folders": [],
+    "separate_canvases_db": False,
     "search_backend": "fractal_v7_pdx74_simd",  # "fractal_v7_pdx74_simd" | "fractal_v7_iongates" | "fractal_int8" | "fractal_pdx74" | "legacy"
     "git_sync": {
         "enabled": False,

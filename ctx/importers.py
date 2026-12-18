@@ -706,6 +706,7 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
     import datetime as _dt
     import hashlib as _hl
     import json as _js
+    from .db import make_canvas_db_content
     from .graph import index_chat_graph
     from .ingest import redact_secrets, resolve_canvas_title
     from .storage_codec import decompress_text
@@ -770,10 +771,11 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 f"{chat_id}-" + _hl.sha1(f.relative_to(root).as_posix().lower().encode()).hexdigest()[:8]
             )
 
-            existing = con.execute("SELECT title, content FROM canvases WHERE id=?", (c_id,)).fetchone()
+            db_content = make_canvas_db_content(str(f), content)
+            existing = con.execute("SELECT title, content, file_path FROM canvases WHERE id=?", (c_id,)).fetchone()
             if existing is not None:
-                ex_title, ex_content = existing[0], existing[1]
-                if ex_title == title and decompress_text(ex_content) == content:
+                ex_title, ex_content, ex_fp = existing[0], existing[1], existing[2]
+                if ex_title == title and ex_fp == str(f) and decompress_text(ex_content) == db_content:
                     skipped += 1
                     continue
 
@@ -783,7 +785,7 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                    ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id, title=excluded.title,
                    content=excluded.content, type=excluded.type, file_path=excluded.file_path,
                    workspace=excluded.workspace, updated=excluded.updated""",
-                (c_id, chat_id, title, content, c_type, str(f), ws, now_iso),
+                (c_id, chat_id, title, db_content, c_type, str(f), ws, now_iso),
             )
             imported += 1
             imported_by_chat.setdefault(chat_id, []).append(

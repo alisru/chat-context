@@ -90,19 +90,22 @@ def ensure_organize_columns(con: sqlite3.Connection) -> None:
         if col not in chat_cols:
             con.execute(f"ALTER TABLE chats ADD COLUMN {col} {col_def}")
 
-    canvas_cols = {r[1] for r in con.execute("PRAGMA table_info(canvases)")}
-    for col, col_def in [
-        ("summary", "TEXT DEFAULT ''"),
-        ("tags_json", "TEXT DEFAULT '{}'"),
-        ("project_name", "TEXT DEFAULT ''"),
-        ("first_seen", "TEXT DEFAULT ''"),
-        ("summarized_at", "TEXT DEFAULT ''"),
-    ]:
-        if col not in canvas_cols:
-            con.execute(f"ALTER TABLE canvases ADD COLUMN {col} {col_def}")
-
     con.execute("CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_name, updated DESC)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_project ON canvases(project_name, updated DESC)")
+    has_main_canvases = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
+    ).fetchone()
+    if has_main_canvases:
+        canvas_cols = {r[1] for r in con.execute("PRAGMA table_info(canvases)")}
+        for col, col_def in [
+            ("summary", "TEXT DEFAULT ''"),
+            ("tags_json", "TEXT DEFAULT '{}'"),
+            ("project_name", "TEXT DEFAULT ''"),
+            ("first_seen", "TEXT DEFAULT ''"),
+            ("summarized_at", "TEXT DEFAULT ''"),
+        ]:
+            if col not in canvas_cols:
+                con.execute(f"ALTER TABLE canvases ADD COLUMN {col} {col_def}")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_project ON canvases(project_name, updated DESC)")
     con.commit()
 
 

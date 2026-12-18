@@ -2223,18 +2223,19 @@ def _call_tool(name: str, args: dict):
             if not key:
                 return {"error": "canvas_id is required"}
             row = con.execute(
-                "SELECT id, chat_id, title, type, updated, content FROM canvases WHERE id = ? OR lower(title) = lower(?) LIMIT 1",
+                "SELECT id, chat_id, title, type, file_path, updated, content FROM canvases WHERE id = ? OR lower(title) = lower(?) LIMIT 1",
                 (key, key),
             ).fetchone()
             if not row:
                 row = con.execute(
-                    "SELECT id, chat_id, title, type, updated, content FROM canvases WHERE title LIKE ? ORDER BY updated DESC LIMIT 1",
+                    "SELECT id, chat_id, title, type, file_path, updated, content FROM canvases WHERE title LIKE ? ORDER BY updated DESC LIMIT 1",
                     (f"%{key}%",),
                 ).fetchone()
             if not row:
                 return {"error": f"Canvas not found: {key}"}
+            from .db import resolve_canvas_content
             d = dict(row)
-            full_content = decompress_text(d.get("content"))
+            full_content = resolve_canvas_content(d.get("file_path"), d.get("content"))
             total_chars = len(full_content)
             c_off = max(0, int(args.get("offset", 0)))
             c_max = min(120000, max(1000, int(args.get("max_chars", 32000))))

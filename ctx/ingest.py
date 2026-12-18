@@ -1096,6 +1096,9 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                     except Exception:
                         disk_unchanged = False
 
+                from .db import CANVAS_POINTER_PREVIEW_CHARS, is_separate_canvases_db
+                db_c_content = c_content[:CANVAS_POINTER_PREVIEW_CHARS] if is_separate_canvases_db() else c_content
+
                 db_row = con.execute(
                     "SELECT title, type, content, file_path FROM canvases WHERE id=?",
                     (c_id,),
@@ -1105,7 +1108,7 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                     continue
                 db_unchanged = bool(
                     db_row
-                    and db_row["content"] == c_content
+                    and db_row["content"] == db_c_content
                     and db_row["title"] == c_title
                     and db_row["type"] == c_type
                     and db_row["file_path"] == str(file_path)
@@ -1131,7 +1134,7 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                        ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id, title=excluded.title,
                        content=excluded.content, type=excluded.type, file_path=excluded.file_path,
                        workspace=excluded.workspace, updated=excluded.updated""",
-                    (c_id, chat_id, c_title, c_content, c_type, str(file_path), workspace, now_iso),
+                    (c_id, chat_id, c_title, db_c_content, c_type, str(file_path), workspace, now_iso),
                 )
                 rel_canvas_path = file_path.resolve().relative_to(canvases_root).as_posix()
                 changed_canvases.append((c_title, rel_canvas_path))

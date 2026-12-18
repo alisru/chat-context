@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from .storage_codec import TEXT_ZLIB_MAGIC, decompress_text
 
@@ -488,17 +489,24 @@ def migrate_fts_tokenizers(con: sqlite3.Connection) -> dict[str, bool]:
 
 def apply_v170_schema(con: sqlite3.Connection) -> None:
     """Apply v1.7.0 workspace columns, memory_notes_fts, and bi-temporal knowledge graph tables."""
-    for tbl in ("chats", "canvases", "memory_notes"):
+    has_main_canvases = bool(con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'").fetchone())
+    tbls = ("chats", "canvases", "memory_notes") if has_main_canvases else ("chats", "memory_notes")
+    for tbl in tbls:
         cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}
         if "workspace" not in cols:
             con.execute(f"ALTER TABLE {tbl} ADD COLUMN workspace TEXT DEFAULT 'default'")
             con.execute(f"UPDATE {tbl} SET workspace = 'default' WHERE workspace IS NULL OR workspace = ''")
 
     con.execute("CREATE INDEX IF NOT EXISTS idx_chats_workspace ON chats(workspace, updated DESC)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_workspace ON canvases(workspace, updated DESC)")
+    if has_main_canvases:
+        con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_workspace ON canvases(workspace, updated DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_memory_notes_workspace ON memory_notes(workspace, status, updated DESC)")
 
-    _exec_ddl_statements(con, V170_GRAPH_AND_FTS_SCHEMA)
+    if has_main_canvases:
+        _exec_ddl_statements(con, V170_GRAPH_AND_FTS_SCHEMA)
+    else:
+        filtered_v170 = V170_GRAPH_AND_FTS_SCHEMA.split("CREATE VIRTUAL TABLE IF NOT EXISTS canvases_fts")[0]
+        _exec_ddl_statements(con, filtered_v170)
 
     try:
         notes_cnt = con.execute("SELECT count(*) FROM memory_notes").fetchone()[0]
@@ -625,12 +633,28 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
     target_db.parent.mkdir(parents=True, exist_ok=True)
     CANVASES_DIR.mkdir(parents=True, exist_ok=True)
     DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    sep_cv = (db_path is None and workspace is None and is_separate_canvases_db())
+    if sep_cv:
+        init_canvases_db(get_canvases_db_path())
     con = sqlite3.connect(target_db, timeout=30)
     try:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout = 30000")
         _exec_ddl_statements(con, SCHEMA)
         con.commit()
+        if sep_cv:
+            # Remove empty canvases table/triggers from main so attached canvases_db resolves all queries
+            has_cv = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'").fetchone()
+            if has_cv:
+                cnt = con.execute("SELECT COUNT(*) FROM canvases").fetchone()[0]
+                if cnt == 0:
+                    for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
+                        con.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                    con.execute("DROP TABLE IF EXISTS canvases_fts")
+                    con.execute("DROP TABLE IF EXISTS canvases")
+                    con.commit()
+            escaped = str(get_canvases_db_path()).replace("'", "''")
+            con.execute(f"ATTACH DATABASE '{escaped}' AS canvases_db")
         cols = [r[1] for r in con.execute("PRAGMA table_info(chats)")]
         if "url" not in cols:
             con.execute("ALTER TABLE chats ADD COLUMN url TEXT")
@@ -784,6 +808,122 @@ class DecompressingRow:
         return f"DecompressingRow({dict(zip(self._cols, self._vals))!r})"
 
 
+CANVAS_POINTER_PREVIEW_CHARS = 400
+
+CANVASES_STANDALONE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS canvases (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    type TEXT,
+    file_path TEXT,
+    workspace TEXT DEFAULT 'default',
+    updated TEXT NOT NULL,
+    summary TEXT DEFAULT '',
+    tags_json TEXT DEFAULT '{}',
+    project_name TEXT DEFAULT '',
+    first_seen TEXT DEFAULT '',
+    summarized_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_canvases_updated ON canvases(updated DESC);
+CREATE INDEX IF NOT EXISTS idx_canvases_chat ON canvases(chat_id);
+CREATE INDEX IF NOT EXISTS idx_canvases_project ON canvases(project_name, updated DESC);
+CREATE INDEX IF NOT EXISTS idx_canvases_workspace ON canvases(workspace, updated DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS canvases_fts USING fts5(
+    title,
+    content,
+    chat_id UNINDEXED,
+    content='canvases',
+    content_rowid='rowid',
+    tokenize="porter unicode61 remove_diacritics 1"
+);
+
+CREATE TRIGGER IF NOT EXISTS canvases_ai AFTER INSERT ON canvases BEGIN
+    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+    VALUES (new.rowid, new.title, new.content, new.chat_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS canvases_ad AFTER DELETE ON canvases BEGIN
+    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS canvases_au AFTER UPDATE ON canvases BEGIN
+    INSERT INTO canvases_fts(canvases_fts, rowid, title, content, chat_id)
+    VALUES ('delete', old.rowid, old.title, old.content, old.chat_id);
+    INSERT INTO canvases_fts(rowid, title, content, chat_id)
+    VALUES (new.rowid, new.title, new.content, new.chat_id);
+END;
+"""
+
+
+def is_separate_canvases_db() -> bool:
+    """Return True when canvases live in dedicated data/canvases.sqlite instead of chats.sqlite."""
+    env_v = os.environ.get("CHAT_CONTEXT_SEPARATE_CANVASES_DB", "").strip().lower()
+    if env_v in ("1", "true", "yes", "on"):
+        return True
+    if env_v in ("0", "false", "no", "off"):
+        return False
+    cfg_file = ROOT / "config.json"
+    if cfg_file.exists():
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and "separate_canvases_db" in cfg:
+                return bool(cfg["separate_canvases_db"])
+        except Exception:
+            pass
+    return False
+
+
+def get_canvases_db_path() -> Path:
+    """Return the dedicated SQLite path for Canvases index/pointers."""
+    env_p = os.environ.get("CHAT_CONTEXT_CANVASES_DB", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return DB_PATH.parent / "canvases.sqlite"
+
+
+def init_canvases_db(db_path: Path | None = None):
+    """Initialize standalone canvases.sqlite schema (pointer index + FTS5)."""
+    target_db = Path(db_path) if db_path is not None else get_canvases_db_path()
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(target_db, timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=30000")
+        _exec_ddl_statements(con, CANVASES_STANDALONE_SCHEMA)
+        con.commit()
+    finally:
+        con.close()
+
+
+def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
+    """Load full canvas text from `file_path` on disk when available; fall back to stored DB content."""
+    fp = str(file_path or "").strip()
+    if fp:
+        try:
+            p = Path(fp)
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return decompress_text(stored_content or "")
+
+
+def make_canvas_db_content(file_path: str | None, full_content: str) -> str:
+    """Return compact ~400-char preview for DB when `file_path` exists on disk, else full content."""
+    fp = str(file_path or "").strip()
+    if fp:
+        try:
+            if Path(fp).is_file():
+                return (full_content or "")[:CANVAS_POINTER_PREVIEW_CHARS]
+        except OSError:
+            pass
+    return full_content or ""
+
+
 def connect(db_path: Path | None = None, workspace: str | None = None):
     """Fast connection factory for active queries."""
     target_db = Path(db_path) if db_path is not None else (get_workspace_db_path(workspace) if workspace else DB_PATH)
@@ -796,10 +936,132 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
         con.execute("PRAGMA busy_timeout = 60000")
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA temp_store = MEMORY")
+        if db_path is None and is_separate_canvases_db():
+            cv_db = get_canvases_db_path()
+            if cv_db.resolve() != target_db.resolve():
+                if not cv_db.exists():
+                    init_canvases_db(cv_db)
+                escaped = str(cv_db).replace("'", "''")
+                con.execute(f"ATTACH DATABASE '{escaped}' AS canvases_db")
         return con
     except Exception:
         con.close()
         raise
+
+
+def connect_canvases(init: bool = False):
+    """Open a direct connection to data/canvases.sqlite."""
+    target_db = get_canvases_db_path()
+    if init or not target_db.exists():
+        init_canvases_db(target_db)
+    con = sqlite3.connect(target_db, timeout=60, check_same_thread=False)
+    con.row_factory = DecompressingRow
+    con.execute("PRAGMA journal_mode = WAL")
+    con.execute("PRAGMA busy_timeout = 60000")
+    con.execute("PRAGMA synchronous = NORMAL")
+    return con
+
+
+def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict[str, Any]:
+    """Move canvases between chats.sqlite and dedicated data/canvases.sqlite (with optional disk-pointer trimming)."""
+    from .config import load_config, save_config
+    cv_db = get_canvases_db_path()
+    before_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
+
+    if enable:
+        init_canvases_db(cv_db)
+        src = sqlite3.connect(DB_PATH, timeout=60)
+        src.row_factory = DecompressingRow
+        dst = sqlite3.connect(cv_db, timeout=60)
+        migrated = 0
+        trimmed = 0
+        try:
+            has_canvases = src.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
+            ).fetchone()
+            if has_canvases:
+                cols_info = [r[1] for r in src.execute("PRAGMA table_info(canvases)")]
+                rows = src.execute("SELECT * FROM canvases").fetchall()
+                for row in rows:
+                    d = dict(row)
+                    fp = str(d.get("file_path") or "").strip()
+                    raw_c = decompress_text(d.get("content") or "")
+                    store_c = make_canvas_db_content(fp, raw_c) if trim_pointers else raw_c
+                    if trim_pointers and len(store_c) < len(raw_c):
+                        trimmed += 1
+                    dst.execute(
+                        """INSERT OR REPLACE INTO canvases(
+                               id, chat_id, title, content, type, file_path, workspace, updated,
+                               summary, tags_json, project_name, first_seen, summarized_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            d.get("id"), d.get("chat_id") or "", d.get("title") or "", store_c,
+                            d.get("type") or "", fp, d.get("workspace") or "default", d.get("updated") or "",
+                            d.get("summary") or "", d.get("tags_json") or "{}",
+                            d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
+                        ),
+                    )
+                    migrated += 1
+                dst.commit()
+                for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
+                    src.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                src.execute("DROP TABLE IF EXISTS canvases_fts")
+                src.execute("DROP TABLE IF EXISTS canvases")
+                src.commit()
+                src.execute("VACUUM")
+        finally:
+            src.close()
+            dst.close()
+
+        cfg = load_config()
+        cfg["separate_canvases_db"] = True
+        save_config(cfg)
+        after_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
+        canvases_mb = round(cv_db.stat().st_size / (1024 * 1024), 2) if cv_db.exists() else 0.0
+        return {
+            "ok": True,
+            "separate_canvases_db": True,
+            "migrated": migrated,
+            "trimmed_to_pointers": trimmed,
+            "chats_db_before_mb": before_chats_mb,
+            "chats_db_after_mb": after_chats_mb,
+            "canvases_db_mb": canvases_mb,
+        }
+
+    # Disable: move canvases back into chats.sqlite
+    init_db(DB_PATH)
+    src = sqlite3.connect(cv_db, timeout=60) if cv_db.exists() else None
+    dst = sqlite3.connect(DB_PATH, timeout=60)
+    restored = 0
+    try:
+        if src is not None:
+            src.row_factory = DecompressingRow
+            rows = src.execute("SELECT * FROM canvases").fetchall()
+            for row in rows:
+                d = dict(row)
+                dst.execute(
+                    """INSERT OR REPLACE INTO canvases(
+                           id, chat_id, title, content, type, file_path, workspace, updated,
+                           summary, tags_json, project_name, first_seen, summarized_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        d.get("id"), d.get("chat_id") or "", d.get("title") or "", d.get("content") or "",
+                        d.get("type") or "", d.get("file_path") or "", d.get("workspace") or "default",
+                        d.get("updated") or "", d.get("summary") or "", d.get("tags_json") or "{}",
+                        d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
+                    ),
+                )
+                restored += 1
+            dst.commit()
+    finally:
+        if src is not None:
+            src.close()
+        dst.close()
+    cfg = load_config()
+    cfg["separate_canvases_db"] = False
+    save_config(cfg)
+    after_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
+    return {"ok": True, "separate_canvases_db": False, "restored": restored, "chats_db_after_mb": after_chats_mb}
 
 
 def get_scribe_db_path() -> Path:

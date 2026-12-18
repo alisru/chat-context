@@ -1141,8 +1141,9 @@ def chat(cid: str, con=Depends(get_con)):
         {**dict(r), "text": decompress_text(r["text"])}
         for r in con.execute("SELECT idx, role, ts, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,))
     ]
+    from .db import resolve_canvas_content
     canvases = [
-        dict(r)
+        {**dict(r), "content": resolve_canvas_content(r["file_path"], r["content"])}
         for r in con.execute(
             "SELECT id, title, type, file_path, updated, content FROM canvases WHERE chat_id=? ORDER BY updated DESC",
             (cid,),
@@ -2326,13 +2327,16 @@ def _load_canvas_for_harness(canvas_id: str, request: Request, con):
         if res.get("error"):
             raise HTTPException(404, res["error"])
         return res, True, (request.query_params.get("token") or "").strip()
+    from .db import resolve_canvas_content
     row = con.execute(
-        "SELECT id, chat_id, title, content, type, workspace, updated FROM canvases WHERE id = ?",
+        "SELECT id, chat_id, title, content, type, file_path, workspace, updated FROM canvases WHERE id = ?",
         (canvas_id,),
     ).fetchone()
     if not row:
         raise HTTPException(404, f"Canvas not found: {canvas_id}")
-    return dict(row), False, ""
+    out_cv = dict(row)
+    out_cv["content"] = resolve_canvas_content(out_cv.get("file_path"), out_cv.get("content"))
+    return out_cv, False, ""
 
 
 
@@ -5414,6 +5418,26 @@ def api_sync_install_tool(body: dict = Body(default={})):
         return install_tool(tool)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+@app.get("/api/canvases/db-mode")
+def api_get_canvases_db_mode():
+    from .db import DB_PATH, get_canvases_db_path, is_separate_canvases_db
+    cv_db = get_canvases_db_path()
+    return {
+        "ok": True,
+        "separate_canvases_db": is_separate_canvases_db(),
+        "chats_db_mb": round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0,
+        "canvases_db_mb": round(cv_db.stat().st_size / (1024 * 1024), 2) if cv_db.exists() else 0.0,
+    }
+
+
+@app.post("/api/canvases/db-mode")
+def api_set_canvases_db_mode(body: dict = Body(default={})):
+    from .db import migrate_canvases_db
+    enable = bool((body or {}).get("separate_canvases_db", True))
+    trim = bool((body or {}).get("trim_pointers", True))
+    return migrate_canvases_db(enable=enable, trim_pointers=trim)
 
 
 @app.post("/api/sync/connect-gdrive")

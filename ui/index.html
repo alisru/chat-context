@@ -2923,6 +2923,14 @@ load().then(() => {
         <span>Enable Stage-2 Cross-Encoder Reranking (BAAI/bge-reranker-base)</span>
       </label>
 
+      <div style="padding:8px 10px;background:#0f131c;border:1px solid #263042;border-radius:6px;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="chk-separate-canvases-db" />
+          <span>Separate Canvases DB (<code>data/canvases.sqlite</code> — pointer-only index)</span>
+        </label>
+        <div id="canvases-db-stats" style="color:#94a3b8;font-size:11px;margin-top:4px;margin-left:22px;"></div>
+      </div>
+
       <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;">
         <div style="font-weight:600;margin-bottom:8px;">⚙️ Behavior &amp; Link Options</div>
         <div style="display:flex;flex-direction:column;gap:7px;font-size:12px;">
@@ -3872,6 +3880,48 @@ load().then(() => {
   chkRerank.onchange = () => {
     post('/api/config', { rerank_enabled: chkRerank.checked }).catch(() => {});
   };
+
+  const chkSepCanvases = document.getElementById('chk-separate-canvases-db');
+  const cvDbStats = document.getElementById('canvases-db-stats');
+  async function refreshCanvasesDbMode() {
+    if (!chkSepCanvases) return;
+    try {
+      const r = await api('/api/canvases/db-mode');
+      const d = await r.json();
+      chkSepCanvases.checked = !!d.separate_canvases_db;
+      if (cvDbStats) {
+        cvDbStats.textContent = `chats.sqlite: ${d.chats_db_mb} MB` + (d.separate_canvases_db ? ` • canvases.sqlite: ${d.canvases_db_mb} MB` : ' (unified)');
+      }
+    } catch (_) {}
+  }
+  refreshCanvasesDbMode();
+  if (openBtn) {
+    const _origOpenClick = openBtn.onclick;
+    openBtn.onclick = () => { if (_origOpenClick) _origOpenClick(); refreshCanvasesDbMode(); };
+  }
+  if (chkSepCanvases) {
+    chkSepCanvases.onchange = async () => {
+      chkSepCanvases.disabled = true;
+      if (cvDbStats) cvDbStats.textContent = 'Migrating canvases & vacuuming DB...';
+      try {
+        const r = await api('/api/canvases/db-mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ separate_canvases_db: chkSepCanvases.checked, trim_pointers: true }),
+          timeoutMs: 120000,
+        });
+        const d = await r.json();
+        await refreshCanvasesDbMode();
+        if (d.ok && cvDbStats && d.trimmed_to_pointers !== undefined) {
+          cvDbStats.textContent += ` (moved ${d.migrated}, trimmed ${d.trimmed_to_pointers} to pointers)`;
+        }
+      } catch (e) {
+        if (cvDbStats) cvDbStats.textContent = 'Migration error: ' + (e?.message || e);
+      } finally {
+        chkSepCanvases.disabled = false;
+      }
+    };
+  }
 
   const sEn = document.getElementById('setup-scribe-enabled');
   const sMode = document.getElementById('setup-scribe-mode');

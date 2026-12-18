@@ -188,7 +188,8 @@ def get_canvas_outline(con, canvas_id: str = "", title: str = "", workspace: Opt
     row = _fetch_canvas_row(con, canvas_id=canvas_id, title=title, workspace=workspace)
     if not row:
         return {"error": f"Canvas not found: {canvas_id or title}"}
-    text = decompress_text(row["content"] or "")
+    from .db import resolve_canvas_content
+    text = resolve_canvas_content(row["file_path"], row["content"])
     nodes = parse_canvas_outline(text, row["type"] or "")
     return {
         "ok": True,
@@ -234,7 +235,8 @@ def get_canvas_node(
     row = _fetch_canvas_row(con, canvas_id=canvas_id, title=title, workspace=workspace)
     if not row:
         return {"error": f"Canvas not found: {canvas_id or title}"}
-    text = decompress_text(row["content"] or "")
+    from .db import resolve_canvas_content
+    text = resolve_canvas_content(row["file_path"], row["content"])
     lines = text.splitlines()
     total = len(lines)
 
@@ -298,7 +300,8 @@ def patch_canvas_node(
     if mode_clean not in ("replace", "insert_after", "insert_before", "delete"):
         return {"error": f"Invalid mode '{mode_clean}'. Use replace, insert_after, insert_before, or delete."}
 
-    orig_text = decompress_text(row["content"] or "")
+    from .db import resolve_canvas_content
+    orig_text = resolve_canvas_content(row["file_path"], row["content"])
     trailing_nl = orig_text.endswith("\n")
     lines = orig_text.splitlines()
     total = len(lines)
@@ -343,8 +346,17 @@ def patch_canvas_node(
     now = _now_iso()
     doc_hash = _sha256(assembled)
 
-    # Persist updated canvas content in SQLite
-    stored_content = assembled
+    # Persist updated canvas content to disk (if file_path exists) and SQLite (pointer preview if on disk)
+    from .db import make_canvas_db_content
+    fp_str = str(row["file_path"] or "").strip()
+    if fp_str:
+        try:
+            fp_path = Path(fp_str)
+            if fp_path.is_file():
+                fp_path.write_text(assembled, encoding="utf-8")
+        except OSError:
+            pass
+    stored_content = make_canvas_db_content(fp_str, assembled)
     con.execute(
         "UPDATE canvases SET content = ?, updated = ? WHERE id = ?",
         (stored_content, now, row["id"]),
