@@ -118,31 +118,109 @@ git pull origin main</pre>
     </section>
 
     <!-- 3. Tunnels -->
-    <section id="tunnels" class="card rounded-2xl p-6 space-y-4 scroll-mt-20">
+    <section id="tunnels" class="card rounded-2xl p-6 space-y-5 scroll-mt-20">
       <div>
         <h2 class="text-xl font-bold text-white">3. Remote HTTPS Tunnels (For Web AIs)</h2>
-        <p class="mt-1 text-sm text-slate-300">Local IDEs connect directly to <code class="text-cyan-200">http://127.0.0.1:8767</code> or stdio with no tunnel. Web AIs (Gemini, Claude.ai, ChatGPT) require a public <code class="text-cyan-200">https://</code> URL forwarding port <code class="text-cyan-200">8767</code>. Any localhost tunneler works &mdash; pick whichever fits your workflow:</p>
+        <p class="mt-1 text-sm text-slate-300">Local IDEs connect directly to <code class="text-cyan-200">http://127.0.0.1:8767</code> or stdio with no tunnel. Web AIs (Gemini, Claude.ai, ChatGPT) require a public <code class="text-cyan-200">https://</code> URL forwarding port <code class="text-cyan-200">8767</code>. Pick whichever provider fits your workflow and follow the step-by-step setup below:</p>
       </div>
-      <pre># ngrok (1 free static *.ngrok-free.app domain; save your domain to data/ngrok_url.txt for auto-start)
-ngrok config add-authtoken &lt;YOUR_NGROK_AUTHTOKEN&gt;
-ngrok http 8767
 
-# zrok (generous free daily quota; supports reserved permanent URLs)
-zrok enable &lt;YOUR_ZROK_TOKEN&gt;
-zrok share public http://127.0.0.1:8767
+      <div class="rounded-xl border border-cyan-500/35 bg-cyan-950/20 p-4 text-xs sm:text-sm text-slate-200">
+        <strong class="text-cyan-300">Where to paste your tunnel in Chat Context Control Panel:</strong> Open the native Control Panel (launched by <code class="text-cyan-200">start_chat_context.bat</code> or <code class="text-cyan-200">start_control_panel.bat</code>) and locate the <strong>Tunnel</strong> row (or the top <strong>Tunnel</strong> group in the workspace runtime bar). Paste your static domain (for ngrok, saved automatically to <code class="text-slate-200">data/ngrok_url.txt</code>) and authtoken if prompted, then click <strong>Start Tunnel</strong>. Once active, click <strong>Copy MCP URL</strong> to copy the ready-to-paste <code class="text-emerald-300">https://&lt;your-domain&gt;/mcp?token=&lt;YOUR_TOKEN&gt;</code> URL.
+      </div>
 
-# Cloudflare Tunnel (quick ephemeral URL or named persistent tunnel)
-cloudflared tunnel --url http://127.0.0.1:8767
+      <div class="grid gap-4 md:grid-cols-2">
+        <!-- ngrok -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">ngrok (Recommended Quick Setup)</h3>
+            <span class="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-mono-code text-emerald-300">1 Free Static Domain</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>Create a free account at <a href="https://dashboard.ngrok.com/signup" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">dashboard.ngrok.com/signup</a>.</li>
+            <li>Download &amp; install the CLI from <a href="https://ngrok.com/download" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">ngrok.com/download</a> (or click <strong>Install</strong> in Dashboard &rarr; Setup).</li>
+            <li>Copy your authtoken from <a href="https://dashboard.ngrok.com/get-started/your-authtoken" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">your-authtoken</a> and run <code class="text-slate-200">ngrok config add-authtoken &lt;YOUR_AUTHTOKEN&gt;</code>.</li>
+            <li>Claim 1 free static domain at <a href="https://dashboard.ngrok.com/domains" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">dashboard.ngrok.com/domains</a> (e.g. <code class="text-slate-200">your-name.ngrok-free.dev</code>).</li>
+            <li>Start the tunnel (or save the domain in the Control Panel <strong>Tunnel</strong> row and click <strong>Start Tunnel</strong>):</li>
+          </ol>
+          <pre class="text-[11px]">ngrok http 8767 --url &lt;your-domain&gt;.ngrok-free.dev</pre>
+          <p class="text-[11px] text-slate-400">Paste into Gemini / Claude.ai / ChatGPT:<br /><code class="text-emerald-300">https://&lt;your-domain&gt;.ngrok-free.dev/mcp?token=&lt;YOUR_TOKEN&gt;</code></p>
+        </div>
 
-# Tailscale Funnel (free Personal plan, permanent *.ts.net URL)
-tailscale funnel 8767
+        <!-- Tailscale Funnel -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">Tailscale Funnel</h3>
+            <span class="rounded bg-indigo-500/15 px-2 py-0.5 text-[10px] font-mono-code text-indigo-300">Permanent *.ts.net URL</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>Sign up and download Tailscale from <a href="https://tailscale.com/download" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">tailscale.com/download</a>.</li>
+            <li>Enable Funnel on your tailnet following the guide at <a href="https://tailscale.com/kb/1223/funnel" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">tailscale.com/kb/1223/funnel</a>.</li>
+            <li>Run the Funnel command to expose local port <code class="text-slate-200">8767</code> over HTTPS (ports 443/8443/10000):</li>
+          </ol>
+          <pre class="text-[11px]">tailscale funnel 8767</pre>
+          <p class="text-[11px] text-slate-400">Use the printed <code class="text-emerald-300">https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net/mcp?token=&lt;YOUR_TOKEN&gt;</code> URL. Free Personal plan with no browser interstitial warning.</p>
+        </div>
 
-# Microsoft Dev Tunnels (persistent URL, Microsoft or GitHub login)
-devtunnel host -p 8767 --allow-anonymous
+        <!-- zrok -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">zrok (OpenZiti)</h3>
+            <span class="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-mono-code text-emerald-300">Generous Free Quota</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>Create an account at <a href="https://zrok.io" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">zrok.io</a> and review setup docs at <a href="https://docs.zrok.io" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">docs.zrok.io</a>.</li>
+            <li>Download the latest binary from <a href="https://github.com/openziti/zrok/releases" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">github.com/openziti/zrok/releases</a>.</li>
+            <li>Enable your environment token, then reserve a persistent public share pointing to port <code class="text-slate-200">8767</code>:</li>
+          </ol>
+          <pre class="text-[11px]">zrok enable &lt;token&gt;
+zrok reserve public http://127.0.0.1:8767
+zrok share reserved &lt;your-reserved-token&gt;</pre>
+          <p class="text-[11px] text-slate-400">Append <code class="text-emerald-300">/mcp?token=&lt;YOUR_TOKEN&gt;</code> to the reserved HTTPS URL.</p>
+        </div>
 
-# Zero-install SSH options (temporary URLs)
-ssh -p 443 -R0:127.0.0.1:8767 a.pinggy.io
-ssh -R 80:127.0.0.1:8767 nokey@localhost.run</pre>
+        <!-- Cloudflare Tunnel -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">Cloudflare Tunnel (<code class="text-cyan-200">cloudflared</code>)</h3>
+            <span class="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-mono-code text-slate-300">Quick or Named</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>Download <code class="text-slate-200">cloudflared</code> from <a href="https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">Cloudflare Downloads</a>.</li>
+            <li>For an instant temporary URL (changes each restart), run a quick tunnel:</li>
+          </ol>
+          <pre class="text-[11px]">cloudflared tunnel --url http://127.0.0.1:8767</pre>
+          <p class="text-[11px] text-slate-400"><strong>Permanent named tunnel:</strong> Sign in to the Zero Trust dashboard at <a href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">one.dash.cloudflare.com</a> to map your own domain to <code class="text-slate-200">http://127.0.0.1:8767</code>.</p>
+        </div>
+
+        <!-- Microsoft Dev Tunnels -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">Microsoft Dev Tunnels</h3>
+            <span class="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-mono-code text-slate-300">MS / GitHub Login</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>Install the <code class="text-slate-200">devtunnel</code> CLI using <a href="https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">Microsoft Dev Tunnels Get Started</a>.</li>
+            <li>Sign in (<code class="text-slate-200">devtunnel user login</code>) and host port <code class="text-slate-200">8767</code> publicly:</li>
+          </ol>
+          <pre class="text-[11px]">devtunnel host -p 8767 --allow-anonymous</pre>
+          <p class="text-[11px] text-slate-400">Copy the generated <code class="text-emerald-300">https://...devtunnels.ms</code> URL and append <code class="text-emerald-300">/mcp?token=&lt;YOUR_TOKEN&gt;</code>.</p>
+        </div>
+
+        <!-- Pinggy -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-cyan-300">Pinggy (Zero-Install SSH)</h3>
+            <span class="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-code text-amber-300">Quick Testing</span>
+          </div>
+          <ol class="list-decimal space-y-1.5 pl-5 text-xs text-slate-300">
+            <li>No binary required &mdash; visit <a href="https://pinggy.io" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">pinggy.io</a> and <a href="https://pinggy.io/docs/" target="_blank" rel="noopener" class="text-cyan-300 underline hover:text-cyan-200">pinggy.io/docs</a> for options.</li>
+            <li>Open a terminal and start an HTTPS tunnel over SSH:</li>
+          </ol>
+          <pre class="text-[11px]">ssh -p 443 -R0:127.0.0.1:8767 a.pinggy.io</pre>
+          <p class="text-[11px] text-slate-400">Free anonymous tunnels expire after a short session; upgrade for persistent domains.</p>
+        </div>
+      </div>
+
       <div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/75">
         <table class="w-full min-w-[620px] text-left text-xs">
           <thead>
@@ -156,10 +234,10 @@ ssh -R 80:127.0.0.1:8767 nokey@localhost.run</pre>
           <tbody class="divide-y divide-slate-800/70 text-slate-300">
             <tr><td class="px-3 py-2 font-semibold text-white">ngrok (Free)</td><td class="px-3 py-2 text-emerald-300">Yes (.bat / Panel)</td><td class="px-3 py-2">1 free dev domain</td><td class="px-3 py-2 text-slate-400">Free monthly cap; browser interstitial</td></tr>
             <tr><td class="px-3 py-2 font-semibold text-white">Tailscale Funnel</td><td class="px-3 py-2 text-emerald-300">Yes (CLI / Panel)</td><td class="px-3 py-2">Yes (*.ts.net)</td><td class="px-3 py-2 text-slate-400">Free Personal plan; ports 443/8443/10000</td></tr>
-            <tr><td class="px-3 py-2 font-semibold text-white">zrok</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">Yes (reserved)</td><td class="px-3 py-2 text-slate-400">Free daily quota; interstitial until card added</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">zrok</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">Yes (reserved)</td><td class="px-3 py-2 text-slate-400">Free daily quota; persistent reserved shares</td></tr>
             <tr><td class="px-3 py-2 font-semibold text-white">Cloudflare Tunnel</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">With your own domain</td><td class="px-3 py-2 text-slate-400">Quick <code class="text-slate-200">trycloudflare.com</code> URL changes on restart</td></tr>
             <tr><td class="px-3 py-2 font-semibold text-white">MS Dev Tunnels</td><td class="px-3 py-2 text-slate-400">CLI command</td><td class="px-3 py-2">Yes</td><td class="px-3 py-2 text-slate-400">Requires Microsoft or GitHub login</td></tr>
-            <tr><td class="px-3 py-2 font-semibold text-white">Pinggy / localhost.run</td><td class="px-3 py-2 text-slate-400">Zero-install SSH</td><td class="px-3 py-2">Paid / Account</td><td class="px-3 py-2 text-slate-400">Best for quick testing (session time limits)</td></tr>
+            <tr><td class="px-3 py-2 font-semibold text-white">Pinggy</td><td class="px-3 py-2 text-slate-400">Zero-install SSH</td><td class="px-3 py-2">Paid / Account</td><td class="px-3 py-2 text-slate-400">Best for quick testing (session time limits)</td></tr>
           </tbody>
         </table>
       </div>
