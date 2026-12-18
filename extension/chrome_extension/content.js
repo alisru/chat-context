@@ -3863,6 +3863,9 @@
     const cleanTurnClone = (node) => {
       if (!node) return null;
       const clone = node.cloneNode(true);
+      clone.querySelectorAll('action-card').forEach((card) => {
+        if (isGeminiPermissionCard(card)) card.remove();
+      });
       clone.querySelectorAll('button, [role="button"], .sr-only, .cdk-visually-hidden, mat-icon, [aria-hidden="true"]').forEach((x) => x.remove());
       return clone;
     };
