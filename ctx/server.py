@@ -4021,18 +4021,32 @@ def _search_canvases_fts(con, domain_tokens: list[str], phrase: str = "", worksp
 
     cv_rows = None
     try:
-        fts_expr = " OR ".join(fts_terms)
-        cv_rows = con.execute(
-            f"""SELECT cv.id, cv.chat_id, cv.title, substr(cv.content, 1, 2000) AS content, cv.type, cv.updated,
-                       COALESCE(cv.workspace, 'default') AS workspace
-                FROM canvases_fts f
-                JOIN canvases cv ON cv.rowid = f.rowid
-                WHERE canvases_fts MATCH ?
-                  AND length(cv.content) >= 60{ws_clause}
-                ORDER BY bm25(canvases_fts) ASC, cv.updated DESC
-                LIMIT ?""",
-            (fts_expr, *ws_params, int(limit)),
-        ).fetchall()
+        if len(fts_terms) >= 2:
+            and_expr = " AND ".join(fts_terms)
+            cv_rows = con.execute(
+                f"""SELECT cv.id, cv.chat_id, cv.title, substr(cv.content, 1, 2000) AS content, cv.type, cv.updated,
+                           COALESCE(cv.workspace, 'default') AS workspace
+                    FROM canvases_fts f
+                    JOIN canvases cv ON cv.rowid = f.rowid
+                    WHERE canvases_fts MATCH ?
+                      AND length(cv.content) >= 60{ws_clause}
+                    ORDER BY bm25(canvases_fts) ASC, cv.updated DESC
+                    LIMIT ?""",
+                (and_expr, *ws_params, int(limit)),
+            ).fetchall()
+        if not cv_rows:
+            fts_expr = " OR ".join(fts_terms)
+            cv_rows = con.execute(
+                f"""SELECT cv.id, cv.chat_id, cv.title, substr(cv.content, 1, 2000) AS content, cv.type, cv.updated,
+                           COALESCE(cv.workspace, 'default') AS workspace
+                    FROM canvases_fts f
+                    JOIN canvases cv ON cv.rowid = f.rowid
+                    WHERE canvases_fts MATCH ?
+                      AND length(cv.content) >= 60{ws_clause}
+                    ORDER BY bm25(canvases_fts) ASC, cv.updated DESC
+                    LIMIT ?""",
+                (fts_expr, *ws_params, int(limit)),
+            ).fetchall()
     except Exception:
         cv_rows = None
 
