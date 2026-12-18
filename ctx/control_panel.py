@@ -620,6 +620,13 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     except Exception:
         pass
 
+    if platform.system().lower() == "windows":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("chat_context.desktop.app")
+        except Exception:
+            pass
+
     root = tk.Tk()
     if not show_console:
         root.withdraw()
@@ -628,6 +635,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         _ico_path = ctrl.root_dir / "ui" / "icon.ico"
         if _ico_path.is_file():
             root.iconbitmap(default=str(_ico_path))
+            root.after(50, lambda: _apply_windows_app_icon(title=root.title(), ico_path=_ico_path))
     except Exception:
         pass
     root.geometry("980x680")
