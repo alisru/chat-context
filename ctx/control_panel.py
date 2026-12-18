@@ -34,6 +34,35 @@ from typing import Any, Callable
 DEFAULT_PORT = 8767
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
+_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|api_key|key)=)([^&\s\"'\]\)]+)", re.IGNORECASE)
+_BEARER_TOKEN_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)([^\s\"',;\]\)]+)", re.IGNORECASE)
+
+
+def mask_log_secrets(line: str, api_token: str = "", show_api_key: bool = False) -> str:
+    """Mask query tokens, Bearer tokens, and exact API_TOKEN matches in Console log lines."""
+    if show_api_key or not line:
+        return line
+    out = _QUERY_TOKEN_RE.sub(r"\1[HIDDEN]", line)
+    out = _BEARER_TOKEN_RE.sub(r"\1[HIDDEN]", out)
+    tok = (api_token or "").strip()
+    if tok and len(tok) >= 4:
+        out = out.replace(tok, "[HIDDEN]")
+    return out
+
+
+def _read_current_api_token(root_dir: Path) -> str:
+    for env_name in ("CHAT_CONTEXT_TOKEN", "API_TOKEN"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    tok_file = root_dir / "data" / "api_token.txt"
+    try:
+        if tok_file.is_file():
+            return tok_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
+
 
 # ── Pure Process / Status Controller (testable headless without GUI) ─────────
 
@@ -804,18 +833,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     rhead.pack(fill="x", padx=10, pady=(10, 6))
     tk.Label(rhead, text="Live Server & MCP Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 10, "bold")).pack(side="left")
 
-    keep_running_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(
-        rhead,
-        text="Keep server running on close",
-        variable=keep_running_var,
-        bg=PANEL,
-        fg=MUTED,
-        selectcolor=BG,
-        activebackground=PANEL,
-        activeforeground=FG,
-        font=("Segoe UI", 8),
-    ).pack(side="right", padx=(8, 0))
+    current_api_token = _read_current_api_token(ctrl.root_dir)
+    raw_log_lines: list[str] = []
+    max_log_lines = 5000
+
+    show_api_key_var = tk.BooleanVar(value=False)
 
     log_frame = tk.Frame(right, bg=PANEL)
     log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -838,10 +860,36 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     log_txt.pack(side="left", fill="both", expand=True)
     sb_log.pack(side="right", fill="y")
 
+    def render_all_logs() -> None:
+        show_key = bool(show_api_key_var.get())
+        at_bottom = log_txt.yview()[1] >= 0.99
+        log_txt.configure(state="normal")
+        log_txt.delete("1.0", "end")
+        if raw_log_lines:
+            masked = [mask_log_secrets(ln, api_token=current_api_token, show_api_key=show_key) for ln in raw_log_lines]
+            log_txt.insert("end", "\n".join(masked) + "\n")
+        if at_bottom:
+            log_txt.see("end")
+        log_txt.configure(state="disabled")
+
     def clear_logs() -> None:
+        raw_log_lines.clear()
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
+
+    tk.Checkbutton(
+        rhead,
+        text="Show API key",
+        variable=show_api_key_var,
+        command=render_all_logs,
+        bg=PANEL,
+        fg=MUTED,
+        selectcolor=BG,
+        activebackground=PANEL,
+        activeforeground=FG,
+        font=("Segoe UI", 8),
+    ).pack(side="right", padx=(8, 0))
 
     make_btn(rhead, "Clear Logs", clear_logs).pack(side="right")
 
@@ -960,8 +1008,12 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 line = log_q.get_nowait()
             except queue.Empty:
                 break
+            raw_log_lines.append(line)
+            if len(raw_log_lines) > max_log_lines:
+                del raw_log_lines[:-max_log_lines]
+            shown_line = mask_log_secrets(line, api_token=current_api_token, show_api_key=bool(show_api_key_var.get()))
             log_txt.configure(state="normal")
-            log_txt.insert("end", line + "\n")
+            log_txt.insert("end", shown_line + "\n")
             log_txt.see("end")
             log_txt.configure(state="disabled")
             drained += 1
@@ -1106,8 +1158,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 icon.stop()
             except Exception:
                 pass
-        if force or not keep_running_var.get():
-            ctrl.shutdown_all()
+        ctrl.shutdown_all()
         try:
             root.destroy()
         except Exception:
@@ -1118,13 +1169,6 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         mp = main_app_proc.get("proc")
         if mp is not None and mp.poll() is None:
             root.iconify()
-            return
-        # If keeping server running, hide to system tray (preserving live logs) or fall back to taskbar minimize
-        if keep_running_var.get():
-            if _ensure_tray_icon():
-                root.withdraw()
-            else:
-                root.iconify()
             return
         shutdown_app()
 
@@ -1148,7 +1192,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             main_app_proc["proc"] = proc
             if proc is not None:
                 proc.wait()
-                # Main Workspace closed — close Console and shut down server/tunnel (unless keep_running is checked)
+                # Main Workspace closed — close Console and shut down server/tunnel
                 root.after(0, shutdown_app)
 
     if not show_console:
