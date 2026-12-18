@@ -5495,6 +5495,28 @@ def api_set_config(body: dict = Body(...)):
     return {"ok": True, "config": cur}
 
 
+@app.get("/api/update/check")
+def api_update_check():
+    from .self_dev import check_git_update
+    return check_git_update(ROOT)
+
+
+@app.post("/api/update/apply")
+def api_update_apply(body: dict = Body(default={})):
+    from .self_dev import apply_git_update, request_server_restart
+    install_deps = bool((body or {}).get("install_deps", False))
+    res = apply_git_update(ROOT, install_deps=install_deps)
+    if res.get("ok") and res.get("updated"):
+        try:
+            restart_res = request_server_restart(
+                reason=f"Auto-update applied ({res.get('prev_head', '')} -> {res.get('new_head', '')})",
+                root_dir=ROOT,
+            )
+            res["restart"] = restart_res
+        except Exception as exc:
+            res["restart"] = {"ok": False, "error": str(exc)}
+    return res
+
 
 @app.get("/api/setup/status")
 def api_setup_status():
