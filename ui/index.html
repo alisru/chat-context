@@ -4750,6 +4750,11 @@ if (_skillsBtn) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   }
 
+  function showPmError(msg) {
+    pmConflictBanner.className = 'pm-banner conflict';
+    pmConflictBanner.innerHTML = '<strong>⚠️ Project Board Error:</strong> ' + escPm(msg);
+  }
+
   async function loadPmBoard() {
     const qs = new URLSearchParams();
     if (pmState.project) qs.set('project', pmState.project);
@@ -4757,12 +4762,12 @@ if (_skillsBtn) {
     if (pmState.readyOnly) qs.set('ready_only', 'true');
     if (pmState.includeDone) qs.set('include_done', 'true');
     try {
-      const r = await fetch('/api/tasks/board?' + qs.toString());
+      const r = await api('/api/tasks/board?' + qs.toString());
       const data = await r.json();
       pmState.lastData = data;
       renderPmBoard(data);
     } catch (e) {
-      pmCols.innerHTML = '<div style="padding:16px;color:#fca5a5;">Failed to load project board: ' + escPm(e) + '</div>';
+      pmCols.innerHTML = '<div style="padding:16px;color:#fca5a5;">Failed to load project board: ' + escPm(e?.message || e) + '</div>';
     }
   }
 
@@ -4872,20 +4877,28 @@ if (_skillsBtn) {
         col.classList.remove('drag-over');
         const noteId = parseInt(e.dataTransfer.getData('text/plain'), 10);
         if (!noteId) return;
-        await fetch('/api/tasks/move', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note_id: noteId, task_status: col.dataset.col })
-        });
-        loadPmBoard();
+        try {
+          await api('/api/tasks/move', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ note_id: noteId, task_status: col.dataset.col })
+          });
+          loadPmBoard();
+        } catch (err) {
+          showPmError(err?.message || err);
+        }
       });
     });
     pmCols.querySelectorAll('[data-move]').forEach(btn => {
       btn.onclick = async () => {
-        await fetch('/api/tasks/move', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note_id: parseInt(btn.dataset.id, 10), task_status: btn.dataset.move })
-        });
-        loadPmBoard();
+        try {
+          await api('/api/tasks/move', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ note_id: parseInt(btn.dataset.id, 10), task_status: btn.dataset.move })
+          });
+          loadPmBoard();
+        } catch (err) {
+          showPmError(err?.message || err);
+        }
       };
     });
     pmCols.querySelectorAll('[data-supersede]').forEach(btn => {
@@ -4893,11 +4906,15 @@ if (_skillsBtn) {
         const oldId = parseInt(btn.dataset.supersede, 10);
         const newTitle = prompt(`Replacement title for task #${oldId} (old card moves to was_like + cancelled):`);
         if (!newTitle || !newTitle.trim()) return;
-        await fetch('/api/tasks/supersede', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ old_note_id: oldId, title: newTitle.trim(), content: newTitle.trim() })
-        });
-        loadPmBoard();
+        try {
+          await api('/api/tasks/supersede', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ old_note_id: oldId, title: newTitle.trim(), content: newTitle.trim() })
+          });
+          loadPmBoard();
+        } catch (err) {
+          showPmError(err?.message || err);
+        }
       };
     });
   }
@@ -4939,31 +4956,35 @@ if (_skillsBtn) {
     const title = (document.getElementById('pm-in-title')?.value || '').trim();
     if (!title) return;
     const depsRaw = (document.getElementById('pm-in-deps')?.value || '').split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n) && n > 0);
-    const r = await fetch('/api/tasks/create', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title,
-        content: (document.getElementById('pm-in-content')?.value || '').trim() || title,
-        project_name: (document.getElementById('pm-in-project')?.value || '').trim(),
-        gluon_vertex: document.getElementById('pm-in-vertex')?.value || 'can_be',
-        priority: document.getElementById('pm-in-priority')?.value || 'p2',
-        depends_on: depsRaw,
-      })
-    });
-    const res = await r.json();
-    if (res.gluon_conflicts && res.gluon_conflicts.length) {
-      pmConflictBanner.className = 'pm-banner conflict';
-      pmConflictBanner.innerHTML = '<strong>⚠️ Semantic Gluon Opposition Detected:</strong> ' + res.gluon_conflicts.map(c =>
-        `${escPm(c.vector)} vs #${c.against_note_id} (${escPm(c.against_title)})${c.inherited_from_parent ? ' [Inherited from Parent Project]' : ''} → auto-set to <strong>${escPm(res.task_status)}</strong>`
-      ).join(' | ');
-    } else {
-      pmConflictBanner.className = 'pm-banner';
-      pmConflictBanner.innerHTML = '';
+    try {
+      const r = await api('/api/tasks/create', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          content: (document.getElementById('pm-in-content')?.value || '').trim() || title,
+          project_name: (document.getElementById('pm-in-project')?.value || '').trim(),
+          gluon_vertex: document.getElementById('pm-in-vertex')?.value || 'can_be',
+          priority: document.getElementById('pm-in-priority')?.value || 'p2',
+          depends_on: depsRaw,
+        })
+      });
+      const res = await r.json();
+      if (res.gluon_conflicts && res.gluon_conflicts.length) {
+        pmConflictBanner.className = 'pm-banner conflict';
+        pmConflictBanner.innerHTML = '<strong>⚠️ Semantic Gluon Opposition Detected:</strong> ' + res.gluon_conflicts.map(c =>
+          `${escPm(c.vector)} vs #${c.against_note_id} (${escPm(c.against_title)})${c.inherited_from_parent ? ' [Inherited from Parent Project]' : ''} → auto-set to <strong>${escPm(res.task_status)}</strong>`
+        ).join(' | ');
+      } else {
+        pmConflictBanner.className = 'pm-banner';
+        pmConflictBanner.innerHTML = '';
+      }
+      document.getElementById('pm-in-title').value = '';
+      document.getElementById('pm-in-content').value = '';
+      document.getElementById('pm-in-deps').value = '';
+      loadPmBoard();
+    } catch (err) {
+      showPmError(err?.message || err);
     }
-    document.getElementById('pm-in-title').value = '';
-    document.getElementById('pm-in-content').value = '';
-    document.getElementById('pm-in-deps').value = '';
-    loadPmBoard();
   });
 
   // Verbatim Prompt Exporter modal
@@ -4980,24 +5001,28 @@ if (_skillsBtn) {
     const outEl = document.getElementById('pe-result');
     outEl.style.display = 'block';
     outEl.textContent = 'Scanning verbatim user prompts...';
-    const r = await fetch('/api/export/prompts', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query: q,
-        match_mode: document.getElementById('pe-in-mode')?.value || 'keyword',
-        source: document.getElementById('pe-in-source')?.value || '',
-        match_messages_only: true,
-        clean: false,
-        dedupe_repeated: false,
-      })
-    });
-    const res = await r.json();
-    if (res.error) { outEl.textContent = 'Error: ' + res.error; return; }
-    const ac = res.ask_counts || {};
-    outEl.textContent =
-      `Matched Prompts: ${ac.total_matching_prompts ?? res.messages_returned} across ${ac.unique_chats ?? res.chats_matched} chat(s)\n` +
-      `First Asked: ${ac.first_asked || '—'}\nLast Asked: ${ac.last_asked || '—'}\n` +
-      `Saved To: ${res.out_path || 'data/exports/'}`;
+    try {
+      const r = await api('/api/export/prompts', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: q,
+          match_mode: document.getElementById('pe-in-mode')?.value || 'keyword',
+          source: document.getElementById('pe-in-source')?.value || '',
+          match_messages_only: true,
+          clean: false,
+          dedupe_repeated: false,
+        })
+      });
+      const res = await r.json();
+      if (res.error) { outEl.textContent = 'Error: ' + res.error; return; }
+      const ac = res.ask_counts || {};
+      outEl.textContent =
+        `Matched Prompts: ${ac.total_matching_prompts ?? res.messages_returned} across ${ac.unique_chats ?? res.chats_matched} chat(s)\n` +
+        `First Asked: ${ac.first_asked || '—'}\nLast Asked: ${ac.last_asked || '—'}\n` +
+        `Saved To: ${res.out_path || 'data/exports/'}`;
+    } catch (err) {
+      outEl.textContent = 'Error: ' + (err?.message || err);
+    }
   });
 })();
 </script>

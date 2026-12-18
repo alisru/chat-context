@@ -424,7 +424,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'ACTIVE_TAB_PING') {
-    reportActiveTab(request.url || sender?.tab?.url || '', request.title || sender?.tab?.title || '');
+    const pingUrl = request.url || sender?.tab?.url || '';
+    reportActiveTab(pingUrl, request.title || sender?.tab?.title || '');
+    if (pingUrl.startsWith('https://gemini.google.com/')) {
+      pollPendingCanvasPatches().catch(() => {});
+    }
     sendResponse({ ok: true, success: true });
     return false;
   }
@@ -989,8 +993,22 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect)
 
 
 // ── Live Surgical Canvas Patch Relay (MCP -> Open Gemini Canvas DOM) ───────
+const CANVAS_PATCH_ALARM = 'cc_poll_canvas_patches';
 let _canvasPatchLastSeq = 0;
+let _canvasPatchSeqLoaded = false;
 let _canvasPatchPolling = false;
+
+async function _loadCanvasPatchSeq() {
+  if (_canvasPatchSeqLoaded) return _canvasPatchLastSeq;
+  _canvasPatchSeqLoaded = true;
+  try {
+    const stored = await chrome.storage?.session?.get(['canvasPatchLastSeq']);
+    if (typeof stored?.canvasPatchLastSeq === 'number' && stored.canvasPatchLastSeq > _canvasPatchLastSeq) {
+      _canvasPatchLastSeq = stored.canvasPatchLastSeq;
+    }
+  } catch (_) {}
+  return _canvasPatchLastSeq;
+}
 
 async function pollPendingCanvasPatches() {
   if (_canvasPatchPolling) return;
@@ -998,15 +1016,14 @@ async function pollPendingCanvasPatches() {
   try {
     const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
     if (!tabs || tabs.length === 0) return;
-    const baseUrl = (typeof activeBaseUrl === 'string' && activeBaseUrl)
-      ? activeBaseUrl.replace(/\/+$/, '')
-      : 'http://127.0.0.1:8767';
-    const r = await fetch(`${baseUrl}/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`);
+    await _loadCanvasPatchSeq();
+    const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, {}, 4000);
     if (!r.ok) return;
     const d = await r.json();
     const patches = Array.isArray(d.patches) ? d.patches : [];
     if (typeof d.latest_seq === 'number' && d.latest_seq > _canvasPatchLastSeq) {
       _canvasPatchLastSeq = d.latest_seq;
+      try { await chrome.storage?.session?.set({ canvasPatchLastSeq: _canvasPatchLastSeq }); } catch (_) {}
     }
     for (const patch of patches) {
       for (const tab of tabs) {
@@ -1032,27 +1049,66 @@ async function pollPendingCanvasPatches() {
   }
 }
 
-setInterval(pollPendingCanvasPatches, 2500);
+function _ensureCanvasPatchAlarm() {
+  try {
+    if (!chrome.alarms) return;
+    chrome.alarms.get(CANVAS_PATCH_ALARM, (existing) => {
+      if (chrome.runtime.lastError || !existing) {
+        try {
+          chrome.alarms.create(CANVAS_PATCH_ALARM, { periodInMinutes: 0.5 });
+        } catch (_) {
+          try { chrome.alarms.create(CANVAS_PATCH_ALARM, { periodInMinutes: 1 }); } catch (__) {}
+        }
+      }
+    });
+  } catch (_) {}
+}
+
+try {
+  chrome.alarms?.onAlarm?.addListener((alarm) => {
+    if (alarm?.name === CANVAS_PATCH_ALARM) {
+      pollPendingCanvasPatches().catch(() => {});
+    }
+  });
+  chrome.runtime?.onInstalled?.addListener(() => _ensureCanvasPatchAlarm());
+  chrome.runtime?.onStartup?.addListener(() => _ensureCanvasPatchAlarm());
+  chrome.tabs?.onActivated?.addListener(() => pollPendingCanvasPatches().catch(() => {}));
+  _ensureCanvasPatchAlarm();
+} catch (_) {}
+
+// Fast poll while SW is awake (MV3 alarm + tab/ping events resume after SW idle suspension)
+setInterval(() => { pollPendingCanvasPatches().catch(() => {}); }, 2500);
 
 
 // ── Media Harvesting Relay (content.js -> local /api/media/upload) ──
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || (msg.action !== 'UPLOAD_MEDIA' && msg.action !== 'GET_STORAGE_SETTINGS')) return false;
-  const base = (typeof activeBaseUrl !== 'undefined' && activeBaseUrl) ? activeBaseUrl : 'http://127.0.0.1:8767';
   if (msg.action === 'GET_STORAGE_SETTINGS') {
-    fetch(`${base}/api/storage/settings`)
-      .then(r => r.json())
-      .then(data => sendResponse({ ok: true, settings: data.settings || data }))
-      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    apiFetch('/api/storage/settings', {}, 8000)
+      .then(async (r) => {
+        if (!r.ok) {
+          const txt = await r.text().catch(() => '');
+          return sendResponse({ ok: false, status: r.status, error: formatHttpError(r.status, r.statusText, txt) });
+        }
+        const data = await r.json();
+        sendResponse({ ok: true, settings: data.settings || data });
+      })
+      .catch((err) => sendResponse(makeErrorResponse(err)));
     return true;
   }
-  fetch(`${base}/api/media/upload`, {
+  apiFetch('/api/media/upload', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(msg.payload || {}),
-  })
-    .then(r => r.json())
-    .then(data => sendResponse(data))
-    .catch(err => sendResponse({ ok: false, error: String(err) }));
+  }, 20000)
+    .then(async (r) => {
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        return sendResponse({ ok: false, status: r.status, error: formatHttpError(r.status, r.statusText, txt) });
+      }
+      const data = await r.json();
+      sendResponse(data);
+    })
+    .catch((err) => sendResponse(makeErrorResponse(err)));
   return true;
 });

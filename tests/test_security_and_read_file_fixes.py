@@ -234,6 +234,33 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
         self.assertIn("Chat Context.lnk", names)
         self.assertIn("Chat Context Control Panel.lnk", names)
 
+    def test_read_file_outline_and_consolidated_skills_routing(self):
+        proj = self.root / "outline_proj"
+        proj.mkdir()
+        mod = proj / "sample.py"
+        mod.write_text(
+            "class Alpha:\n    def run(self):\n        return 1\n\ndef helper(x):\n    return x + 1\n",
+            encoding="utf-8",
+        )
+        config.save_config({"allowed_folders": [str(proj)]})
+
+        out = mcp_server._call_tool(
+            "canvases",
+            {"mode": "read_file", "items": [{"path": str(mod), "zoom": "outline"}]},
+        )
+        self.assertTrue(out.get("batch"))
+        item = out["files"][0]
+        self.assertTrue(item.get("outline"))
+        sym_names = [s["name"] for s in item["symbols"]]
+        self.assertIn("Alpha", sym_names)
+        self.assertIn("Alpha.run", sym_names)
+        self.assertIn("helper", sym_names)
+
+        # Consolidated skills tool must route mode='list' instead of returning Unknown tool
+        sk = mcp_server._call_tool("skills", {"mode": "list"})
+        self.assertNotIn("error", sk)
+        self.assertIsInstance(sk, dict)
+
 
 if __name__ == "__main__":
     unittest.main()

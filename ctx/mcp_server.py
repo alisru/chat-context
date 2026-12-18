@@ -1632,42 +1632,6 @@ def _call_tool(name: str, args: dict):
             if k not in ("action", "args") and k not in sub_args:
                 sub_args[k] = v
         return _call_tool(action, sub_args)
-    if name in ("list_skills", "get_skill", "save_skill_to_library", "sync_skills_to_local_agents"):
-        from . import skills_library
-        if name == "list_skills":
-            if bool(args.get("harvest", False)):
-                skills_library.harvest_all_skills(overwrite=False)
-            return skills_library.list_skills(
-                query=str(args.get("query") or ""),
-                include_local_agents=bool(args.get("include_local_agents", True)),
-            )
-        if name == "get_skill":
-            sname = str(args.get("name") or "").strip()
-            if not sname:
-                return {"error": "name is required"}
-            return skills_library.get_skill(
-                name=sname,
-                include_resources=bool(args.get("include_resources", False)),
-                include_local_agents=bool(args.get("include_local_agents", True)),
-            )
-        if name == "save_skill_to_library":
-            sname = str(args.get("name") or "").strip()
-            scontent = str(args.get("content") or "")
-            if not sname or not scontent.strip():
-                return {"error": "name and content are required"}
-            return skills_library.save_skill_to_library(
-                name=sname,
-                content=scontent,
-                description=str(args.get("description") or ""),
-                resources=args.get("resources") if isinstance(args.get("resources"), dict) else None,
-                overwrite=bool(args.get("overwrite", False)),
-            )
-        if name == "sync_skills_to_local_agents":
-            return skills_library.sync_skills_to_local_agents(
-                targets=args.get("targets") if isinstance(args.get("targets"), list) else None,
-                skill_names=args.get("skill_names") if isinstance(args.get("skill_names"), list) else None,
-                overwrite=bool(args.get("overwrite", True)),
-            )
     from .server import pack as api_pack, related as api_related, search as api_search
     # Unified 12-tool mode routing (preserves all legacy tool names as internal aliases)
     _mode = str(args.get("mode") or "").strip().lower()
@@ -1757,6 +1721,43 @@ def _call_tool(name: str, args: dict):
             "unfinished": "unfinished_ideas",
             "concept_evolution": "concept_evolution",
         }.get(_mode, "get_morning_radar")
+
+    if name in ("list_skills", "get_skill", "save_skill_to_library", "sync_skills_to_local_agents"):
+        from . import skills_library
+        if name == "list_skills":
+            if bool(args.get("harvest", False)):
+                skills_library.harvest_all_skills(overwrite=False)
+            return skills_library.list_skills(
+                query=str(args.get("query") or ""),
+                include_local_agents=bool(args.get("include_local_agents", True)),
+            )
+        if name == "get_skill":
+            sname = str(args.get("name") or "").strip()
+            if not sname:
+                return {"error": "name is required"}
+            return skills_library.get_skill(
+                name=sname,
+                include_resources=bool(args.get("include_resources", False)),
+                include_local_agents=bool(args.get("include_local_agents", True)),
+            )
+        if name == "save_skill_to_library":
+            sname = str(args.get("name") or "").strip()
+            scontent = str(args.get("content") or "")
+            if not sname or not scontent.strip():
+                return {"error": "name and content are required"}
+            return skills_library.save_skill_to_library(
+                name=sname,
+                content=scontent,
+                description=str(args.get("description") or ""),
+                resources=args.get("resources") if isinstance(args.get("resources"), dict) else None,
+                overwrite=bool(args.get("overwrite", False)),
+            )
+        if name == "sync_skills_to_local_agents":
+            return skills_library.sync_skills_to_local_agents(
+                targets=args.get("targets") if isinstance(args.get("targets"), list) else None,
+                skill_names=args.get("skill_names") if isinstance(args.get("skill_names"), list) else None,
+                overwrite=bool(args.get("overwrite", True)),
+            )
 
     con = connect()
     try:
@@ -3540,18 +3541,59 @@ def _call_tool(name: str, args: dict):
                 if not cand.exists() or not cand.is_file():
                     return {"error": f"File not found: {cand}"}
                 zip_entry = str(spec.get("zip_entry") or "").strip()
+                outline_only = bool(spec.get("outline", False)) or str(spec.get("zoom") or "").strip().lower() == "outline"
+                if outline_only and cand.suffix.lower() != ".zip":
+                    raw_full = cand.read_text(encoding="utf-8", errors="replace")
+                    file_sha256 = _hashlib.sha256(raw_full.encode("utf-8", errors="replace")).hexdigest()
+                    total_lines = raw_full.count("\n") + (1 if raw_full and not raw_full.endswith("\n") else 0)
+                    symbols: list[dict] = []
+                    ext_l = cand.suffix.lower()
+                    if ext_l == ".py":
+                        try:
+                            import ast as _ast
+                            tree = _ast.parse(raw_full, filename=str(cand))
+                            for node in tree.body:
+                                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                                    kind = "class" if isinstance(node, _ast.ClassDef) else ("async def" if isinstance(node, _ast.AsyncFunctionDef) else "def")
+                                    end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                                    symbols.append({"line": node.lineno, "end_line": end_ln, "kind": kind, "name": node.name})
+                                    if isinstance(node, _ast.ClassDef):
+                                        for sub in node.body:
+                                            if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                                                sub_end = getattr(sub, "end_lineno", sub.lineno) or sub.lineno
+                                                symbols.append({"line": sub.lineno, "end_line": sub_end, "kind": "method", "name": f"{node.name}.{sub.name}"})
+                        except SyntaxError:
+                            pass
+                    if not symbols:
+                        sym_rx = re.compile(
+                            r"^\s*(?:(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)|class\s+([A-Za-z0-9_$]+)|(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\(|@app\.(?:get|post|put|delete|patch)\([\"']([^\"']+)[\"']|def\s+([A-Za-z0-9_]+)|#{1,3}\s+(.+))"
+                        )
+                        for ln_no, ln_txt in enumerate(raw_full.splitlines(), 1):
+                            m = sym_rx.match(ln_txt)
+                            if m:
+                                label = next((g for g in m.groups() if g), "").strip()[:100]
+                                if label:
+                                    symbols.append({"line": ln_no, "name": label})
+                    return {
+                        "path": str(cand),
+                        "outline": True,
+                        "total_lines": total_lines,
+                        "sha256": file_sha256,
+                        "symbol_count": len(symbols),
+                        "symbols": symbols[:300],
+                    }
                 start_line = int(spec.get("start_line") or 0)
                 end_line = int(spec.get("end_line") or 0)
                 if start_line > 0:
                     offset = start_line - 1
                     if end_line >= start_line:
-                        lim = min(400, max(1, end_line - start_line + 1))
+                        lim = min(1000, max(1, end_line - start_line + 1))
                     else:
-                        lim = min(400, max(1, int(spec.get("limit") or 120)))
+                        lim = min(1000, max(1, int(spec.get("limit") or 250)))
                 else:
                     offset = max(0, int(spec.get("offset") or 0))
-                    lim = min(400, max(1, int(spec.get("limit") or 120)))
-                max_stream_bytes = 256 * 1024
+                    lim = min(1000, max(1, int(spec.get("limit") or 250)))
+                max_stream_bytes = 512 * 1024
 
                 def _stream_lines(text_stream):
                     collected = []
@@ -3647,12 +3689,12 @@ def _call_tool(name: str, args: dict):
 
             if batch_reqs is not None:
                 results_batch = []
-                remaining_chars = 64000
+                remaining_chars = 120000
                 for spec in batch_reqs[:20]:
                     if not isinstance(spec, dict):
                         results_batch.append({"error": "Each item must be an object with path"})
                         continue
-                    item_budget = max(1000, min(16000, remaining_chars))
+                    item_budget = max(2000, min(32000, remaining_chars))
                     res_item = _read_one_file(spec, budget_chars=item_budget)
                     results_batch.append(res_item)
                     remaining_chars = max(0, remaining_chars - len(str(res_item.get("content") or "")))
@@ -3665,7 +3707,7 @@ def _call_tool(name: str, args: dict):
                     "files": results_batch,
                 }
 
-            return _read_one_file(args, budget_chars=32000)
+            return _read_one_file(args, budget_chars=64000)
 
         if name == "continue_chat":
             chat_name = str(args.get("chat_name") or "").strip()
