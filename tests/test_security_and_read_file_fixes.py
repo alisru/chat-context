@@ -75,7 +75,7 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
             self.assertIn("sandbox", csp)
             self.assertNotIn("allow-same-origin", csp)
 
-            r_svg = self.client.get("/api/media/svg_sec_1")
+            r_svg = self.client.get("/api/media/svg_sec_1/file")
             self.assertEqual(r_svg.status_code, 200)
             self.assertEqual(r_svg.headers.get("x-content-type-options"), "nosniff")
             self.assertEqual(r_svg.headers.get("content-security-policy"), "sandbox")
