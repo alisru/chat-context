@@ -1405,16 +1405,16 @@ CORE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "setup_shortcuts", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
                 "recursive": {"type": "boolean", "default": False, "description": "Optional recursive traversal for mode='list_files'"},
                 "old_text": {"type": "string", "default": "", "description": "Exact unique text to replace for mode='patch_file'"},
                 "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional SHA-256 guard for mode='patch_file'"},
                 "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet (mode='patch_file')"},
                 "edits": {"type": "array", "description": "Optional multi-hunk atomic edits for a single file (mode='patch_file'): [{old_text, new_text, mode?}]", "items": {"type": "object"}},
-                "patches": {"type": "array", "description": "Optional all-or-nothing multi-file batch edits (mode='patch_file'): [{path, edits?|old_text?, new_text?, expected_sha256?}]", "items": {"type": "object"}},
+                "patches": {"type": "array", "description": "Optional all-or-nothing multi-file batch edits (mode='patch_file'): [{path, edits?|old_text?, new_text?, expected_sha256?, create_if_missing?}]", "items": {"type": "object"}},
                 "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
-                "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob for mode='run_tests'"},
+                "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob or comma-separated test files for mode='run_tests'"},
                 "lines": {"type": "integer", "default": 100, "description": "Tail line count for mode='read_logs' (1-500, always secret-masked)"},
                 "agent_id": {"type": "string", "default": "", "description": "Optional agent identifier for mode='patch_file' attribution or mode='read_ledger'/'list_staged' filter"},
                 "staged_id": {"type": "string", "default": "", "description": "Staged edit ID for mode='apply_staged' or mode='drop_staged'"},
@@ -1715,6 +1715,8 @@ def _call_tool(name: str, args: dict):
             name = "apply_staged_edit"
         elif _mode == "drop_staged":
             name = "drop_staged_edit"
+        elif _mode == "setup_shortcuts":
+            name = "setup_app_shortcuts"
         elif _mode == "outline":
             name = "get_canvas_outline"
         elif _mode == "get_node":
@@ -2464,6 +2466,13 @@ def _call_tool(name: str, args: dict):
         if name == "drop_staged_edit":
             from .self_dev import drop_staged_edit
             return drop_staged_edit(staged_id=str(args.get("staged_id") or ""))
+
+        if name == "setup_app_shortcuts":
+            from .self_dev import setup_app_shortcuts
+            return setup_app_shortcuts(
+                target_dir=(str(args.get("path") or "").strip() or None),
+                shortcuts=(args.get("items") if isinstance(args.get("items"), list) and args.get("items") else None),
+            )
 
         if name == "git" or name in (
             "git_info", "git_repo_info", "git_status", "git_diff", "git_log",
@@ -3400,7 +3409,13 @@ def _call_tool(name: str, args: dict):
             eff_context = _ctx_val if _ctx_val > 0 else _ctx_defaults[zoom_mode]
             use_zoom_slicer = (zoom_mode != "line") or (eff_context > 0)
             from .self_dev import slice_match_span
-            skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "data"}
+            skip_dirs = {
+                ".git", "node_modules", "__pycache__", ".venv", "venv", "data",
+                "canvases", "canvases - Copy", "dev_archive", "benchmarks", "drawing_board", "exports", "versions", "backups",
+            }
+            if req_path:
+                req_parts_lower = {p.lower() for p in Path(req_path).parts}
+                skip_dirs = {d for d in skip_dirs if d.lower() not in req_parts_lower}
             targets = []
             if req_path:
                 raw_p = Path(req_path).expanduser()
@@ -3499,133 +3514,158 @@ def _call_tool(name: str, args: dict):
             import zipfile
             from .config import get_allowed_folders
             roots = get_allowed_folders()
-            req_path = str(args.get("path") or "").strip()
-            if not req_path:
-                return {"error": "path is required", "allowed_folders": [str(r) for r in roots]}
-            cand = Path(req_path).expanduser()
-            if not cand.is_absolute():
-                matched = None
-                for base in [db.ROOT, *roots]:
-                    p = (base / cand).resolve()
-                    if any(p == r or p.is_relative_to(r) for r in roots) and p.exists():
-                        matched = p
-                        break
-                if matched is None:
-                    return {"error": f"Relative path not found in allowed_folders: {req_path}", "allowed_folders": [str(r) for r in roots]}
-                cand = matched
-            else:
-                cand = cand.resolve()
-                if not any(cand == r or cand.is_relative_to(r) for r in roots):
-                    return {"error": "Path is outside configured allowed_folders", "allowed_folders": [str(r) for r in roots]}
-            if not cand.exists() or not cand.is_file():
-                return {"error": f"File not found: {cand}"}
-            zip_entry = str(args.get("zip_entry") or "").strip()
-            start_line = int(args.get("start_line") or 0)
-            end_line = int(args.get("end_line") or 0)
-            if start_line > 0:
-                offset = start_line - 1
-                if end_line >= start_line:
-                    lim = min(400, max(1, end_line - start_line + 1))
+            batch_reqs = args.get("items") if isinstance(args.get("items"), list) and args.get("items") else (
+                args.get("files") if isinstance(args.get("files"), list) and args.get("files") else None
+            )
+
+            def _read_one_file(spec: dict, budget_chars: int = 32000) -> dict:
+                req_path = str(spec.get("path") or "").strip()
+                if not req_path:
+                    return {"error": "path is required", "allowed_folders": [str(r) for r in roots]}
+                cand = Path(req_path).expanduser()
+                if not cand.is_absolute():
+                    matched = None
+                    for base in [db.ROOT, *roots]:
+                        p = (base / cand).resolve()
+                        if any(p == r or p.is_relative_to(r) for r in roots) and p.exists():
+                            matched = p
+                            break
+                    if matched is None:
+                        return {"error": f"Relative path not found in allowed_folders: {req_path}", "allowed_folders": [str(r) for r in roots]}
+                    cand = matched
                 else:
-                    lim = min(400, max(1, int(args.get("limit") or 120)))
-            else:
-                offset = max(0, int(args.get("offset") or 0))
-                lim = min(400, max(1, int(args.get("limit") or 120)))
-            max_chars = 32000
-            max_stream_bytes = 256 * 1024
+                    cand = cand.resolve()
+                    if not any(cand == r or cand.is_relative_to(r) for r in roots):
+                        return {"error": "Path is outside configured allowed_folders", "allowed_folders": [str(r) for r in roots]}
+                if not cand.exists() or not cand.is_file():
+                    return {"error": f"File not found: {cand}"}
+                zip_entry = str(spec.get("zip_entry") or "").strip()
+                start_line = int(spec.get("start_line") or 0)
+                end_line = int(spec.get("end_line") or 0)
+                if start_line > 0:
+                    offset = start_line - 1
+                    if end_line >= start_line:
+                        lim = min(400, max(1, end_line - start_line + 1))
+                    else:
+                        lim = min(400, max(1, int(spec.get("limit") or 120)))
+                else:
+                    offset = max(0, int(spec.get("offset") or 0))
+                    lim = min(400, max(1, int(spec.get("limit") or 120)))
+                max_stream_bytes = 256 * 1024
 
-            def _stream_lines(text_stream):
-                collected = []
-                collected_bytes = 0
-                truncated = False
-                has_more = False
-                for idx, raw_line in enumerate(itertools.islice(text_stream, offset, offset + lim + 1)):
-                    if idx == lim:
-                        has_more = True
-                        break
-                    line = raw_line.rstrip("\r\n")
-                    line_bytes = len(line.encode("utf-8", errors="replace"))
-                    if collected_bytes + line_bytes > max_stream_bytes:
-                        remaining = max(0, max_stream_bytes - collected_bytes)
-                        if remaining > 0:
-                            collected.append(line[:remaining])
-                        truncated = True
-                        has_more = True
-                        break
-                    collected.append(line)
-                    collected_bytes += line_bytes + 1
-                return collected, has_more, truncated
-
-            file_sha256 = None
-            total_lines = None
-            if cand.suffix.lower() == ".zip":
-                with zipfile.ZipFile(cand, "r") as zf:
-                    if not zip_entry:
-                        entries = [
-                            {"name": info.filename, "size": info.file_size, "compressed_size": info.compress_size}
-                            for info in zf.infolist()
-                            if not info.is_dir()
-                        ]
-                        return {"path": str(cand), "type": "zip", "entry_count": len(entries), "entries": entries[:200]}
-                    try:
-                        zf.getinfo(zip_entry)
-                    except KeyError:
-                        return {"error": f"Entry not found in zip: {zip_entry}"}
-                    with zf.open(zip_entry, "r") as zraw:
-                        with io.TextIOWrapper(zraw, encoding="utf-8", errors="replace") as ztext:
-                            sliced, has_more, byte_truncated = _stream_lines(ztext)
-            else:
-                # Single-pass stream: collect requested window while computing total_lines and SHA-256
-                hasher = _hashlib.sha256()
-                sliced = []
-                collected_bytes = 0
-                byte_truncated = False
-                has_more = False
-                total_lines = 0
-                with cand.open("r", encoding="utf-8", errors="replace") as ftext:
-                    for ln_idx, raw_line in enumerate(ftext):
-                        total_lines += 1
-                        hasher.update(raw_line.encode("utf-8", errors="replace"))
-                        if ln_idx < offset:
-                            continue
-                        if ln_idx >= offset + lim:
+                def _stream_lines(text_stream):
+                    collected = []
+                    collected_bytes = 0
+                    truncated = False
+                    has_more = False
+                    for idx, raw_line in enumerate(itertools.islice(text_stream, offset, offset + lim + 1)):
+                        if idx == lim:
                             has_more = True
-                            continue
-                        if byte_truncated:
-                            has_more = True
-                            continue
+                            break
                         line = raw_line.rstrip("\r\n")
                         line_bytes = len(line.encode("utf-8", errors="replace"))
                         if collected_bytes + line_bytes > max_stream_bytes:
                             remaining = max(0, max_stream_bytes - collected_bytes)
                             if remaining > 0:
-                                sliced.append(line[:remaining])
-                            byte_truncated = True
+                                collected.append(line[:remaining])
+                            truncated = True
                             has_more = True
-                            continue
-                        sliced.append(line)
+                            break
+                        collected.append(line)
                         collected_bytes += line_bytes + 1
-                file_sha256 = hasher.hexdigest()
+                    return collected, has_more, truncated
 
-            from .ingest import redact_secrets
-            raw_joined = "\n".join(sliced)
-            body = redact_secrets(raw_joined)
-            was_redacted = body != raw_joined
-            if len(body) > max_chars:
-                body = body[:max_chars] + "\n...[truncated at 32KB]..."
-            elif byte_truncated:
-                body = body + "\n...[truncated at 256KB stream cap]..."
-            return {
-                "path": str(cand),
-                "zip_entry": zip_entry or None,
-                "offset": offset,
-                "returned_lines": len(sliced),
-                "total_lines": total_lines,
-                "sha256": file_sha256,
-                "has_more": has_more,
-                "redacted": was_redacted,
-                "content": body,
-            }
+                file_sha256 = None
+                total_lines = None
+                if cand.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(cand, "r") as zf:
+                        if not zip_entry:
+                            entries = [
+                                {"name": info.filename, "size": info.file_size, "compressed_size": info.compress_size}
+                                for info in zf.infolist()
+                                if not info.is_dir()
+                            ]
+                            return {"path": str(cand), "type": "zip", "entry_count": len(entries), "entries": entries[:200]}
+                        try:
+                            zf.getinfo(zip_entry)
+                        except KeyError:
+                            return {"error": f"Entry not found in zip: {zip_entry}"}
+                        with zf.open(zip_entry, "r") as zraw:
+                            with io.TextIOWrapper(zraw, encoding="utf-8", errors="replace") as ztext:
+                                sliced, has_more, byte_truncated = _stream_lines(ztext)
+                else:
+                    hasher = _hashlib.sha256()
+                    sliced = []
+                    collected_bytes = 0
+                    byte_truncated = False
+                    has_more = False
+                    total_lines = 0
+                    with cand.open("r", encoding="utf-8", errors="replace") as ftext:
+                        for ln_idx, raw_line in enumerate(ftext):
+                            total_lines += 1
+                            hasher.update(raw_line.encode("utf-8", errors="replace"))
+                            if ln_idx < offset:
+                                continue
+                            if ln_idx >= offset + lim:
+                                has_more = True
+                                continue
+                            if byte_truncated:
+                                has_more = True
+                                continue
+                            line = raw_line.rstrip("\r\n")
+                            line_bytes = len(line.encode("utf-8", errors="replace"))
+                            if collected_bytes + line_bytes > max_stream_bytes:
+                                remaining = max(0, max_stream_bytes - collected_bytes)
+                                if remaining > 0:
+                                    sliced.append(line[:remaining])
+                                byte_truncated = True
+                                has_more = True
+                                continue
+                            sliced.append(line)
+                            collected_bytes += line_bytes + 1
+                    file_sha256 = hasher.hexdigest()
+
+                from .ingest import redact_secrets
+                raw_joined = "\n".join(sliced)
+                body = redact_secrets(raw_joined)
+                was_redacted = body != raw_joined
+                if len(body) > budget_chars:
+                    body = body[:budget_chars] + f"\n...[truncated at {budget_chars} chars]..."
+                elif byte_truncated:
+                    body = body + "\n...[truncated at 256KB stream cap]..."
+                return {
+                    "path": str(cand),
+                    "zip_entry": zip_entry or None,
+                    "offset": offset,
+                    "returned_lines": len(sliced),
+                    "total_lines": total_lines,
+                    "sha256": file_sha256,
+                    "has_more": has_more,
+                    "redacted": was_redacted,
+                    "content": body,
+                }
+
+            if batch_reqs is not None:
+                results_batch = []
+                remaining_chars = 64000
+                for spec in batch_reqs[:20]:
+                    if not isinstance(spec, dict):
+                        results_batch.append({"error": "Each item must be an object with path"})
+                        continue
+                    item_budget = max(1000, min(16000, remaining_chars))
+                    res_item = _read_one_file(spec, budget_chars=item_budget)
+                    results_batch.append(res_item)
+                    remaining_chars = max(0, remaining_chars - len(str(res_item.get("content") or "")))
+                    if remaining_chars <= 0:
+                        break
+                return {
+                    "batch": True,
+                    "count": len(results_batch),
+                    "truncated_batch": len(batch_reqs) > len(results_batch),
+                    "files": results_batch,
+                }
+
+            return _read_one_file(args, budget_chars=32000)
 
         if name == "continue_chat":
             chat_name = str(args.get("chat_name") or "").strip()
@@ -4322,8 +4362,8 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
     if tname in _TIER_CHAT_TOOLS:
         return True, ""
 
-    # Explicitly block server restart, test runner & console log inspection on all scoped tiers
-    if tname in ("request_server_restart", "run_local_tests", "read_console_logs"):
+    # Explicitly block server restart, test runner, console logs & shortcut setup on all scoped tiers
+    if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "setup_app_shortcuts"):
         return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
 
     # Unified canvases tool: strictly enforce mode allowlist

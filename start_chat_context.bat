@@ -57,4 +57,10 @@ where ngrok >nul 2>nul && (
   )
 )
 
+if not exist "Chat Context.lnk" (
+  if exist ".venv\Scripts\pythonw.exe" (
+    ".venv\Scripts\pythonw.exe" -m ctx.self_dev --setup-shortcuts >nul 2>nul
+  )
+)
+
 call "%~dp0start_control_panel.bat" %*

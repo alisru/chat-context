@@ -30,6 +30,8 @@ SetupIconFile=..\ui\icon.ico
 Source: "..\*"; DestDir: "{app}"; Excludes: ".venv,.venv\*,.git,.git\*,__pycache__,*\__pycache__\*,*.pyc,data\*,workspaces\*,logs\*,installer\dist\*,drawing_board\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
+Name: "{app}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-m ctx.control_panel"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"
+Name: "{app}\Chat Context Tray"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"
 Name: "{group}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"
 Name: "{userstartup}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"; Tasks: autostart
 

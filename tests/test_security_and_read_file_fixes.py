@@ -60,9 +60,9 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
             svg_fp.parent.mkdir(parents=True, exist_ok=True)
             svg_fp.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")
             con.execute(
-                "INSERT INTO media_assets(id, chat_id, source, rel_path, mime_type, ext, size_bytes, sha256, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                ("svg_sec_1", "c1", "test", rel_svg, "image/svg+xml", ".svg", 75, "abc123", "2026-12-19T00:00:00Z"),
+                "INSERT INTO media_assets(id, chat_id, role, source_url, mime_type, original_mime, ext, byte_size, sha256, rel_path, created) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("svg_sec_1", "c1", "assistant", "", "image/svg+xml", "image/svg+xml", ".svg", 75, "abc123", rel_svg, "2026-12-19T00:00:00Z"),
             )
             con.commit()
         finally:
@@ -180,6 +180,59 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
         )
         self.assertFalse(res_outside["ok"])
         self.assertIn("writable_folders", res_outside["error"])
+
+    def test_batch_read_files_and_batch_create_if_missing_and_setup_shortcuts_dry_run(self):
+        proj = self.root / "batch_proj"
+        (proj / "ui").mkdir(parents=True)
+        f1 = proj / "a.py"
+        f2 = proj / "b.py"
+        ico = proj / "ui" / "icon.ico"
+        f1.write_text("A1 = 1\nA2 = 2\nA3 = 3\n", encoding="utf-8")
+        f2.write_text("B1 = 10\nB2 = 20\n", encoding="utf-8")
+        ico.write_bytes(b"\x00\x00\x01\x00")
+
+        config.save_config({"allowed_folders": [str(proj)]})
+        self_dev.save_self_dev_config(
+            {"allow_local_write": True, "auto_git_checkpoint": False, "writable_folders": [str(proj)]},
+            root_dir=self.root,
+        )
+
+        # 1. Batch read via canvases(mode='read_file', items=[...])
+        br = mcp_server._call_tool(
+            "canvases",
+            {
+                "mode": "read_file",
+                "items": [
+                    {"path": str(f1), "start_line": 2, "end_line": 3},
+                    {"path": str(f2), "start_line": 1, "end_line": 1},
+                ],
+            },
+        )
+        self.assertTrue(br.get("batch"))
+        self.assertEqual(br["count"], 2)
+        self.assertEqual(br["files"][0]["content"], "A2 = 2\nA3 = 3")
+        self.assertEqual(br["files"][1]["content"], "B1 = 10")
+
+        # 2. Batch patch with create_if_missing=True for a new file alongside an edit
+        f3 = proj / "sub" / "new_mod.py"
+        bp = self_dev.patch_local_files_batch(
+            [
+                {"path": str(f1), "old_text": "A2 = 2", "new_text": "A2 = 22"},
+                {"path": str(f3), "create_if_missing": True, "new_text": "C1 = 300\n"},
+            ],
+            root_dir=self.root,
+        )
+        self.assertTrue(bp["ok"], bp)
+        self.assertEqual(bp["count"], 2)
+        self.assertIn("A2 = 22", f1.read_text(encoding="utf-8"))
+        self.assertEqual(f3.read_text(encoding="utf-8"), "C1 = 300\n")
+
+        # 3. setup_app_shortcuts dry-run validates allowlist, icon, and planned shortcuts
+        sc = self_dev.setup_app_shortcuts(target_dir=proj, dry_run=True, root_dir=self.root)
+        self.assertTrue(sc["ok"], sc)
+        names = [s["name"] for s in sc["shortcuts"]]
+        self.assertIn("Chat Context.lnk", names)
+        self.assertIn("Chat Context Control Panel.lnk", names)
 
 
 if __name__ == "__main__":

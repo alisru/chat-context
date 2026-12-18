@@ -1224,53 +1224,66 @@ def patch_local_files_batch(
 
         # Phase 1: full in-memory validation for every file
         for p_idx, item, target, matched_root in resolved_items:
-            if not target.is_file():
-                return {"ok": False, "error": f"File not found: {target}", "failed_path": str(target)}
-
-            original = target.read_text(encoding="utf-8")
-            old_hash = _sha256_text(original)
-            exp_sha = str(item.get("expected_sha256") or "").strip()
-            if exp_sha and exp_sha != old_hash:
-                return {
-                    "ok": False,
-                    "error": f"expected_sha256 mismatch for {target}",
-                    "failed_path": str(target),
-                    "current_sha256": old_hash,
-                }
-
+            create_if_missing = bool(item.get("create_if_missing", False))
             edits_list = item.get("edits")
             old_text = str(item.get("old_text") or "")
             new_text = str(item.get("new_text") or "")
             start_line = int(item.get("start_line") or 0)
             end_line = int(item.get("end_line") or 0)
+            exp_sha = str(item.get("expected_sha256") or "").strip()
             item_agent_id = _sanitize_agent_id(str(item.get("agent_id") or "") or batch_caller_id)
 
+            is_create = False
             hunk_count = 1
-            if edits_list is not None:
-                if old_text or start_line > 0 or end_line > 0:
-                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): do not combine edits with old_text or start_line/end_line", "failed_path": str(target)}
-                updated_opt, edit_err = _apply_multi_hunk_edits(original, edits_list)
-                if edit_err or updated_opt is None:
-                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): {edit_err}", "failed_path": str(target)}
-                updated = updated_opt
-                hunk_count = len(edits_list)
-            elif old_text:
-                cnt = original.count(old_text)
-                if cnt == 0:
-                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text not found", "failed_path": str(target)}
-                if cnt > 1:
-                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text matched {cnt} times", "failed_path": str(target)}
-                updated = original.replace(old_text, new_text, 1)
-            elif start_line > 0 and end_line >= start_line:
-                lines = original.splitlines(keepends=True)
-                if end_line > len(lines):
-                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): end_line {end_line} exceeds file length {len(lines)}", "failed_path": str(target)}
-                replacement = new_text
-                if replacement and not replacement.endswith("\n") and lines[end_line - 1].endswith("\n"):
-                    replacement += "\n"
-                updated = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:])
+            if not target.is_file():
+                if target.exists():
+                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): Path exists and is not a file", "failed_path": str(target)}
+                if not create_if_missing:
+                    return {"ok": False, "error": f"File not found: {target}", "failed_path": str(target)}
+                if exp_sha:
+                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): Cannot use expected_sha256 when creating a new file", "failed_path": str(target)}
+                if old_text or start_line > 0 or end_line > 0 or edits_list is not None:
+                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text, edits, and start_line/end_line must be empty when creating a new file", "failed_path": str(target)}
+                is_create = True
+                original = ""
+                old_hash = ""
+                updated = new_text
             else:
-                return {"ok": False, "error": f"patches[{p_idx}] ({target}): provide edits, old_text, or start_line+end_line", "failed_path": str(target)}
+                original = target.read_text(encoding="utf-8")
+                old_hash = _sha256_text(original)
+                if exp_sha and exp_sha != old_hash:
+                    return {
+                        "ok": False,
+                        "error": f"expected_sha256 mismatch for {target}",
+                        "failed_path": str(target),
+                        "current_sha256": old_hash,
+                    }
+
+                if edits_list is not None:
+                    if old_text or start_line > 0 or end_line > 0:
+                        return {"ok": False, "error": f"patches[{p_idx}] ({target}): do not combine edits with old_text or start_line/end_line", "failed_path": str(target)}
+                    updated_opt, edit_err = _apply_multi_hunk_edits(original, edits_list)
+                    if edit_err or updated_opt is None:
+                        return {"ok": False, "error": f"patches[{p_idx}] ({target}): {edit_err}", "failed_path": str(target)}
+                    updated = updated_opt
+                    hunk_count = len(edits_list)
+                elif old_text:
+                    cnt = original.count(old_text)
+                    if cnt == 0:
+                        return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text not found", "failed_path": str(target)}
+                    if cnt > 1:
+                        return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text matched {cnt} times", "failed_path": str(target)}
+                    updated = original.replace(old_text, new_text, 1)
+                elif start_line > 0 and end_line >= start_line:
+                    lines = original.splitlines(keepends=True)
+                    if end_line > len(lines):
+                        return {"ok": False, "error": f"patches[{p_idx}] ({target}): end_line {end_line} exceeds file length {len(lines)}", "failed_path": str(target)}
+                    replacement = new_text
+                    if replacement and not replacement.endswith("\n") and lines[end_line - 1].endswith("\n"):
+                        replacement += "\n"
+                    updated = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:])
+                else:
+                    return {"ok": False, "error": f"patches[{p_idx}] ({target}): provide edits, old_text, or start_line+end_line", "failed_path": str(target)}
 
             pre_ok, pre_err = _validate_syntax_text(target, updated)
             if not pre_ok:
@@ -1284,6 +1297,7 @@ def patch_local_files_batch(
             staged.append({
                 "target": target,
                 "matched_root": matched_root,
+                "created": is_create,
                 "original": original,
                 "updated": updated,
                 "old_hash": old_hash,
@@ -1310,26 +1324,35 @@ def patch_local_files_batch(
         try:
             for entry in staged:
                 target = entry["target"]
-                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-                backup_path = backup_dir / f"{ts}_{entry['old_hash'][:8]}_{target.name}.bak"
-                _atomic_write_text(backup_path, entry["original"])
+                backup_path_str = ""
+                if entry.get("created"):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+                    backup_path = backup_dir / f"{ts}_{entry['old_hash'][:8]}_{target.name}.bak"
+                    _atomic_write_text(backup_path, entry["original"])
+                    backup_path_str = str(backup_path)
                 _atomic_write_text(target, entry["updated"])
-                entry["backup_path"] = str(backup_path)
+                entry["backup_path"] = backup_path_str
                 written.append(entry)
                 syn_ok, syn_err = _validate_syntax(target)
                 if not syn_ok:
                     raise ValueError(f"Post-write syntax validation failed for {target}: {syn_err}")
                 results.append({
                     "path": str(target),
+                    "created": bool(entry.get("created")),
                     "agent_id": entry["agent_id"],
                     "old_sha256": entry["old_hash"],
                     "new_sha256": entry["new_hash"],
-                    "backup_path": str(backup_path),
+                    "backup_path": backup_path_str,
                 })
         except Exception as exc:
             for entry in reversed(written):
                 try:
-                    _atomic_write_text(entry["target"], entry["original"])
+                    if entry.get("created"):
+                        entry["target"].unlink(missing_ok=True)
+                    else:
+                        _atomic_write_text(entry["target"], entry["original"])
                 except Exception:
                     pass
             return {
@@ -1343,7 +1366,7 @@ def patch_local_files_batch(
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "agent_id": entry["agent_id"],
                 "path": str(entry["target"]),
-                "mode": "batch",
+                "mode": "batch_create" if entry.get("created") else "batch",
                 "hunks": entry["hunks"],
                 "sha_before": entry["old_hash"],
                 "sha_after": entry["new_hash"],
@@ -1372,9 +1395,13 @@ def run_local_tests(
             "ok": False,
             "error": "Self-dev tools are disabled. Enable 'Allow MCP File Edits' or 'Allow MCP Restart' in the Control Panel first.",
         }
-    pat = (pattern or "test_*.py").strip()
-    if not re.match(r"^[A-Za-z0-9_*.-]+$", pat):
-        return {"ok": False, "error": f"Invalid test pattern: {pat}"}
+    raw_pat = (pattern or "test_*.py").strip()
+    patterns = [p.strip() for p in raw_pat.split(",") if p.strip()]
+    if not patterns:
+        patterns = ["test_*.py"]
+    for pat in patterns:
+        if not re.match(r"^[A-Za-z0-9_*.-]+$", pat):
+            return {"ok": False, "error": f"Invalid test pattern: {pat}"}
 
     t0 = time.time()
     py = sys.executable
@@ -1390,11 +1417,24 @@ def run_local_tests(
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run([py, "-m", "unittest", "discover", "-s", "tests", "-p", pat, "-q"], **kwargs)
+    if len(patterns) == 1:
+        cmd = [py, "-m", "unittest", "discover", "-s", "tests", "-p", patterns[0], "-q"]
+    else:
+        runner_code = (
+            "import sys, unittest; "
+            "loader = unittest.TestLoader(); "
+            "suite = unittest.TestSuite(); "
+            "[suite.addTests(loader.discover('tests', pattern=p)) for p in sys.argv[1:]]; "
+            "res = unittest.TextTestRunner(verbosity=1).run(suite); "
+            "raise SystemExit(0 if res.wasSuccessful() else 1)"
+        )
+        cmd = [py, "-c", runner_code, *patterns]
+    res = subprocess.run(cmd, **kwargs)
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
     return {
         "ok": res.returncode == 0,
         "returncode": res.returncode,
+        "patterns": patterns,
         "elapsed_s": round(time.time() - t0, 2),
         "output": combined[-4000:],
     }
@@ -2290,3 +2330,235 @@ def git_push(
         "stderr": stderr,
         "message": msg,
     }
+
+
+def _create_windows_lnk(
+    lnk_path: Path,
+    target_path: Path,
+    *,
+    arguments: str = "",
+    working_dir: Path | None = None,
+    icon_path: Path | None = None,
+    description: str = "",
+    window_style: int = 1,
+) -> tuple[bool, str]:
+    """Create a Windows .lnk shortcut via PowerShell WScript.Shell using env vars (zero shell interpolation)."""
+    if os.name != "nt":
+        return False, "Windows .lnk creation is only supported on Windows"
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($env:CC_LNK_PATH); "
+        "$sc.TargetPath = $env:CC_LNK_TARGET; "
+        "if ($env:CC_LNK_ARGS) { $sc.Arguments = $env:CC_LNK_ARGS }; "
+        "if ($env:CC_LNK_WORKDIR) { $sc.WorkingDirectory = $env:CC_LNK_WORKDIR }; "
+        "if ($env:CC_LNK_ICON) { $sc.IconLocation = $env:CC_LNK_ICON }; "
+        "if ($env:CC_LNK_DESC) { $sc.Description = $env:CC_LNK_DESC }; "
+        "$sc.WindowStyle = [int]$env:CC_LNK_STYLE; "
+        "$sc.Save()"
+    )
+    env = dict(os.environ)
+    env["CC_LNK_PATH"] = str(lnk_path)
+    env["CC_LNK_TARGET"] = str(target_path)
+    env["CC_LNK_ARGS"] = arguments or ""
+    env["CC_LNK_WORKDIR"] = str(working_dir or target_path.parent)
+    env["CC_LNK_ICON"] = f"{icon_path},0" if icon_path else ""
+    env["CC_LNK_DESC"] = description or ""
+    env["CC_LNK_STYLE"] = str(int(window_style or 1))
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 20.0,
+        "env": env,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        **kwargs,
+    )
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "Failed to create Windows shortcut").strip()
+    return True, ""
+
+
+def setup_app_shortcuts(
+    *,
+    target_dir: str | Path | None = None,
+    icon_path: str | Path | None = None,
+    shortcuts: list[dict[str, Any]] | None = None,
+    set_folder_icon: bool = True,
+    dry_run: bool = False,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Create icon-branded Windows .lnk app shortcuts and optional Explorer folder icon (desktop.ini)."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    cfg = load_self_dev_config(repo)
+    if not cfg.get("allow_local_write"):
+        return {
+            "ok": False,
+            "error": "Local file edits are disabled. Tick 'Allow MCP File Edits' in the Chat Context Control Panel first.",
+        }
+
+    dest_dir = Path(target_dir).expanduser().resolve() if target_dir else repo
+    allowed_roots = [Path(f).resolve() for f in (cfg.get("writable_folders") or []) if str(f).strip()]
+    if not allowed_roots:
+        return {"ok": False, "error": "No writable_folders configured. Enable 'Allow MCP File Edits' in the Control Panel first."}
+    if not any(dest_dir == ar or dest_dir.is_relative_to(ar) for ar in allowed_roots):
+        return {"ok": False, "error": f"target_dir is outside configured writable_folders allowlist: {dest_dir}"}
+    if not dest_dir.is_dir():
+        return {"ok": False, "error": f"target_dir not found: {dest_dir}"}
+
+    if icon_path:
+        ico = Path(icon_path)
+        if not ico.is_absolute():
+            ico = dest_dir / ico
+        ico = ico.resolve()
+    else:
+        ico = (dest_dir / "ui" / "icon.ico").resolve()
+        if not ico.is_file():
+            ico = (repo / "ui" / "icon.ico").resolve()
+    if not ico.is_file():
+        return {"ok": False, "error": f"Icon file not found: {ico}"}
+
+    pyw = dest_dir / ".venv" / "Scripts" / "pythonw.exe"
+    if shortcuts is None:
+        specs: list[dict[str, Any]] = [
+            {
+                "name": "Chat Context",
+                "target": str(dest_dir / "start_chat_context.bat"),
+                "args": "",
+                "description": "Launch Chat Context + optional ngrok tunnel",
+                "window_style": 7,
+            },
+            {
+                "name": "Chat Context Control Panel",
+                "target": str(pyw) if pyw.is_file() else str(dest_dir / "start_control_panel.bat"),
+                "args": "-m ctx.control_panel" if pyw.is_file() else "",
+                "description": "Launch Chat Context Control Panel & Main Workspace",
+                "window_style": 1 if pyw.is_file() else 7,
+            },
+            {
+                "name": "Chat Context Tray",
+                "target": str(pyw) if pyw.is_file() else str(dest_dir / "start_tray.pyw"),
+                "args": "-B -m ctx.tray" if pyw.is_file() else "",
+                "description": "Start Chat Context silently in the system tray",
+                "window_style": 1,
+            },
+        ]
+    else:
+        specs = list(shortcuts)
+
+    planned: list[dict[str, Any]] = []
+    for idx, sc in enumerate(specs):
+        if not isinstance(sc, dict):
+            return {"ok": False, "error": f"shortcuts[{idx}] must be an object"}
+        raw_name = str(sc.get("name") or "").strip()
+        if not raw_name or any(ch in raw_name for ch in ('\\', '/', ':', '*', '?', '"', '<', '>', '|')):
+            return {"ok": False, "error": f"shortcuts[{idx}] has invalid name: {raw_name!r}"}
+        lnk_name = raw_name if raw_name.lower().endswith(".lnk") else f"{raw_name}.lnk"
+        lnk_path = (dest_dir / lnk_name).resolve()
+        if not lnk_path.is_relative_to(dest_dir):
+            return {"ok": False, "error": f"shortcuts[{idx}] path escapes target_dir"}
+        raw_tgt = str(sc.get("target") or "").strip()
+        if not raw_tgt:
+            return {"ok": False, "error": f"shortcuts[{idx}] requires target"}
+        tgt_p = Path(raw_tgt)
+        if not tgt_p.is_absolute():
+            tgt_p = dest_dir / tgt_p
+        tgt_p = tgt_p.resolve()
+        sc_ico = Path(str(sc.get("icon") or "")).resolve() if str(sc.get("icon") or "").strip() else ico
+        planned.append({
+            "name": lnk_name,
+            "lnk_path": lnk_path,
+            "target": tgt_p,
+            "args": str(sc.get("args") or ""),
+            "description": str(sc.get("description") or ""),
+            "icon": sc_ico,
+            "window_style": int(sc.get("window_style") or 1),
+        })
+
+    if dry_run or os.name != "nt":
+        return {
+            "ok": True,
+            "dry_run": True,
+            "platform": os.name,
+            "target_dir": str(dest_dir),
+            "icon": str(ico),
+            "set_folder_icon": bool(set_folder_icon),
+            "shortcuts": [
+                {"name": p["name"], "lnk_path": str(p["lnk_path"]), "target": str(p["target"]), "args": p["args"], "icon": str(p["icon"])}
+                for p in planned
+            ],
+        }
+
+    created: list[dict[str, str]] = []
+    for p in planned:
+        ok_sc, err_sc = _create_windows_lnk(
+            p["lnk_path"],
+            p["target"],
+            arguments=p["args"],
+            working_dir=dest_dir,
+            icon_path=p["icon"],
+            description=p["description"],
+            window_style=p["window_style"],
+        )
+        if not ok_sc:
+            return {"ok": False, "error": f"Failed creating {p['name']}: {err_sc}", "created": created}
+        created.append({"name": p["name"], "lnk_path": str(p["lnk_path"]), "target": str(p["target"]), "icon": str(p["icon"])})
+
+    folder_icon_applied = False
+    if set_folder_icon:
+        ini_path = dest_dir / "desktop.ini"
+        try:
+            rel_ico = str(ico.relative_to(dest_dir)) if ico.is_relative_to(dest_dir) else str(ico)
+        except ValueError:
+            rel_ico = str(ico)
+        ini_content = (
+            "[.ShellClassInfo]\r\n"
+            f"IconResource={rel_ico},0\r\n"
+            f"IconFile={rel_ico}\r\n"
+            "IconIndex=0\r\n"
+            "InfoTip=Chat Context — Local-First AI Memory & MCP Hub\r\n"
+        )
+        attrib_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 10.0,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if ini_path.exists():
+            subprocess.run(["attrib", "-s", "-h", "-r", str(ini_path)], **attrib_kwargs)
+        ini_path.write_text(ini_content, encoding="utf-8", newline="")
+        subprocess.run(["attrib", "+s", "+h", str(ini_path)], **attrib_kwargs)
+        subprocess.run(["attrib", "+r", str(dest_dir)], **attrib_kwargs)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SHChangeNotify(0x00001000, 0x0005, str(dest_dir), None)
+        except Exception:
+            pass
+        folder_icon_applied = True
+
+    return {
+        "ok": True,
+        "target_dir": str(dest_dir),
+        "icon": str(ico),
+        "folder_icon_applied": folder_icon_applied,
+        "count": len(created),
+        "shortcuts": created,
+    }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Chat Context self-dev CLI helpers")
+    parser.add_argument("--setup-shortcuts", action="store_true", help="Create icon-branded Windows .lnk shortcuts and folder icon")
+    parser.add_argument("--target-dir", default="", help="Optional target folder (defaults to repo root)")
+    parser.add_argument("--no-folder-icon", action="store_true", help="Skip desktop.ini folder icon setup")
+    ns = parser.parse_args()
+    if ns.setup_shortcuts:
+        out = setup_app_shortcuts(
+            target_dir=(ns.target_dir or None),
+            set_folder_icon=(not ns.no_folder_icon),
+        )
+        print(json.dumps(out, indent=2))
+        raise SystemExit(0 if out.get("ok") else 1)
