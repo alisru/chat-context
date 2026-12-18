@@ -19,6 +19,7 @@ Integrates the three empirically verified Generation 7 winners:
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -187,13 +188,14 @@ class FractalV7PDXAdapter:
                 codec = FractalV7IonGatesIndex()
         self.body = SearchBodyV7().mount_codec(self.tier, codec, set_default=True)
         self._chunk_ids = np.zeros(0, dtype=np.int64)
-        self._chunk_id_to_pos: Dict[int, int] = {}
+        self._chunk_id_to_pos: Optional[Dict[int, int]] = {}
         self._chat_ids_str: List[str] = []
         self._chat_id_int = np.zeros(0, dtype=np.int32)
         self._ws_list: List[str] = []
         self._ws_to_mask: Dict[str, int] = {}
         self._bg_vecs = np.zeros((0, self.dim), dtype=np.float32)
         self._tombstone_mask = np.zeros(0, dtype=bool)
+        self.max_chunk_id: int = 0
         self._is_fitted = False
 
     @property
@@ -227,7 +229,8 @@ class FractalV7PDXAdapter:
         if n > 0:
             self.dim = int(vecs_arr.shape[1])
         self._chunk_ids = np.asarray(chunk_ids, dtype=np.int64)
-        self._chunk_id_to_pos = {int(cid): i for i, cid in enumerate(self._chunk_ids.tolist())}
+        self._chunk_id_to_pos = None
+        self.max_chunk_id = int(self._chunk_ids.max()) if len(self._chunk_ids) > 0 else 0
         self._chat_ids_str = [str(c) for c in chat_ids]
         uniq_chats = sorted(set(self._chat_ids_str))
         c_map = {c: i for i, c in enumerate(uniq_chats)}
@@ -257,6 +260,8 @@ class FractalV7PDXAdapter:
         """Live tombstone deletion by SQLite chunk_id with zero stale leaks."""
         if not self._is_fitted:
             return 0
+        if self._chunk_id_to_pos is None:
+            self._chunk_id_to_pos = {int(cid): i for i, cid in enumerate(self._chunk_ids.tolist())}
         positions: List[int] = []
         for cid in chunk_ids:
             pos = self._chunk_id_to_pos.get(int(cid))
@@ -326,6 +331,61 @@ class FractalV7PDXAdapter:
 
         cids = self._chunk_ids[ids] if len(ids) > 0 else np.zeros(0, dtype=np.int64)
         chats = [self._chat_ids_str[int(i)] for i in ids.tolist()]
+
+        if con is not None and self.max_chunk_id > 0:
+            try:
+                delta_rows = con.execute(
+                    "SELECT c.id, c.chat_id, COALESCE(ch.workspace, 'default'), COALESCE(ce.emb, c.emb) "
+                    "FROM chunks c "
+                    "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                    "LEFT JOIN chats ch ON ch.id = c.chat_id "
+                    "WHERE c.id > ? AND COALESCE(ce.emb, c.emb) IS NOT NULL "
+                    "LIMIT 4096",
+                    (self.max_chunk_id,),
+                ).fetchall()
+                if workspace is not None and delta_rows:
+                    delta_rows = [r for r in delta_rows if str(r[2]) == workspace]
+                if delta_rows:
+                    from ..storage_codec import decode_emb_batch
+
+                    d_f32, d_valid = decode_emb_batch([r[3] for r in delta_rows])
+                    valid_idx = np.flatnonzero(d_valid)
+                    if len(valid_idx) > 0:
+                        d_f32 = d_f32[valid_idx]
+                        mu = getattr(codec, "mu_abtt", None)
+                        q_eff = q
+                        if mu is not None:
+                            mu_f = np.asarray(mu, dtype=np.float32).reshape(-1)
+                            d_f32 = d_f32 - mu_f
+                            q_eff = q_eff - mu_f
+                        d_f32 = _norm_rows(d_f32)
+                        q_norm = float(np.linalg.norm(q_eff))
+                        q_eff = (q_eff / q_norm) if q_norm > 1e-8 else q_eff
+                        d_scores = (d_f32 @ q_eff.astype(np.float32, copy=False)).astype(np.float32, copy=False)
+                        d_cids = np.array([int(delta_rows[int(i)][0]) for i in valid_idx], dtype=np.int64)
+                        d_chats = [str(delta_rows[int(i)][1]) for i in valid_idx]
+
+                        all_cids = np.concatenate([cids, d_cids]) if len(cids) > 0 else d_cids
+                        all_chats = chats + d_chats
+                        all_scores = np.concatenate([scores.astype(np.float32, copy=False), d_scores]) if len(scores) > 0 else d_scores
+                        order = np.argsort(-all_scores, kind="mergesort")
+                        seen_cid = set()
+                        merged_idx = []
+                        limit_k = int(top_k)
+                        for pos in order.tolist():
+                            cid_val = int(all_cids[pos])
+                            if cid_val in seen_cid:
+                                continue
+                            seen_cid.add(cid_val)
+                            merged_idx.append(pos)
+                            if len(merged_idx) >= limit_k:
+                                break
+                        cids = all_cids[merged_idx]
+                        chats = [all_chats[pos] for pos in merged_idx]
+                        scores = all_scores[merged_idx]
+            except Exception:
+                pass
+
         bg = np.zeros(0, dtype=np.float64)
         if return_bg_sample and len(self._bg_vecs) > 0:
             qn = q / max(float(np.linalg.norm(q)), 1e-8)
@@ -344,6 +404,7 @@ class FractalV7PDXAdapter:
             "version": 7,
             "tier": self.tier,
             "dim": self.dim,
+            "max_chunk_id": int(self.max_chunk_id),
             "chat_ids_str": self._chat_ids_str,
             "ws_list": self._ws_list,
             "ws_to_mask": self._ws_to_mask,
@@ -367,17 +428,21 @@ class FractalV7PDXAdapter:
         else:
             codec = FractalV7IonGatesIndex.load_mmap(codec_dir)
         inst = cls(tier=tier, dim=dim, use_c_simd=use_c_simd, codec=codec)
-        inst._chunk_ids = np.load(root / "chunk_ids.npy").astype(np.int64, copy=False)
-        inst._chunk_id_to_pos = {int(cid): i for i, cid in enumerate(inst._chunk_ids.tolist())}
-        inst._bg_vecs = np.load(root / "bg_vecs.npy").astype(np.float32, copy=False)
+        raw_cids = np.load(root / "chunk_ids.npy", mmap_mode="r")
+        inst._chunk_ids = raw_cids if raw_cids.dtype == np.int64 else raw_cids.astype(np.int64)
+        inst._chunk_id_to_pos = None
+        raw_bg = np.load(root / "bg_vecs.npy", mmap_mode="r")
+        inst._bg_vecs = raw_bg if raw_bg.dtype == np.float32 else raw_bg.astype(np.float32)
         tomb_path = root / "tombstones.npy"
         if tomb_path.exists():
             inst._tombstone_mask = np.load(tomb_path).astype(bool, copy=False)
         else:
             inst._tombstone_mask = np.zeros(len(inst._chunk_ids), dtype=bool)
-        inst._chat_ids_str = [str(c) for c in meta.get("chat_ids_str", [])]
-        inst._ws_list = [str(w) for w in meta.get("ws_list", [])]
+        _intern = sys.intern
+        inst._chat_ids_str = [_intern(str(c)) for c in meta.get("chat_ids_str", [])]
+        inst._ws_list = [_intern(str(w)) for w in meta.get("ws_list", [])]
         inst._ws_to_mask = {str(k): int(v) for k, v in (meta.get("ws_to_mask") or {}).items()}
+        inst.max_chunk_id = int(meta.get("max_chunk_id") or (int(inst._chunk_ids.max()) if len(inst._chunk_ids) > 0 else 0))
         if hasattr(inst.body.tombstone_gate, 'bind_corpus_size'): inst.body.tombstone_gate.bind_corpus_size(len(inst._chunk_ids))
         else: inst.body.tombstone_gate.n_corpus = len(inst._chunk_ids)
         dead_pos = np.flatnonzero(inst._tombstone_mask)

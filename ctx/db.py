@@ -936,6 +936,8 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
         con.execute("PRAGMA busy_timeout = 60000")
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA temp_store = MEMORY")
+        con.execute("PRAGMA cache_size = -16384")
+        con.execute("PRAGMA mmap_size = 0")
         if db_path is None and is_separate_canvases_db():
             cv_db = get_canvases_db_path()
             if cv_db.resolve() != target_db.resolve():
@@ -959,6 +961,8 @@ def connect_canvases(init: bool = False):
     con.execute("PRAGMA journal_mode = WAL")
     con.execute("PRAGMA busy_timeout = 60000")
     con.execute("PRAGMA synchronous = NORMAL")
+    con.execute("PRAGMA cache_size = -16384")
+    con.execute("PRAGMA mmap_size = 0")
     return con
 
 

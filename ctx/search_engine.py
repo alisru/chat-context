@@ -388,14 +388,25 @@ def extract_acronyms_from_db(
         pass
 
     if scan_chunks:
+        scanned_chunk_rows = 0
         try:
             for r in con.execute(
                 "SELECT chat_id, text FROM chunks WHERE text LIKE '%(%' LIMIT ?",
                 (int(max_chunks),),
             ).fetchall():
                 _scan_text(_decompress_text(r[1]), str(r[0]))
+                scanned_chunk_rows += 1
         except sqlite3.OperationalError:
             pass
+        if scanned_chunk_rows < max(50, int(max_chunks) // 10):
+            try:
+                for r in con.execute(
+                    "SELECT chat_id, text FROM messages LIMIT ?",
+                    (int(max_chunks),),
+                ).fetchall():
+                    _scan_text(_decompress_text(r[1]), str(r[0]))
+            except sqlite3.OperationalError:
+                pass
 
     if persist and has_table and discovered:
         now_ts = time.time()

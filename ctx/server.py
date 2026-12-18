@@ -3153,10 +3153,38 @@ def organize_save(payload: dict = Body(...), con=Depends(get_con)):
 
 
 def _chunks(con, cid):
-    rows = con.execute("SELECT text, emb FROM chunks WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
+    try:
+        rows = con.execute(
+            "SELECT c.id, c.text, COALESCE(ce.emb, c.emb) AS emb "
+            "FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+            "WHERE c.chat_id=? ORDER BY c.idx",
+            (cid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = con.execute("SELECT id, text, emb FROM chunks WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
     if not rows:
         return [], np.zeros((0, 384), dtype=np.float32)
-    return [r["text"] for r in rows], np.vstack([np.frombuffer(r["emb"], dtype=np.float32) for r in rows])
+    from .storage_codec import decode_emb_batch
+
+    blobs = [r["emb"] for r in rows]
+    mat, valid = decode_emb_batch(blobs)
+    texts = []
+    empty_ids = []
+    for r in rows:
+        t = decompress_text(r["text"])
+        texts.append(t)
+        if not t:
+            empty_ids.append(int(r["id"]))
+    if empty_ids:
+        recon = reconstruct_chunks(con, empty_ids)
+        texts = [recon.get(int(r["id"]), "") if not t else t for r, t in zip(rows, texts)]
+    keep_idx = np.flatnonzero(valid)
+    if len(keep_idx) == 0:
+        return [], np.zeros((0, 384), dtype=np.float32)
+    if len(keep_idx) != len(texts):
+        texts = [texts[i] for i in keep_idx.tolist()]
+        mat = mat[keep_idx]
+    return texts, mat
 
 
 def _why(a_chunks, b_chunks):
@@ -3558,61 +3586,113 @@ def _get_chunk_index(con, return_abtt: bool = False, return_scales: bool = False
         if rev == current_rev and cached_mat is not None:
             return _format_chunk_index_return(cached_ids, cached_mat, cached_mean, cached_scales, return_abtt, return_scales)
 
-        rows = []
-        ce_rows = []
         try:
-            ce_rows = con.execute(
-                "SELECT chunk_id, emb FROM chunk_embeddings WHERE emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384)"
-            ).fetchall()
+            from .storage_codec import decode_emb_batch as _decode_fn
         except Exception:
-            ce_rows = []
+            _decode_fn = _fallback_decode_emb_batch
 
-        legacy_rows = con.execute(
-            "SELECT id, emb FROM chunks WHERE emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384)"
-        ).fetchall()
+        has_ce = False
+        try:
+            has_ce = (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'"
+                ).fetchone()
+                is not None
+            )
+        except Exception:
+            has_ce = False
 
-        if ce_rows and legacy_rows:
-            merged = {int(r[0]): r[1] for r in legacy_rows}
-            for r in ce_rows:
-                merged[int(r[0])] = r[1]
-            rows = list(merged.items())
-        elif ce_rows:
-            rows = [(int(r[0]), r[1]) for r in ce_rows]
+        if has_ce:
+            count_sql = (
+                "SELECT count(*) FROM chunks c "
+                "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                "WHERE length(COALESCE(ce.emb, c.emb)) IN (388, 386, 1536, 768, 384)"
+            )
+            batch_sql = (
+                "SELECT c.id, COALESCE(ce.emb, c.emb) FROM chunks c "
+                "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                "WHERE c.id > ? AND length(COALESCE(ce.emb, c.emb)) IN (388, 386, 1536, 768, 384) "
+                "ORDER BY c.id ASC LIMIT 16384"
+            )
         else:
-            rows = [(int(r[0]), r[1]) for r in legacy_rows]
+            count_sql = "SELECT count(*) FROM chunks WHERE length(emb) IN (388, 386, 1536, 768, 384)"
+            batch_sql = (
+                "SELECT id, emb FROM chunks "
+                "WHERE id > ? AND length(emb) IN (388, 386, 1536, 768, 384) "
+                "ORDER BY id ASC LIMIT 16384"
+            )
 
-        if not rows:
+        total_est = int(con.execute(count_sql).fetchone()[0])
+        if total_est <= 0:
             empty_ids = np.zeros(0, dtype=np.int64)
             _chunk_index = (current_rev, empty_ids, None, None, None)
             return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
 
-        raw_ids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
-        blobs = [r[1] for r in rows]
-        try:
-            from .storage_codec import decompress_text, decode_emb_batch
-            f32, valid_mask = decode_emb_batch(blobs)
-        except Exception:
-            f32, valid_mask = _fallback_decode_emb_batch(blobs)
+        # Pass 1: compute global mean incrementally in 16k batches without retaining float32 matrices
+        sum_vec = np.zeros(384, dtype=np.float64)
+        total_valid = 0
+        last_id = -1
+        while True:
+            rows = con.execute(batch_sql, (last_id,)).fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1][0])
+            blobs = [r[1] for r in rows]
+            f32_b, vmask = _decode_fn(blobs)
+            if vmask is not None and not bool(np.all(vmask)):
+                f32_b = f32_b[vmask]
+            if len(f32_b) > 0:
+                sum_vec += f32_b.sum(axis=0, dtype=np.float64)
+                total_valid += len(f32_b)
+            del rows, blobs, f32_b, vmask
 
-        if valid_mask is not None and not bool(np.all(valid_mask)):
-            ids = raw_ids[valid_mask]
-            f32 = f32[valid_mask]
-        else:
-            ids = raw_ids
-
-        if len(ids) == 0:
+        if total_valid == 0:
             empty_ids = np.zeros(0, dtype=np.int64)
             _chunk_index = (current_rev, empty_ids, None, None, None)
             return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
 
-        abtt_mean = f32.mean(axis=0).astype(np.float32) if len(f32) >= 4 else np.zeros(384, dtype=np.float32)
-        centered = f32 - abtt_mean
-        norms = np.linalg.norm(centered, axis=1, keepdims=True) + 1e-12
-        abtt_f32 = centered / norms
-        max_abs = np.max(np.abs(abtt_f32), axis=1).astype(np.float32)
-        scales_f32 = np.where(max_abs > 1e-12, max_abs / 127.0, 1.0 / 127.0).astype(np.float32)
-        mat = np.clip(np.rint(abtt_f32 / scales_f32[:, None]), -127.0, 127.0).astype(np.int8)
-        del rows, blobs, f32, centered, abtt_f32
+        abtt_mean = (sum_vec / float(total_valid)).astype(np.float32) if total_valid >= 4 else np.zeros(384, dtype=np.float32)
+
+        # Pass 2: quantize directly into pre-allocated int8 arrays in 16k batches
+        ids = np.empty(total_valid, dtype=np.int64)
+        mat = np.empty((total_valid, 384), dtype=np.int8)
+        scales_f32 = np.empty(total_valid, dtype=np.float32)
+        write_pos = 0
+        last_id = -1
+        while write_pos < total_valid:
+            rows = con.execute(batch_sql, (last_id,)).fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1][0])
+            blobs = [r[1] for r in rows]
+            f32_b, vmask = _decode_fn(blobs)
+            if vmask is None:
+                vidx = np.arange(len(rows), dtype=np.int64)
+            else:
+                vidx = np.flatnonzero(vmask)
+            if len(vidx) > 0:
+                rem = total_valid - write_pos
+                if len(vidx) > rem:
+                    vidx = vidx[:rem]
+                k = len(vidx)
+                batch_f32 = f32_b[vidx].copy()
+                batch_f32 -= abtt_mean
+                norms = np.linalg.norm(batch_f32, axis=1, keepdims=True) + np.float32(1e-12)
+                batch_f32 /= norms
+                max_abs = np.max(np.abs(batch_f32), axis=1).astype(np.float32)
+                b_scales = np.where(max_abs > 1e-12, max_abs / np.float32(127.0), np.float32(1.0 / 127.0)).astype(np.float32)
+                batch_f32 /= b_scales[:, None]
+                mat[write_pos : write_pos + k] = np.clip(np.rint(batch_f32), -127.0, 127.0).astype(np.int8)
+                scales_f32[write_pos : write_pos + k] = b_scales
+                ids[write_pos : write_pos + k] = [int(rows[int(i)][0]) for i in vidx.tolist()]
+                write_pos += k
+                del batch_f32, norms, max_abs, b_scales
+            del rows, blobs, f32_b, vmask, vidx
+
+        if write_pos < total_valid:
+            ids = ids[:write_pos]
+            mat = mat[:write_pos]
+            scales_f32 = scales_f32[:write_pos]
         gc.collect()
 
         _chunk_index = (current_rev, ids, mat, abtt_mean, scales_f32)
@@ -3632,13 +3712,13 @@ def _get_pdx_index(con):
         try:
             v7_mtime = v7_meta.stat().st_mtime
             current_rev = _get_rev()
-            rev, cached_mtime, cached_idx = _pdx_index_cache
-            if rev == current_rev and cached_mtime == v7_mtime and cached_idx is not None:
+            _rev, cached_mtime, cached_idx = _pdx_index_cache
+            if cached_mtime == v7_mtime and cached_idx is not None:
                 return cached_idx
             with _pdx_lock:
                 current_rev = _get_rev()
-                rev, cached_mtime, cached_idx = _pdx_index_cache
-                if rev == current_rev and cached_mtime == v7_mtime and cached_idx is not None:
+                _rev, cached_mtime, cached_idx = _pdx_index_cache
+                if cached_mtime == v7_mtime and cached_idx is not None:
                     return cached_idx
                 from .fractal_v7 import FractalV7PDXAdapter
                 idx = FractalV7PDXAdapter.load_mmap(v7_dir, use_c_simd=True)
@@ -4069,11 +4149,21 @@ def _search(
             diagnostics["embed_error"] = str(exc)
 
         chunk_ids, mat, abtt_mean, scales_f32 = (np.zeros(0, dtype=np.int64), None, None, None)
+        pdx_idx = None
+        use_pdx_core = False
         if qv is not None:
-            chunk_ids, mat, abtt_mean, scales_f32 = _get_chunk_index(con, return_abtt=True, return_scales=True)
-            if mat is None or len(chunk_ids) == 0:
-                degraded = "lexical_only"
-                diagnostics["embed_matrix_empty"] = True
+            pdx_idx = _get_pdx_index(con)
+            if (
+                pdx_idx is not None
+                and getattr(pdx_idx, "is_fitted", False)
+                and getattr(pdx_idx, "active_count", 0) > 0
+            ):
+                use_pdx_core = True
+            else:
+                chunk_ids, mat, abtt_mean, scales_f32 = _get_chunk_index(con, return_abtt=True, return_scales=True)
+                if mat is None or len(chunk_ids) == 0:
+                    degraded = "lexical_only"
+                    diagnostics["embed_matrix_empty"] = True
 
         if degraded == "lexical_only":
             # Graceful lexical fallback when embedder fails or chunk embeddings are empty
@@ -4094,39 +4184,57 @@ def _search(
             if cand_ids:
                 meta_rows = _fetch_chunk_meta(con, cand_ids)
         else:
-            if allowed is not None:
-                if not allowed:
-                    sub_ids = np.zeros(0, dtype=np.int64)
-                    sub_mat = np.zeros((0, 384), dtype=np.int8)
-                    sub_scales = np.zeros(0, dtype=np.float32)
-                else:
-                    mask = np.isin(chunk_ids, np.asarray(allowed, dtype=np.int64))
-                    sub_ids = chunk_ids[mask]
-                    sub_mat = mat[mask]
-                    sub_scales = scales_f32[mask] if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
+            n_sub = 0
+            sub_ids = np.zeros(0, dtype=np.int64)
+            sims = np.zeros(0, dtype=np.float32)
+
+            if use_pdx_core:
+                p_cids, _p_chats, p_scores, _ = pdx_idx.search(
+                    qv,
+                    con=con,
+                    top_k=max((k + offset) * 25, 500),
+                    workspace=workspace,
+                    return_bg_sample=False,
+                )
+                sim_by_id = {
+                    int(cid): float(sc)
+                    for cid, sc in zip(p_cids.tolist(), p_scores.tolist())
+                    if (allowed_set is None or int(cid) in allowed_set)
+                }
             else:
-                sub_ids = chunk_ids
-                sub_mat = mat
-                sub_scales = scales_f32 if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
-
-            n_sub = len(sub_ids)
-            if n_sub > 0:
-                qv_eff = np.asarray(qv, dtype=np.float32).reshape(-1)
-                if abtt_mean is not None:
-                    q_c = qv_eff - np.asarray(abtt_mean, dtype=np.float32).reshape(-1)
-                    qv_eff = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
-                sims = np.empty(n_sub, dtype=np.float32)
-                for s in range(0, n_sub, 8192):
-                    e = min(s + 8192, n_sub)
-                    sims[s:e] = (sub_mat[s:e].astype(np.float32) * sub_scales[s:e, None]) @ qv_eff
-
-                cand_limit = min(n_sub, max((k + offset) * 25, 500))
-                if n_sub > cand_limit:
-                    top_idx = np.argpartition(-sims, cand_limit - 1)[:cand_limit]
+                if allowed is not None:
+                    if not allowed:
+                        sub_ids = np.zeros(0, dtype=np.int64)
+                        sub_mat = np.zeros((0, 384), dtype=np.int8)
+                        sub_scales = np.zeros(0, dtype=np.float32)
+                    else:
+                        mask = np.isin(chunk_ids, np.asarray(allowed, dtype=np.int64))
+                        sub_ids = chunk_ids[mask]
+                        sub_mat = mat[mask]
+                        sub_scales = scales_f32[mask] if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
                 else:
-                    top_idx = np.arange(n_sub)
+                    sub_ids = chunk_ids
+                    sub_mat = mat
+                    sub_scales = scales_f32 if scales_f32 is not None else np.full(len(sub_ids), 1.0 / 127.0, dtype=np.float32)
 
-                sim_by_id = {int(sub_ids[idx]): float(sims[idx]) for idx in top_idx}
+                n_sub = len(sub_ids)
+                if n_sub > 0:
+                    qv_eff = np.asarray(qv, dtype=np.float32).reshape(-1)
+                    if abtt_mean is not None:
+                        q_c = qv_eff - np.asarray(abtt_mean, dtype=np.float32).reshape(-1)
+                        qv_eff = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
+                    sims = np.empty(n_sub, dtype=np.float32)
+                    for s in range(0, n_sub, 8192):
+                        e = min(s + 8192, n_sub)
+                        sims[s:e] = (sub_mat[s:e].astype(np.float32) * sub_scales[s:e, None]) @ qv_eff
+
+                    cand_limit = min(n_sub, max((k + offset) * 25, 500))
+                    if n_sub > cand_limit:
+                        top_idx = np.argpartition(-sims, cand_limit - 1)[:cand_limit]
+                    else:
+                        top_idx = np.arange(n_sub)
+
+                    sim_by_id = {int(sub_ids[idx]): float(sims[idx]) for idx in top_idx}
 
             # Include FTS5 matches (including un-embedded chunks) in hybrid mode
             if fts_dict:
@@ -4135,7 +4243,7 @@ def _search(
                 else:
                     extra_fts = [cid for cid in fts_dict if cid not in sim_by_id]
                 if extra_fts:
-                    if n_sub > 0:
+                    if n_sub > 0 and mat is not None:
                         extra_mask = np.isin(sub_ids, np.asarray(extra_fts, dtype=np.int64))
                         for idx in np.flatnonzero(extra_mask):
                             sim_by_id[int(sub_ids[idx])] = float(sims[idx])
@@ -4432,8 +4540,15 @@ def search(
     engine = _get_production_search_engine()
     if engine is not None:
         try:
-            emb_ids, emb_mat, abtt_mean, emb_scales = _get_chunk_index(con, return_abtt=True, return_scales=True)
             pdx_idx = _get_pdx_index(con)
+            if (
+                pdx_idx is not None
+                and getattr(pdx_idx, "is_fitted", False)
+                and getattr(pdx_idx, "active_count", 0) > 0
+            ):
+                emb_ids, emb_mat, abtt_mean, emb_scales = (np.zeros(0, dtype=np.int64), None, None, None)
+            else:
+                emb_ids, emb_mat, abtt_mean, emb_scales = _get_chunk_index(con, return_abtt=True, return_scales=True)
             embed_failed = {"flag": False, "error": None}
 
             def _safe_embed(text: str):
@@ -4893,8 +5008,9 @@ def _bump_rev():
         STATUS["rev"] = int(STATUS.get("rev", 1)) + 1
     with _chunks_lock:
         _chunk_index = (None, np.zeros(0, dtype=np.int64), None, None, None)
-    with _pdx_lock:
-        _pdx_index_cache = (None, None, None)
+    if not (DB_PATH.parent / "chunks.fractal_v7" / "adapter_meta.json").exists():
+        with _pdx_lock:
+            _pdx_index_cache = (None, None, None)
     invalidate_vectors_cache()
 
 
@@ -4915,6 +5031,23 @@ def _run_once():
         STATUS["state"] = "embedding"
         embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
         unload_model()
+
+        if embedded > 0:
+            try:
+                v7_meta = DB_PATH.parent / "chunks.fractal_v7" / "adapter_meta.json"
+                should_rebuild = not v7_meta.exists()
+                if not should_rebuild:
+                    meta_obj = json.loads(v7_meta.read_text(encoding="utf-8"))
+                    cached_max_cid = int(meta_obj.get("max_chunk_id") or 0)
+                    row_max = con.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()
+                    db_max_cid = int(row_max[0]) if row_max else 0
+                    if cached_max_cid == 0 or (db_max_cid - cached_max_cid) > 2000:
+                        should_rebuild = True
+                if should_rebuild:
+                    from .storage_migrate import build_fractal_v7_sidecar
+                    build_fractal_v7_sidecar(DB_PATH)
+            except Exception as exc:
+                print(f"[v7 sidecar update skipped] {exc}")
 
         has_topics = bool(con.execute("SELECT 1 FROM topics LIMIT 1").fetchone())
         unassigned_count = con.execute("SELECT count(*) FROM chats WHERE topic_id IS NULL AND emb IS NOT NULL").fetchone()[0]

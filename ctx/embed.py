@@ -8,12 +8,13 @@ from .storage_codec import (
     decode_emb_blob,
     decompress_text,
     encode_emb_i8,
+    reconstruct_chunks,
 )
 
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
 RERANKER_MODEL_NAME = "BAAI/bge-reranker-base"
 CHUNK_CHARS = 1500
-MODEL_IDLE_SECONDS = 180.0
+MODEL_IDLE_SECONDS = 30.0
 
 _model = None
 _reranker = None
@@ -193,28 +194,83 @@ def chunk_messages(msgs, chat_title: str = ""):
 
 
 def delete_chat_chunks(con, chat_id: str) -> None:
-    """Incrementally remove a chat's chunks from both chunks_fts and chunks."""
+    """Incrementally remove a chat's chunks across chunks_fts, chunk_embeddings, chunk_hashes, and chunks."""
     old_rows = con.execute("SELECT id, text, chat_id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
     if old_rows:
-        con.executemany(
-            "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
-            [(r[0], r[1], r[2]) for r in old_rows],
+        has_fts = (
+            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
+            is not None
         )
+        if has_fts:
+            texts: dict[int, str] = {}
+            empty_ids: list[int] = []
+            for r in old_rows:
+                cid = int(r[0])
+                t = decompress_text(r[1])
+                texts[cid] = t
+                if not t:
+                    empty_ids.append(cid)
+            if empty_ids:
+                texts.update(reconstruct_chunks(con, empty_ids))
+            con.executemany(
+                "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
+                [(int(r[0]), texts.get(int(r[0]), ""), r[2]) for r in old_rows],
+            )
+        id_params = [(int(r[0]),) for r in old_rows]
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone():
+            con.executemany("DELETE FROM chunk_embeddings WHERE chunk_id=?", id_params)
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_hashes'").fetchone():
+            con.executemany("DELETE FROM chunk_hashes WHERE chunk_id=?", id_params)
         con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
 
 
-def insert_chat_chunks(con, chat_id: str, chs: list[str], cvecs: np.ndarray) -> None:
-    """Incrementally insert a chat's chunks into chunks (388B int8_sym_v1 emb) and chunks_fts."""
+def insert_chat_chunks(
+    con,
+    chat_id: str,
+    chs: list[str],
+    cvecs: np.ndarray,
+    spans: list[tuple[int, int, int, int]] | None = None,
+) -> None:
+    """Incrementally insert a chat's chunks into chunks (388B int8_sym_v1 emb or chunk_embeddings) and chunks_fts."""
     delete_chat_chunks(con, chat_id)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)").fetchall()}
+    has_span_cols = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
+    has_ce = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
+        is not None
+    )
+    use_spans = False
+    if has_span_cols and spans is not None and len(spans) == len(chs) and len(chs) > 0:
+        row_chk = con.execute(
+            "SELECT count(*), MIN(idx), MAX(idx) FROM messages WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        if row_chk and int(row_chk[0]) > 0 and row_chk[1] == 0 and row_chk[2] == int(row_chk[0]) - 1:
+            use_spans = True
+
     for i, c in enumerate(chs):
         emb_blob = encode_emb_i8(cvecs[i])
-        cur = con.execute(
-            "INSERT INTO chunks(chat_id, idx, text, emb) VALUES(?,?,?,?)",
-            (chat_id, i, c, emb_blob),
-        )
+        chunk_emb = None if has_ce else emb_blob
+        if use_spans:
+            m_s, c_s, m_e, c_e = spans[i]  # type: ignore[index]
+            cur = con.execute(
+                "INSERT INTO chunks(chat_id, idx, text, emb, m_start, c_start, m_end, c_end) VALUES(?,?,?,?,?,?,?,?)",
+                (chat_id, i, "", chunk_emb, m_s, c_s, m_e, c_e),
+            )
+        else:
+            cur = con.execute(
+                "INSERT INTO chunks(chat_id, idx, text, emb) VALUES(?,?,?,?)",
+                (chat_id, i, c, chunk_emb),
+            )
+        new_id = cur.lastrowid
+        if has_ce:
+            con.execute(
+                "INSERT INTO chunk_embeddings(chunk_id, emb) VALUES(?, ?)",
+                (new_id, emb_blob),
+            )
         con.execute(
             "INSERT INTO chunks_fts(rowid, text, chat_id) VALUES(?, ?, ?)",
-            (cur.lastrowid, c, chat_id),
+            (new_id, c, chat_id),
         )
 
 
@@ -225,7 +281,7 @@ def embed_pending(con, progress=None, on_batch=None):
         progress.update(done=0, total=len(rows))
     embedded_count = 0
     since_notify = 0
-    pending_items = []  # list of (cid, chunks)
+    pending_items = []  # list of (cid, chunks, spans_or_none)
     pending_chunks_total = 0
 
     def _flush_pending():
@@ -235,15 +291,15 @@ def embed_pending(con, progress=None, on_batch=None):
         flat_chunks = []
         slices = []
         offset = 0
-        for cid, chs in pending_items:
+        for cid, chs, sp in pending_items:
             flat_chunks.extend(chs)
-            slices.append((cid, offset, offset + len(chs), chs))
+            slices.append((cid, offset, offset + len(chs), chs, sp))
             offset += len(chs)
 
         vecs = embed_texts(flat_chunks)
-        for cid, s_idx, e_idx, chs in slices:
+        for cid, s_idx, e_idx, chs, sp in slices:
             cvecs = vecs[s_idx:e_idx]
-            insert_chat_chunks(con, cid, chs, cvecs)
+            insert_chat_chunks(con, cid, chs, cvecs, spans=sp)
             mean = cvecs.mean(axis=0)
             mean_norm = float(np.linalg.norm(mean))
             if np.isfinite(mean_norm) and mean_norm > 1e-9:
@@ -271,15 +327,19 @@ def embed_pending(con, progress=None, on_batch=None):
         cid = r["id"]
         title = r["title"] or ""
         msgs = con.execute(
-            "SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)
+            "SELECT idx, role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)
         ).fetchall()
-        chunks = chunk_messages([(m["role"], decompress_text(m["text"])) for m in msgs], chat_title=title)
+        msg_pairs = [(m["role"], decompress_text(m["text"])) for m in msgs]
+        is_contig = bool(msgs) and all(int(m["idx"]) == i for i, m in enumerate(msgs))
+        spanned = chunk_messages_with_spans(msg_pairs, chat_title=title)
+        chunks = [c[0] for c in spanned]
+        spans = [(c[1], c[2], c[3], c[4]) for c in spanned] if is_contig else None
         if not chunks:
             delete_chat_chunks(con, cid)
             con.execute("UPDATE chats SET emb=? WHERE id=?", (b"", cid))
             con.commit()
             continue
-        pending_items.append((cid, chunks))
+        pending_items.append((cid, chunks, spans))
         pending_chunks_total += len(chunks)
         if pending_chunks_total >= 64:
             _flush_pending()

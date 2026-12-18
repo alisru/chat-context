@@ -9,16 +9,21 @@ incremental auto-vacuum.
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import json
 import sqlite3
+import sys
 from pathlib import Path
+
+import numpy as np
 
 from .db import DB_PATH
 from .embed import chunk_messages_with_spans
 from .storage_codec import (
     EMB_BYTES_F32,
     compress_text,
+    decode_emb_batch,
     decode_emb_blob,
     decompress_text,
     encode_emb_i8,
@@ -361,6 +366,109 @@ def _optimize_fts(con: sqlite3.Connection, dry_run: bool) -> list[str]:
     return optimized
 
 
+def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path | None = None) -> dict:
+    """Build or rebuild the Gen-7 FractalV7PDXAdapter mmap sidecar via 20k-row streaming."""
+    target = Path(db_path)
+    if not target.exists():
+        return {"built": False, "vectors": 0, "error": f"Database not found: {target}"}
+
+    dest_dir = Path(out_dir) if out_dir else (target.parent / "chunks.fractal_v7")
+    con = sqlite3.connect(target, timeout=60)
+    try:
+        con.execute("PRAGMA busy_timeout = 60000")
+        con.execute("PRAGMA cache_size = -16384")
+        if not _table_exists(con, "chunks"):
+            return {"built": False, "vectors": 0}
+        has_ce = _table_exists(con, "chunk_embeddings")
+        if has_ce:
+            count_sql = (
+                "SELECT count(*) FROM chunks c "
+                "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                "WHERE length(COALESCE(ce.emb, c.emb)) IN (388, 386, 1536, 768, 384)"
+            )
+            batch_sql = (
+                "SELECT c.id, c.chat_id, COALESCE(ch.workspace, 'default'), COALESCE(ce.emb, c.emb) "
+                "FROM chunks c "
+                "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                "LEFT JOIN chats ch ON ch.id = c.chat_id "
+                "WHERE c.id > ? AND length(COALESCE(ce.emb, c.emb)) IN (388, 386, 1536, 768, 384) "
+                "ORDER BY c.id ASC LIMIT 20000"
+            )
+        else:
+            count_sql = (
+                "SELECT count(*) FROM chunks c "
+                "WHERE length(c.emb) IN (388, 386, 1536, 768, 384)"
+            )
+            batch_sql = (
+                "SELECT c.id, c.chat_id, COALESCE(ch.workspace, 'default'), c.emb "
+                "FROM chunks c "
+                "LEFT JOIN chats ch ON ch.id = c.chat_id "
+                "WHERE c.id > ? AND length(c.emb) IN (388, 386, 1536, 768, 384) "
+                "ORDER BY c.id ASC LIMIT 20000"
+            )
+
+        total_n = int(con.execute(count_sql).fetchone()[0])
+        if total_n <= 0:
+            return {"built": False, "vectors": 0}
+
+        vecs = np.empty((total_n, 384), dtype=np.float32)
+        chunk_ids = np.empty(total_n, dtype=np.int64)
+        chat_ids: list[str] = []
+        workspaces: list[str] = []
+        _intern = sys.intern
+        write_pos = 0
+        last_id = -1
+
+        while write_pos < total_n:
+            rows = con.execute(batch_sql, (last_id,)).fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1][0])
+            blobs = [r[3] for r in rows]
+            f32_batch, valid_mask = decode_emb_batch(blobs)
+            valid_idx = np.flatnonzero(valid_mask)
+            if len(valid_idx) > 0:
+                rem = total_n - write_pos
+                if len(valid_idx) > rem:
+                    valid_idx = valid_idx[:rem]
+                k = len(valid_idx)
+                vecs[write_pos : write_pos + k] = f32_batch[valid_idx]
+                for offset_i, src_i in enumerate(valid_idx.tolist()):
+                    row = rows[src_i]
+                    chunk_ids[write_pos + offset_i] = int(row[0])
+                    chat_ids.append(_intern(str(row[1] or "")))
+                    workspaces.append(_intern(str(row[2] or "default")))
+                write_pos += k
+            del rows, blobs, f32_batch, valid_mask, valid_idx
+    finally:
+        con.close()
+
+    if write_pos <= 0:
+        return {"built": False, "vectors": 0}
+
+    vecs = vecs[:write_pos]
+    chunk_ids = chunk_ids[:write_pos]
+
+    from .fractal_v7 import FractalV7PDXAdapter
+
+    adapter = FractalV7PDXAdapter(tier="pdx74_simd", dim=384, use_c_simd=True)
+    adapter.fit(vecs, chunk_ids, chat_ids, workspaces)
+    adapter.save_mmap(dest_dir)
+    max_cid = int(chunk_ids.max()) if write_pos > 0 else 0
+    del vecs, chunk_ids, chat_ids, workspaces, adapter
+    gc.collect()
+
+    sidecar_bytes = sum(p.stat().st_size for p in dest_dir.rglob("*") if p.is_file())
+    return {
+        "built": True,
+        "vectors": int(write_pos),
+        "max_chunk_id": max_cid,
+        "sidecar_bytes": int(sidecar_bytes),
+        "sidecar_mb": round(sidecar_bytes / (1024 * 1024), 2),
+        "dir": str(dest_dir),
+    }
+
+
 def optimize_database(
     db_path: str | Path,
     *,
@@ -371,6 +479,7 @@ def optimize_database(
     prune_kg: bool = True,
     fts_optimize: bool = True,
     page_size_16k: bool = True,
+    build_v7_sidecar: bool = True,
     dry_run: bool = False,
 ) -> dict:
     """Run v2.3.0 storage optimization & migration on a Chat Context SQLite database.
@@ -459,6 +568,10 @@ def optimize_database(
     finally:
         con.close()
 
+    v7_stats: dict = {"built": False}
+    if not dry_run and build_v7_sidecar:
+        v7_stats = build_fractal_v7_sidecar(target)
+
     after_bytes = _db_disk_bytes(target)
     before_mb = round(before_bytes / (1024 * 1024), 4)
     after_mb = round(after_bytes / (1024 * 1024), 4)
@@ -481,6 +594,7 @@ def optimize_database(
         "fts_optimized": fts_optimized,
         "page_size_before": page_size_before,
         "page_size_after": page_size_after,
+        "fractal_v7_sidecar": v7_stats,
     }
 
 
