@@ -515,6 +515,75 @@ def _validate_syntax(file_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _validate_syntax_text(file_path: Path, text: str) -> tuple[bool, str]:
+    """In-memory syntax validation prior to touching disk."""
+    suf = file_path.suffix.lower()
+    if suf == ".py":
+        try:
+            ast.parse(text, filename=str(file_path))
+            return True, ""
+        except SyntaxError as exc:
+            return False, f"{exc.msg} (line {exc.lineno})"
+    if suf == ".json":
+        try:
+            json.loads(text)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+    return True, ""
+
+
+_VALID_HUNK_MODES = {"replace", "insert_after", "insert_before", "delete"}
+
+
+def _apply_multi_hunk_edits(original: str, edits: list[dict[str, Any]]) -> tuple[str | None, str]:
+    """Resolve all hunk spans against `original`, reject overlaps, and apply bottom-up."""
+    if not isinstance(edits, list) or not edits:
+        return None, "edits must be a non-empty list of objects"
+
+    resolved_hunks: list[tuple[int, int, int, int, str, int]] = []
+    for idx, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            return None, f"edit[{idx}] must be an object"
+        old_text = str(edit.get("old_text") or "")
+        new_text = str(edit.get("new_text") or "")
+        mode = str(edit.get("mode") or "replace").strip().lower()
+        if mode not in _VALID_HUNK_MODES:
+            return None, f"edit[{idx}] has invalid mode {mode!r}; expected one of {sorted(_VALID_HUNK_MODES)}"
+        if not old_text:
+            return None, f"edit[{idx}] requires non-empty old_text"
+
+        count = original.count(old_text)
+        if count == 0:
+            return None, f"edit[{idx}] old_text not found in file"
+        if count > 1:
+            return None, f"edit[{idx}] old_text matched {count} times; provide more surrounding context"
+
+        start = original.find(old_text)
+        end = start + len(old_text)
+        if mode == "replace":
+            rep_start, rep_end, rep_text = start, end, new_text
+        elif mode == "delete":
+            rep_start, rep_end, rep_text = start, end, ""
+        elif mode == "insert_after":
+            rep_start, rep_end, rep_text = end, end, new_text
+        else:  # insert_before
+            rep_start, rep_end, rep_text = start, start, new_text
+        resolved_hunks.append((start, end, rep_start, rep_end, rep_text, idx))
+
+    # Reject overlapping match spans before applying any mutation
+    by_start = sorted(resolved_hunks, key=lambda h: (h[0], h[1]))
+    for a, b in zip(by_start, by_start[1:]):
+        if a[1] > b[0]:
+            return None, f"Overlapping edit spans between edit[{a[5]}] and edit[{b[5]}]"
+
+    # Apply bottom-up so earlier edits never shift later span indices
+    updated = original
+    for _ms, _me, rep_start, rep_end, rep_text, _idx in sorted(resolved_hunks, key=lambda h: (h[2], h[3]), reverse=True):
+        updated = updated[:rep_start] + rep_text + updated[rep_end:]
+    return updated, ""
+
+
 def _atomic_write_text(target: Path, content: str) -> None:
     """Atomically write UTF-8 text via temp file + fsync + os.replace in the target directory."""
     fd, tmp_name = tempfile.mkstemp(
