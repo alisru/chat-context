@@ -163,6 +163,36 @@ def _window_python_exe() -> str:
     return exe
 
 
+def _apply_windows_app_icon(hwnd: int | None = None, title: str = "Chat Context", ico_path: Path | None = None) -> None:
+    """Apply ui/icon.ico to a native Windows window (titlebar + taskbar)."""
+    if platform.system().lower() != "windows":
+        return
+    try:
+        import ctypes
+
+        if ico_path is None:
+            ico_path = Path(__file__).resolve().parent.parent / "ui" / "icon.ico"
+        if not ico_path.is_file():
+            return
+        user32 = ctypes.windll.user32
+        target_hwnd = hwnd or user32.FindWindowW(None, title)
+        if not target_hwnd:
+            return
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        hicon_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        hicon_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        if hicon_small:
+            user32.SendMessageW(target_hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+        if hicon_big:
+            user32.SendMessageW(target_hwnd, WM_SETICON, ICON_BIG, hicon_big)
+    except Exception:
+        pass
+
+
 def run_pywebview_window(
     url: str,
     title: str = "Chat Context",
@@ -171,16 +201,45 @@ def run_pywebview_window(
     background_color: str = "#0b1220",
 ) -> int:
     """Launch a standalone native WebView2/pywebview window (zero browser tabs/address bar)."""
+    if platform.system().lower() == "windows":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("chat_context.desktop.app")
+        except Exception:
+            pass
+
     import webview
 
-    webview.create_window(
+    ico_path = Path(__file__).resolve().parent.parent / "ui" / "icon.ico"
+    win = webview.create_window(
         title,
         url,
         width=width,
         height=height,
         background_color=background_color,
     )
-    webview.start()
+
+    def _on_shown() -> None:
+        native_hwnd = None
+        try:
+            if getattr(win, "native", None) is not None and hasattr(win.native, "Handle"):
+                native_hwnd = int(win.native.Handle.ToInt64())
+        except Exception:
+            native_hwnd = None
+        _apply_windows_app_icon(hwnd=native_hwnd, title=title, ico_path=ico_path)
+
+    try:
+        win.events.shown += _on_shown
+    except Exception:
+        pass
+
+    start_kwargs: dict[str, Any] = {}
+    if ico_path.is_file():
+        start_kwargs["icon"] = str(ico_path)
+    try:
+        webview.start(**start_kwargs)
+    except TypeError:
+        webview.start()
     return 0
 
 
