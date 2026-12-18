@@ -955,6 +955,78 @@ def run_local_tests(
     }
 
 
+_LOG_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|api_key|key)=)([^&\s\"'\]\)]+)", re.IGNORECASE)
+_LOG_BEARER_TOKEN_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)([^\s\"',;\]\)]+)", re.IGNORECASE)
+
+
+def mask_secrets_in_log(text: str, api_token: str = "") -> str:
+    """Always mask query tokens, Bearer tokens, and exact API_TOKEN matches in log text."""
+    if not text:
+        return text
+    out = _LOG_QUERY_TOKEN_RE.sub(r"\1[HIDDEN]", text)
+    out = _LOG_BEARER_TOKEN_RE.sub(r"\1[HIDDEN]", out)
+    tok = (api_token or "").strip()
+    if tok and len(tok) >= 4:
+        out = out.replace(tok, "[HIDDEN]")
+    return out
+
+
+def _read_current_api_token(root_dir: Path | None = None) -> str:
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    for env_name in ("CHAT_CONTEXT_TOKEN", "API_TOKEN"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    tok_file = repo / "data" / "api_token.txt"
+    try:
+        if tok_file.is_file():
+            return tok_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def read_console_logs(lines: int = 100, root_dir: Path | None = None) -> dict[str, Any]:
+    """Return the last N (1-500) console log lines, ALWAYS masked for API tokens/secrets."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    try:
+        n = max(1, min(500, int(lines)))
+    except Exception:
+        n = 100
+
+    candidates = [
+        ("console_masked.log", repo / "data" / "console_masked.log"),
+        ("server_console.log", repo / "data" / "server_console.log"),
+    ]
+    existing = [(name, p) for name, p in candidates if p.is_file()]
+    if not existing:
+        return {"ok": True, "source": None, "line_count": 0, "lines": [], "text": ""}
+
+    # Pick the most recently updated log source so live console & server output stay fresh.
+    source_name, log_path = max(existing, key=lambda item: item[1].stat().st_mtime)
+    try:
+        fsize = log_path.stat().st_size
+        start_pos = max(0, fsize - 131072)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            if start_pos > 0:
+                lf.seek(start_pos)
+                lf.readline()  # avoid returning a truncated leading line
+            chunk = lf.read()
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to read console log: {exc}"}
+
+    api_token = _read_current_api_token(repo)
+    raw_tail = [ln for ln in chunk.splitlines()][-n:]
+    masked_lines = [mask_secrets_in_log(ln, api_token=api_token) for ln in raw_tail]
+    return {
+        "ok": True,
+        "source": source_name,
+        "line_count": len(masked_lines),
+        "lines": masked_lines,
+        "text": "\n".join(masked_lines),
+    }
+
+
 def request_server_restart(reason: str = "", root_dir: Path | None = None) -> dict[str, Any]:
     repo = Path(root_dir or ROOT_DIR).resolve()
     cfg = load_self_dev_config(repo)
