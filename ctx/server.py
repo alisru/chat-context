@@ -2737,7 +2737,10 @@ def app_harness_view(canvas_id: str, request: Request, con=Depends(get_con)):
         row = con.execute("SELECT id, title, url, source FROM chats WHERE id = ? LIMIT 1", (sc_id,)).fetchone()
         if row:
             source_chat = dict(row)
-    return HTMLResponse(content=render_app_harness_html(canvas, readonly=readonly, ro_token=ro_tok, source_chat=source_chat))
+    return HTMLResponse(
+        content=render_app_harness_html(canvas, readonly=readonly, ro_token=ro_tok, source_chat=source_chat),
+        headers={"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/app/{canvas_id}/raw")
@@ -2746,7 +2749,11 @@ def app_harness_raw(canvas_id: str, request: Request, con=Depends(get_con)):
     canvas, _readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
     body = str(canvas.get("content") or "")
     atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
-    return Response(content=body, media_type=mime_for_canvas(atype))
+    return Response(
+        content=body,
+        media_type=mime_for_canvas(atype),
+        headers={"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/api/app/{canvas_id}/meta")
