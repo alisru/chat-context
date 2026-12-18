@@ -4826,13 +4826,15 @@ if (_skillsBtn) {
     pmCols.innerHTML = colOrder.map(colKey => {
       const items = (data.columns && data.columns[colKey]) || [];
       const cardsHtml = items.length ? items.map(it => {
-        const prioCls = 'pm-' + (it.priority || 'p2');
+        const safeId = escPm(it.id);
+        const safePrio = String(it.priority || 'p2').replace(/[^a-zA-Z0-9_-]/g, '');
+        const prioCls = 'pm-' + safePrio;
         const projLabel = it.sub_project ? `${it.project_name}/${it.sub_project}` : (it.project_name || '');
         const depsHtml = (it.unmet_dependencies && it.unmet_dependencies.length)
-          ? `<span class="pm-pill pm-dep">⏳ #${it.unmet_dependencies.join(', #')}</span>` : '';
+          ? `<span class="pm-pill pm-dep">⏳ #${it.unmet_dependencies.map(d => escPm(d)).join(', #')}</span>` : '';
         return `
-          <div class="pm-card" draggable="true" data-id="${it.id}">
-            <div class="pm-card-title">#${it.id} ${escPm(it.title)}</div>
+          <div class="pm-card" draggable="true" data-id="${safeId}">
+            <div class="pm-card-title">#${safeId} ${escPm(it.title)}</div>
             ${it.content && it.content !== it.title ? `<div class="pm-card-desc">${escPm(it.content)}</div>` : ''}
             <div class="pm-badges">
               <span class="pm-pill ${prioCls}">${escPm(it.priority || 'p2')}</span>
@@ -4841,9 +4843,9 @@ if (_skillsBtn) {
               ${depsHtml}
             </div>
             <div class="pm-card-actions">
-              ${colKey !== 'in_progress' && colKey !== 'done' ? `<button class="pm-mini-btn" data-move="in_progress" data-id="${it.id}">▶ Start</button>` : ''}
-              ${colKey !== 'done' ? `<button class="pm-mini-btn" data-move="done" data-id="${it.id}">✓ Done</button>` : ''}
-              ${colKey !== 'cancelled' ? `<button class="pm-mini-btn" data-supersede="${it.id}">↺ Supersede</button>` : ''}
+              ${colKey !== 'in_progress' && colKey !== 'done' ? `<button class="pm-mini-btn" data-move="in_progress" data-id="${safeId}">▶ Start</button>` : ''}
+              ${colKey !== 'done' ? `<button class="pm-mini-btn" data-move="done" data-id="${safeId}">✓ Done</button>` : ''}
+              ${colKey !== 'cancelled' ? `<button class="pm-mini-btn" data-supersede="${safeId}">↺ Supersede</button>` : ''}
             </div>
           </div>`;
       }).join('') : '<div style="font-size:11px;color:#475569;padding:8px;text-align:center;">No cards</div>';
