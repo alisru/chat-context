@@ -2888,6 +2888,9 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     if not is_local:
         raise HTTPException(403, "Open Folder is local-only")
 
+    if not re.match(r"^[A-Za-z0-9._-]+$", str(canvas_id or "")):
+        raise HTTPException(400, "Invalid canvas_id format")
+
     row = con.execute(
         "SELECT id, chat_id, title, content, type, file_path, updated FROM canvases WHERE id = ?",
         (canvas_id,),
@@ -2895,7 +2898,25 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     if not row:
         raise HTTPException(404, f"Canvas not found: {canvas_id}")
 
+    from .config import get_allowed_folders
     root_dir = Path(__file__).resolve().parent.parent
+    trusted_roots: list[str] = []
+    for tr in [CANVASES_DIR, root_dir / "data", *get_allowed_folders()]:
+        try:
+            trusted_roots.append(os.path.normcase(str(Path(tr).resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    def _is_trusted_path(p: Path) -> bool:
+        norm_p = os.path.normcase(str(p.resolve()))
+        for tr in trusted_roots:
+            try:
+                if os.path.commonpath([norm_p, tr]) == tr:
+                    return True
+            except ValueError:
+                continue
+        return False
+
     raw_fp = str(row["file_path"] or "").strip()
     candidates: list[tuple[Path, str]] = []
     if raw_fp:
@@ -2921,9 +2942,11 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     for cand, kind in candidates:
         try:
             if cand.exists():
-                target = cand.resolve()
-                source_kind = kind
-                break
+                resolved_cand = cand.resolve()
+                if _is_trusted_path(resolved_cand):
+                    target = resolved_cand
+                    source_kind = kind
+                    break
         except OSError:
             continue
 
