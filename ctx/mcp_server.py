@@ -402,6 +402,8 @@ TOOLS = [
                 "include_parable": {"type": "boolean", "default": False, "description": "Attach Parableic 8-vertex modal summary per chat"},
                 "match_messages_only": {"type": "boolean", "default": False, "description": "Filter individual messages matching query (with exact ask-count receipt) instead of dumping all turns from matched chats"},
                 "match_mode": {"type": "string", "enum": ["keyword", "exact", "regex", "semantic"], "default": "keyword", "description": "Matching mode when match_messages_only=true"},
+                "span": {"type": "string", "enum": ["turn", "word", "sentence"], "default": "turn", "description": "Zoom window around matched text when match_messages_only=true"},
+                "span_size": {"type": "integer", "description": "Optional window radius for span='word' (default 12) or 'sentence' (default 1)"},
                 "out_path": {"type": "string", "description": "Output file path (.md or .json); defaults to data/exports/<slug>_prompts.md"}
             }
         }
