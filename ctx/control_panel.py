@@ -34,34 +34,31 @@ from typing import Any, Callable
 DEFAULT_PORT = 8767
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|api_key|key)=)([^&\s\"'\]\)]+)", re.IGNORECASE)
-_BEARER_TOKEN_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)([^\s\"',;\]\)]+)", re.IGNORECASE)
-
-
 def mask_log_secrets(line: str, api_token: str = "", show_api_key: bool = False) -> str:
     """Mask query tokens, Bearer tokens, and exact API_TOKEN matches in Console log lines."""
     if show_api_key or not line:
         return line
-    out = _QUERY_TOKEN_RE.sub(r"\1[HIDDEN]", line)
-    out = _BEARER_TOKEN_RE.sub(r"\1[HIDDEN]", out)
-    tok = (api_token or "").strip()
-    if tok and len(tok) >= 4:
-        out = out.replace(tok, "[HIDDEN]")
-    return out
+    from .self_dev import mask_secrets_in_log
+    return mask_secrets_in_log(line, api_token=api_token)
 
 
 def _read_current_api_token(root_dir: Path) -> str:
-    for env_name in ("CHAT_CONTEXT_TOKEN", "API_TOKEN"):
-        val = (os.environ.get(env_name) or "").strip()
-        if val:
-            return val
-    tok_file = root_dir / "data" / "api_token.txt"
+    from .self_dev import _read_current_api_token as _sd_read_token
+    return _sd_read_token(root_dir)
+
+
+def _write_masked_console_snapshot(root_dir: Path, lines: list[str], api_token: str = "") -> None:
+    """Atomically write the last 500 ALWAYS-MASKED console lines to data/console_masked.log."""
+    from .self_dev import mask_secrets_in_log
+    out_path = root_dir / "data" / "console_masked.log"
     try:
-        if tok_file.is_file():
-            return tok_file.read_text(encoding="utf-8", errors="ignore").strip()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tail = [mask_secrets_in_log(ln, api_token=api_token) for ln in lines[-500:]]
+        tmp_path = out_path.with_suffix(".log.tmp")
+        tmp_path.write_text("\n".join(tail) + ("\n" if tail else ""), encoding="utf-8")
+        os.replace(tmp_path, out_path)
     except Exception:
         pass
-    return ""
 
 
 # ── Pure Process / Status Controller (testable headless without GUI) ─────────
@@ -836,6 +833,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     current_api_token = _read_current_api_token(ctrl.root_dir)
     raw_log_lines: list[str] = []
     max_log_lines = 5000
+    snapshot_state: dict[str, Any] = {"dirty": False, "last_flush": 0.0}
 
     show_api_key_var = tk.BooleanVar(value=False)
 
@@ -874,6 +872,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     def clear_logs() -> None:
         raw_log_lines.clear()
+        snapshot_state["dirty"] = False
+        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
@@ -1011,12 +1011,18 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             raw_log_lines.append(line)
             if len(raw_log_lines) > max_log_lines:
                 del raw_log_lines[:-max_log_lines]
+            snapshot_state["dirty"] = True
             shown_line = mask_log_secrets(line, api_token=current_api_token, show_api_key=bool(show_api_key_var.get()))
             log_txt.configure(state="normal")
             log_txt.insert("end", shown_line + "\n")
             log_txt.see("end")
             log_txt.configure(state="disabled")
             drained += 1
+
+        if snapshot_state["dirty"] and (time.time() - snapshot_state["last_flush"]) >= 2.0:
+            snapshot_state["dirty"] = False
+            snapshot_state["last_flush"] = time.time()
+            _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
 
         # Drain latest status snapshot
         latest_info = None
@@ -1158,6 +1164,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 icon.stop()
             except Exception:
                 pass
+        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
         ctrl.shutdown_all()
         try:
             root.destroy()
