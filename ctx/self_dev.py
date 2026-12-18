@@ -919,16 +919,9 @@ def patch_local_file(
         if old_text or start_line > 0 or end_line > 0 or edits is not None:
             return {"ok": False, "error": "old_text, edits, and start_line/end_line must be empty when creating a new file"}
     elif not create_if_missing:
-        if edits is not None:
-            if old_text or start_line > 0 or end_line > 0:
-                return {"ok": False, "error": "Do not combine edits with old_text or start_line/end_line"}
-            if not isinstance(edits, list) or not edits:
-                return {"ok": False, "error": "edits must be a non-empty list of objects"}
-        elif not old_text and not (start_line > 0 and end_line >= start_line):
-            return {"ok": False, "error": "Provide edits, old_text (unique match), or start_line + end_line"}
-
-    def _stage_this_edit() -> dict[str, Any]:
-        if not target.is_file() and not create_if_missing:
+        if not target.is_file():
+            if target.exists():
+                return {"ok": False, "error": f"Path exists and is not a file: {target}"}
             norm_t_chk = _norm_lock_key(target)
             with _STAGED_LOCK:
                 has_pending_create = any(
@@ -939,6 +932,15 @@ def patch_local_file(
                 )
             if not has_pending_create:
                 return {"ok": False, "error": f"File not found: {target}"}
+        if edits is not None:
+            if old_text or start_line > 0 or end_line > 0:
+                return {"ok": False, "error": "Do not combine edits with old_text or start_line/end_line"}
+            if not isinstance(edits, list) or not edits:
+                return {"ok": False, "error": "edits must be a non-empty list of objects"}
+        elif not old_text and not (start_line > 0 and end_line >= start_line):
+            return {"ok": False, "error": "Provide edits, old_text (unique match), or start_line + end_line"}
+
+    def _stage_this_edit() -> dict[str, Any]:
         entry = {
             "id": uuid.uuid4().hex[:10],
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),

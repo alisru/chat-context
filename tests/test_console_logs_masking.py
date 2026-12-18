@@ -47,6 +47,23 @@ class TestConsoleLogsMasking(unittest.TestCase):
             self.assertNotIn("b_599", res["text"])
             self.assertIn("?token=[HIDDEN]", res["text"])
             self.assertIn("Authorization: Bearer [HIDDEN]", res["text"])
+            self.assertNotIn("lines", res)
+
+    def test_mask_secrets_in_log_masks_cookies_share_keys_and_api_prefixes(self):
+        raw = (
+            "Cookie: ctx_session=sess_secret_val_123; theme=dark "
+            "share=ctx_ro_abcdef1234567890 "
+            "openai=sk-proj-abcdefghijklmnopqrstuvwxyz1234 "
+            "google=AIzaSyDummyKeyValue1234567890abcdef"
+        )
+        masked = self_dev.mask_secrets_in_log(raw)
+        self.assertNotIn("sess_secret_val_123", masked)
+        self.assertNotIn("ctx_ro_abcdef1234567890", masked)
+        self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz1234", masked)
+        self.assertNotIn("AIzaSyDummyKeyValue1234567890abcdef", masked)
+        self.assertIn("ctx_session=[HIDDEN]", masked)
+        self.assertIn("[HIDDEN_SHARE_KEY]", masked)
+        self.assertIn("[HIDDEN_KEY]", masked)
 
 
 if __name__ == "__main__":

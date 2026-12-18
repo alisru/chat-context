@@ -141,6 +141,103 @@ class TestEditLedgerAndLocking(unittest.TestCase):
             self.assertTrue(dropped["ok"])
             self.assertEqual(self_dev.list_staged_edits(path=str(target), root_dir=root)["count"], 0)
 
+    def test_staging_conflict_unblocks_direct_edits_relative_path_and_batch_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, target = self._setup_repo(td)
+
+            # Invalid edit cannot be staged
+            bad = self_dev.patch_local_file(path=str(target), stage=True, root_dir=root)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(self_dev.list_staged_edits(root_dir=root)["count"], 0)
+
+            # Stage a valid edit, then verify batch edit is blocked instead of jumping ahead
+            s_ok = self_dev.patch_local_file(
+                path=str(target),
+                old_text="ALPHA = 1",
+                new_text="ALPHA = 11",
+                stage=True,
+                agent_id="agent-1",
+                root_dir=root,
+            )
+            self.assertTrue(s_ok["ok"])
+            batch_blocked = self_dev.patch_local_files_batch(
+                [{"path": str(target), "old_text": "BETA = 2", "new_text": "BETA = 22"}],
+                root_dir=root,
+            )
+            self.assertFalse(batch_blocked["ok"])
+            self.assertEqual(batch_blocked.get("status"), "blocked_by_staged")
+
+            # Apply via relative path matches full stored path
+            rel_apply = self_dev.apply_staged_edit(path="src/shared.py", root_dir=root)
+            self.assertTrue(rel_apply["ok"], rel_apply)
+            self.assertIn("ALPHA = 11", target.read_text(encoding="utf-8"))
+
+            # Staged edit with stale expected_sha256 transitions to 'conflict' and does not stall later direct edits
+            s_bad = self_dev.patch_local_file(
+                path=str(target),
+                old_text="BETA = 2",
+                new_text="BETA = 200",
+                expected_sha256="0" * 64,
+                stage=True,
+                root_dir=root,
+            )
+            self.assertTrue(s_bad["ok"])
+            failed_apply = self_dev.apply_staged_edit(staged_id=s_bad["staged_id"], root_dir=root)
+            self.assertFalse(failed_apply["ok"])
+            self.assertEqual(failed_apply.get("status"), "conflict")
+
+            # Direct edit now succeeds without getting stuck behind the conflicted entry
+            direct = self_dev.patch_local_file(
+                path=str(target),
+                old_text="BETA = 2",
+                new_text="BETA = 22",
+                root_dir=root,
+            )
+            self.assertTrue(direct["ok"], direct)
+            self.assertNotEqual(direct.get("status"), "staged")
+
+            # drop_staged_edit enforces allow_local_write=False
+            cfg_path = root / "data" / "self_dev_config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["allow_local_write"] = False
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            denied_drop = self_dev.drop_staged_edit(staged_id=s_bad["staged_id"], root_dir=root)
+            self.assertFalse(denied_drop["ok"])
+
+    def test_apply_staged_edit_prevents_concurrent_double_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, target = self._setup_repo(td)
+            staged = self_dev.patch_local_file(
+                path=str(target),
+                start_line=1,
+                end_line=1,
+                new_text="ALPHA = 1\nEXTRA = 99\n",
+                stage=True,
+                root_dir=root,
+            )
+            self.assertTrue(staged["ok"])
+
+            barrier = threading.Barrier(2)
+            outcomes: list[dict] = []
+            out_lock = threading.Lock()
+
+            def runner():
+                barrier.wait()
+                r = self_dev.apply_staged_edit(staged_id=staged["staged_id"], root_dir=root)
+                with out_lock:
+                    outcomes.append(r)
+
+            t1 = threading.Thread(target=runner)
+            t2 = threading.Thread(target=runner)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+            ok_count = sum(1 for o in outcomes if o.get("ok"))
+            self.assertEqual(ok_count, 1, outcomes)
+            self.assertEqual(target.read_text(encoding="utf-8").count("EXTRA = 99"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
