@@ -5660,6 +5660,16 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
     cfg = load_config()
     folders = [str(x) for x in (cfg.get("allowed_folders") or []) if str(x).strip()]
 
+    def _norm_folder_key(p: str) -> str:
+        val = str(p or "").strip()
+        if not val:
+            return ""
+        try:
+            norm = os.path.normcase(os.path.normpath(str(Path(val).expanduser())))
+        except (OSError, RuntimeError, ValueError):
+            norm = os.path.normcase(os.path.normpath(val))
+        return norm.rstrip("\\/") if len(norm) > 3 else norm
+
     if action == "add":
         if not raw_path or "\x00" in raw_path:
             raise HTTPException(400, "Folder path is required")
@@ -5673,14 +5683,48 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
         if not resolved.exists() or not resolved.is_dir():
             raise HTTPException(400, f"Folder does not exist: {raw_path}")
         safe_dir = str(resolved)
-        if safe_dir not in folders:
+        safe_key = _norm_folder_key(safe_dir)
+        if not any(_norm_folder_key(f) == safe_key for f in folders):
             folders.append(safe_dir)
             cfg["allowed_folders"] = folders
             save_config(cfg)
     elif action == "remove":
-        folders = [f for f in folders if f != raw_path]
-        cfg["allowed_folders"] = folders
-        save_config(cfg)
+        if not raw_path:
+            raise HTTPException(400, "Folder path is required")
+        target_keys = {_norm_folder_key(raw_path)}
+        try:
+            target_keys.add(_norm_folder_key(str(Path(raw_path).expanduser().resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        target_keys.discard("")
+        kept: list[str] = []
+        removed_count = 0
+        for f in folders:
+            f_keys = {_norm_folder_key(f)}
+            try:
+                f_keys.add(_norm_folder_key(str(Path(f).expanduser().resolve())))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if target_keys & f_keys:
+                removed_count += 1
+            else:
+                kept.append(f)
+        if removed_count > 0:
+            folders = kept
+            cfg["allowed_folders"] = folders
+            save_config(cfg)
+        out_folders = []
+        for f in folders:
+            p = Path(f).expanduser()
+            out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir()})
+        if removed_count == 0:
+            return {
+                "ok": False,
+                "removed": 0,
+                "error": f"Folder not found in allowed_folders: {raw_path}",
+                "source_folders": out_folders,
+            }
+        return {"ok": True, "removed": removed_count, "source_folders": out_folders}
     elif action == "scan":
         targets = list(folders)
         if not targets or (body or {}).get("include_default"):
