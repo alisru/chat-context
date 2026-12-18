@@ -2386,6 +2386,12 @@ def _call_tool(name: str, args: dict):
             )
 
         if name == "patch_local_file":
+            if args.get("patches") is not None:
+                from .self_dev import patch_local_files_batch
+                return patch_local_files_batch(
+                    patches=args.get("patches") or [],
+                    reason=str(args.get("reason") or ""),
+                )
             from .self_dev import patch_local_file
             return patch_local_file(
                 path=str(args.get("path") or ""),
@@ -2395,6 +2401,7 @@ def _call_tool(name: str, args: dict):
                 end_line=int(args.get("end_line") or 0),
                 expected_sha256=str(args.get("expected_sha256") or ""),
                 create_if_missing=bool(args.get("create_if_missing", False)),
+                edits=args.get("edits") if "edits" in args else None,
                 reason=str(args.get("reason") or ""),
             )
 
