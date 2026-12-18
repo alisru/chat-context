@@ -649,11 +649,46 @@ def _tokenize(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9_]{2,}", (text or "").lower()) if t not in _STOPWORDS}
 
 
+def _find_match_span_in_text(text: str, query: str, mode: str) -> tuple[int, int] | None:
+    """Return (start, end) char span for the first match of query inside text, or None."""
+    txt = text or ""
+    q = (query or "").strip()
+    if not txt or not q:
+        return None
+    q_low = q.lower()
+    if mode == "exact":
+        idx = txt.lower().find(q_low)
+        return (idx, idx + len(q)) if idx >= 0 else None
+    if mode == "regex":
+        try:
+            rx = re.compile(q, re.I)
+            m = rx.search(txt)
+            return (m.start(), m.end()) if m else None
+        except re.error:
+            idx = txt.lower().find(q_low)
+            return (idx, idx + len(q)) if idx >= 0 else None
+    # keyword mode: prefer literal phrase, else first matching query token
+    idx = txt.lower().find(q_low)
+    if idx >= 0:
+        return (idx, idx + len(q))
+    q_toks = _tokenize(q)
+    for qt in q_toks:
+        m = re.search(rf"\b{re.escape(qt)}\b", txt, re.I)
+        if m:
+            return (m.start(), m.end())
+        i2 = txt.lower().find(qt.lower())
+        if i2 >= 0:
+            return (i2, i2 + len(qt))
+    return None
+
+
 def filter_matching_messages(
     messages: list[dict[str, Any]],
     query: str,
     match_mode: str = "keyword",
     min_score: float = 0.25,
+    span: str = "turn",
+    span_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """Filter individual messages to only those matching a subject/feature query.
 
@@ -662,36 +697,64 @@ def filter_matching_messages(
       - 'regex': case-insensitive regex match
       - 'keyword': all non-stopword query tokens present (or substring match)
       - 'semantic': hybrid token-overlap + optional embedding cosine similarity if available
+
+    Span zoom (for exact/regex/keyword):
+      - 'turn' (default): full message text unchanged
+      - 'word': slice ±span_size words around the match (default 12)
+      - 'sentence': slice ±span_size sentences around the match (default 1)
     """
     q = (query or "").strip()
     if not q or not messages:
         return messages
 
     mode = (match_mode or "keyword").strip().lower()
+    span_mode = (span or "turn").strip().lower()
+    if span_mode not in ("turn", "word", "sentence"):
+        span_mode = "turn"
     q_low = q.lower()
     q_toks = _tokenize(q)
 
+    def _apply_span(m_item: dict[str, Any]) -> dict[str, Any]:
+        if span_mode == "turn":
+            return m_item
+        txt = m_item.get("text") or ""
+        bounds = _find_match_span_in_text(txt, q, mode)
+        if bounds is None:
+            return m_item
+        from .self_dev import slice_match_span
+        eff_sz = span_size
+        if eff_sz is None or int(eff_sz) <= 0:
+            eff_sz = 12 if span_mode == "word" else 1
+        sliced = slice_match_span(txt, bounds[0], bounds[1], zoom=span_mode, size=int(eff_sz))
+        out_m = dict(m_item)
+        out_m["text"] = sliced["snippet"]
+        out_m["span"] = sliced["zoom"]
+        out_m["span_size"] = sliced["span_size"]
+        out_m["full_chars"] = sliced["full_chars"]
+        out_m["truncated"] = sliced["truncated"]
+        return out_m
+
     if mode == "exact":
-        return [m for m in messages if q_low in (m.get("text") or "").lower()]
+        return [_apply_span(m) for m in messages if q_low in (m.get("text") or "").lower()]
 
     if mode == "regex":
         try:
             rx = re.compile(q, re.I)
         except re.error:
-            return [m for m in messages if q_low in (m.get("text") or "").lower()]
-        return [m for m in messages if rx.search(m.get("text") or "")]
+            return [_apply_span(m) for m in messages if q_low in (m.get("text") or "").lower()]
+        return [_apply_span(m) for m in messages if rx.search(m.get("text") or "")]
 
     if mode == "keyword":
         out = []
         for m in messages:
             txt = (m.get("text") or "").lower()
             if q_low in txt:
-                out.append(m)
+                out.append(_apply_span(m))
                 continue
             if q_toks:
                 m_toks = _tokenize(txt)
                 if q_toks.issubset(m_toks):
-                    out.append(m)
+                    out.append(_apply_span(m))
         return out
 
     # Semantic mode: try local embedder if available, otherwise weighted lexical + stem overlap
