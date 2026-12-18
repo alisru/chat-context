@@ -723,9 +723,11 @@ def filter_matching_messages(
             return m_item
         from .self_dev import slice_match_span
         eff_sz = span_size
-        if eff_sz is None or int(eff_sz) <= 0:
-            eff_sz = 12 if span_mode == "word" else 1
-        sliced = slice_match_span(txt, bounds[0], bounds[1], zoom=span_mode, size=int(eff_sz))
+        if span_mode == "word":
+            eff_sz = int(eff_sz) if (eff_sz is not None and int(eff_sz) > 0) else 12
+        else:
+            eff_sz = int(eff_sz) if (eff_sz is not None and int(eff_sz) >= 0) else 1
+        sliced = slice_match_span(txt, bounds[0], bounds[1], zoom=span_mode, size=eff_sz)
         out_m = dict(m_item)
         out_m["text"] = sliced["snippet"]
         out_m["span"] = sliced["zoom"]
