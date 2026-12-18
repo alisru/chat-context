@@ -3650,12 +3650,6 @@ load().then(() => {
 
       const sfList = document.getElementById('source-folders-list');
       if (sfList) {
-        let gitInfoMap = {};
-        try {
-          const gr = await api('/api/folders/git/info');
-          const gd = await gr.json();
-          if (gd && gd.repos) gitInfoMap = gd.repos;
-        } catch (_) {}
         if (mySeq !== _setupStatusReqSeq) return;
         sfList.replaceChildren();
         sfList.append(mkTargetRow('Default canvases/', d.default_canvases_dir || 'canvases/', d.default_canvases_exists ? '✅ Active' : '⚪ Empty', '#1e293b', '#cbd5e1'));
@@ -3669,6 +3663,7 @@ load().then(() => {
           closeDiffBtn.onclick = () => { diffBox.style.display = 'none'; };
         }
 
+        const sfEntries = [];
         (d.source_folders || []).forEach((sf) => {
           const ctrlWrap = document.createElement('div');
           ctrlWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;';
