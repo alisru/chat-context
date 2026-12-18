@@ -150,6 +150,118 @@ def _load_or_create_api_token() -> str:
 
 API_TOKEN = _load_or_create_api_token()
 
+_SESSION_TTL_S = 86400 * 30
+_MAX_SESSIONS = 50
+_SESSIONS_LOCK = threading.Lock()
+_UNLOCK_FAIL_LOCK = threading.Lock()
+_UNLOCK_FAILS: dict[str, list[float]] = {}
+_UNLOCK_WINDOW_S = 60.0
+_UNLOCK_MAX_FAILS = 5
+_GDRIVE_OAUTH_LOCK = threading.Lock()
+_GDRIVE_OAUTH_LAST_TS = 0.0
+_GDRIVE_OAUTH_PROC = None
+_GDRIVE_OAUTH_COOLDOWN_S = 15.0
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "testserver"})
+
+
+def _sessions_file() -> Path:
+    return DB_PATH.parent / "sessions.json"
+
+
+def _load_sessions_unlocked() -> dict[str, float]:
+    now = time.time()
+    p = _sessions_file()
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                str(k): float(v)
+                for k, v in raw.items()
+                if isinstance(k, str) and isinstance(v, (int, float)) and float(v) > now
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_sessions_unlocked(sessions: dict[str, float]) -> None:
+    p = _sessions_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".sessions_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(sessions, fh)
+            fh.flush()
+        os.replace(tmp_name, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _create_session_token() -> str:
+    raw = "ctx_sess_" + secrets.token_urlsafe(32)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _SESSIONS_LOCK:
+        sessions = _load_sessions_unlocked()
+        sessions[digest] = now + _SESSION_TTL_S
+        if len(sessions) > _MAX_SESSIONS:
+            keep = sorted(sessions.items(), key=lambda kv: kv[1], reverse=True)[:_MAX_SESSIONS]
+            sessions = dict(keep)
+        _save_sessions_unlocked(sessions)
+    return raw
+
+
+def _verify_session_token(c_tok: str) -> bool:
+    if not c_tok or not c_tok.startswith("ctx_sess_"):
+        return False
+    digest = hashlib.sha256(c_tok.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _SESSIONS_LOCK:
+        sessions = _load_sessions_unlocked()
+        for k, exp in sessions.items():
+            if secrets.compare_digest(k, digest) and exp > now:
+                return True
+    return False
+
+
+def _is_allowed_local_host(host_hdr: str) -> bool:
+    raw = (host_hdr or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        end = raw.find("]")
+        hostname = raw[: end + 1] if end != -1 else raw
+    else:
+        hostname = raw.split(":", 1)[0]
+    return hostname in _LOCAL_HOSTNAMES
+
+
+def _get_allowed_extension_ids() -> list[str]:
+    try:
+        from .config import load_config
+        raw = load_config().get("allowed_extension_ids")
+        if isinstance(raw, list):
+            return [str(x).strip().lower() for x in raw if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _client_rate_key(request: Request) -> str:
+    xf = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    cf = (request.headers.get("cf-connecting-ip") or "").strip()
+    host = request.client.host if request.client else "unknown"
+    return cf or xf or host
+
 
 def _is_https_request(request: Request) -> bool:
     return request.url.scheme == "https" or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
@@ -166,6 +278,9 @@ async def _remote_auth_guard(request, call_next):
         or request.headers.get("forwarded")
     )
     is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
+    host_hdr = (request.headers.get("host") or "").strip().lower()
+    if is_local and not _is_allowed_local_host(host_hdr):
+        return Response(status_code=403, content="Forbidden: invalid Host header for local request")
     path = request.url.path
     is_unlock_post = request.method == "POST" and path == "/api/auth/unlock"
     is_public_viewer = request.method == "GET" and path == "/public"
@@ -181,7 +296,7 @@ async def _remote_auth_guard(request, call_next):
     q_tok = (request.query_params.get("token") or "").strip() if allow_query_tok else ""
     c_tok = request.cookies.get("ctx_session") or ""
 
-    c_ok = bool(c_tok) and secrets.compare_digest(c_tok, API_TOKEN)
+    c_ok = _verify_session_token(c_tok)
     bearer_admin_ok = bool(bearer_tok) and secrets.compare_digest(bearer_tok, API_TOKEN)
     # Restrict admin ?token= to /mcp* (kept for MCP connector compatibility);
     # /public, /app/*, and /api/app/* only accept ctx_ro_... share keys via query param.
@@ -190,23 +305,33 @@ async def _remote_auth_guard(request, call_next):
     request.state.auth_role = "admin" if (is_local or c_ok or bearer_admin_ok or q_admin_ok) else "anonymous"
     request.state.share_key = None
 
-    # CSRF defense-in-depth for cookie-authenticated state-changing requests (not Bearer/extension).
+    # Enforce optional pinned Chrome extension ID allowlist if configured
+    origin_hdr = (request.headers.get("origin") or "").strip()
+    origin_low = origin_hdr.lower()
+    if origin_low.startswith("chrome-extension://"):
+        allowed_ext_ids = _get_allowed_extension_ids()
+        if allowed_ext_ids:
+            ext_id = urllib.parse.urlparse(origin_low).netloc
+            if ext_id not in allowed_ext_ids:
+                return Response(status_code=403, content="Forbidden: Chrome extension origin not in allowed_extension_ids")
+
+    # CSRF defense-in-depth for cookie-authenticated or unauthenticated local state-changing requests.
     if (
-        c_ok
+        (c_ok or is_local)
         and not bearer_admin_ok
         and not q_admin_ok
         and request.method in ("POST", "PUT", "PATCH", "DELETE")
         and not is_unlock_post
     ):
+        is_ext_origin = origin_low.startswith("chrome-extension://")
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        origin_hdr = (request.headers.get("origin") or "").strip()
-        host_hdr = (request.headers.get("host") or "").strip().lower()
-        if sec_fetch == "cross-site":
-            return Response(status_code=403, content="Forbidden: cross-site cookie request blocked")
-        if origin_hdr and host_hdr:
-            origin_host = urllib.parse.urlparse(origin_hdr).netloc.lower()
-            if origin_host and origin_host != host_hdr:
-                return Response(status_code=403, content="Forbidden: origin mismatch on cookie-authenticated request")
+        if not is_ext_origin:
+            if sec_fetch == "cross-site":
+                return Response(status_code=403, content="Forbidden: cross-site request blocked")
+            if origin_hdr and host_hdr:
+                origin_host = urllib.parse.urlparse(origin_hdr).netloc.lower()
+                if origin_host and origin_host != host_hdr:
+                    return Response(status_code=403, content="Forbidden: origin mismatch on state-changing request")
 
     # Check if a read-only share key (ctx_ro_...) was presented via Bearer or ?token=
     candidate_ro_tok = bearer_tok if bearer_tok.startswith("ctx_ro_") else (q_tok if q_tok.startswith("ctx_ro_") else "")
@@ -264,6 +389,14 @@ async def _remote_auth_guard(request, call_next):
 
 @app.post("/api/auth/unlock")
 async def auth_unlock(request: Request):
+    rkey = _client_rate_key(request)
+    now = time.monotonic()
+    with _UNLOCK_FAIL_LOCK:
+        recent = [ts for ts in _UNLOCK_FAILS.get(rkey, []) if now - ts < _UNLOCK_WINDOW_S]
+        _UNLOCK_FAILS[rkey] = recent
+        if len(recent) >= _UNLOCK_MAX_FAILS:
+            raise HTTPException(status_code=429, detail="Too many failed unlock attempts. Try again in a minute.")
+
     raw_body = await request.body()
     ctype = (request.headers.get("content-type") or "").lower()
     tok = ""
@@ -278,16 +411,21 @@ async def auth_unlock(request: Request):
         form = urllib.parse.parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
         tok = str((form.get("token") or [""])[0]).strip()
     if not tok or not secrets.compare_digest(tok, API_TOKEN):
+        with _UNLOCK_FAIL_LOCK:
+            _UNLOCK_FAILS.setdefault(rkey, []).append(time.monotonic())
         raise HTTPException(status_code=401, detail="Invalid API token")
+    with _UNLOCK_FAIL_LOCK:
+        _UNLOCK_FAILS.pop(rkey, None)
+    sess_tok = _create_session_token()
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(
         key="ctx_session",
-        value=API_TOKEN,
+        value=sess_tok,
         httponly=True,
         samesite="strict",
         secure=_is_https_request(request),
         path="/",
-        max_age=86400 * 30,
+        max_age=_SESSION_TTL_S,
     )
     return resp
 
@@ -303,7 +441,7 @@ app.add_middleware(
         "https://notebooklm.google.com",
         "https://notebook.google.com",
     ],
-    allow_origin_regex=r"^(chrome-extension://[a-z0-9]+|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com)|http://(127\.0\.0\.1|localhost)(:\d+)?)$",
+    allow_origin_regex=r"^(chrome-extension://[a-z0-9]+|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com))$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "Mcp-Session-Id", "Last-Event-Id"],
@@ -899,7 +1037,24 @@ async function loadCanvas(id){
     mainEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px"><h2 style="margin:0;font-size:19px">${esc(d.title)}</h2><button id="btn-copy" style="margin-left:auto">Copy Markdown</button></div>`
       + `<div style="font-size:12px;color:var(--muted);margin-bottom:14px">${esc(d.type||'markdown')} · Updated ${esc((d.updated||'').slice(0,19).replace('T',' '))}</div>`
       + `<pre class="doc">${esc(d.content||'')}</pre>`;
-    document.getElementById('btn-copy').onclick = () => navigator.clipboard.writeText(d.content||'');
+    document.getElementById('btn-copy').onclick = async () => {
+      const btn = document.getElementById('btn-copy');
+      const text = d.content || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); btn.textContent = 'Copied!'; } catch (__) { btn.textContent = 'Copy failed'; }
+        ta.remove();
+      }
+      setTimeout(() => { btn.textContent = 'Copy Markdown'; }, 1400);
+    };
   }catch(e){ mainEl.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 function renderList(){
@@ -925,7 +1080,20 @@ async function init(){
 qEl.addEventListener('input', renderList);
 init();
 </script></body></html>"""
-    return Response(content=html, media_type="text/html")
+    return Response(
+        content=html,
+        media_type="text/html",
+        headers={
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'"
+            ),
+        },
+    )
 
 
 @app.get("/api/tree")
@@ -1589,7 +1757,25 @@ def censor_chat(body: dict = Body(...), con=Depends(get_con)):
                 except OSError as exc:
                     logger.warning("Failed to unlink canvas file %s during censor: %s", fp, exc)
 
-        # 2. Delete all records from database tables
+        # 2. Delete all records from database tables (including dependent versions/patch events/media)
+        canvas_ids = [r[0] for r in con.execute("SELECT id FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()]
+        existing_tables = {
+            r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if canvas_ids:
+            ph = ",".join("?" for _ in canvas_ids)
+            if "canvas_versions" in existing_tables:
+                con.execute(f"DELETE FROM canvas_versions WHERE canvas_id IN ({ph})", tuple(canvas_ids))
+            if "canvas_patch_events" in existing_tables:
+                con.execute(f"DELETE FROM canvas_patch_events WHERE canvas_id IN ({ph})", tuple(canvas_ids))
+        if "media_assets" in existing_tables:
+            try:
+                from .media_store import delete_media_asset
+                media_ids = [r[0] for r in con.execute("SELECT id FROM media_assets WHERE chat_id=?", (chat_id,)).fetchall()]
+                for mid in media_ids:
+                    delete_media_asset(con, mid)
+            except Exception as exc:
+                logger.warning("Failed to delete media_assets during censor for %s: %s", chat_id, exc)
         con.execute("DELETE FROM canvases WHERE chat_id=?", (chat_id,))
         con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
         con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
@@ -1938,17 +2124,29 @@ def api_add_gdrive_account(payload: dict = Body(default={})):
             idx += 1
         remote_name = f"drive{idx}"
     else:
-        remote_name = _re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_")[:40]
-        if not remote_name:
+        remote_name = _re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_-")[:40]
+        if not remote_name or remote_name.startswith("-"):
             raise HTTPException(400, detail="Invalid remote_name")
+
+    global _GDRIVE_OAUTH_LAST_TS, _GDRIVE_OAUTH_PROC
+    with _GDRIVE_OAUTH_LOCK:
+        now = time.monotonic()
+        if _GDRIVE_OAUTH_PROC is not None and _GDRIVE_OAUTH_PROC.poll() is None:
+            raise HTTPException(429, detail="A Google Drive sign-in window is already active. Complete it first.")
+        if now - _GDRIVE_OAUTH_LAST_TS < _GDRIVE_OAUTH_COOLDOWN_S:
+            raise HTTPException(429, detail="Please wait a few seconds before adding another Google Drive account.")
+        _GDRIVE_OAUTH_LAST_TS = now
 
     # Launch `rclone config create <remote_name> drive` asynchronously so browser OAuth sign-in opens cleanly
     def _launch_oauth():
+        global _GDRIVE_OAUTH_PROC
         try:
             kwargs = {"stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL}
             if _sys.platform == "win32":
                 kwargs["creationflags"] = getattr(_sp, "CREATE_NO_WINDOW", 0)
-            _sp.Popen([rclone_bin, "config", "create", remote_name, "drive"], **kwargs)
+            proc = _sp.Popen([rclone_bin, "config", "create", remote_name, "drive"], **kwargs)
+            with _GDRIVE_OAUTH_LOCK:
+                _GDRIVE_OAUTH_PROC = proc
         except Exception:
             pass
 
@@ -2630,14 +2828,18 @@ def api_list_media(chat_id: str = "", role: str = "", limit: int = 120, con=Depe
 @app.post("/api/media/upload")
 def api_upload_media(body: dict = Body(default={}), con=Depends(get_con)):
     import base64
-    from .media_store import save_media_asset
+    from .media_store import load_storage_settings, save_media_asset
     raw_b64 = str(body.get("data_b64") or "").strip()
     if not raw_b64:
         raise HTTPException(400, "data_b64 is required")
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
+    max_mb = int(load_storage_settings().get("max_image_mb", 15))
+    max_b64_len = (max_mb * 1024 * 1024 * 4 // 3) + 1024
+    if len(raw_b64) > max_b64_len:
+        raise HTTPException(413, f"Image payload exceeds max_image_mb limit ({max_mb} MB)")
     try:
-        raw_bytes = base64.b64decode(raw_b64)
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
         raise HTTPException(400, f"Invalid base64 image data: {exc}")
     res = save_media_asset(
@@ -2669,8 +2871,9 @@ def api_get_media_file(
     row = con.execute("SELECT * FROM media_assets WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(404, f"Media not found: {media_id}")
-    fp = _data_dir() / row["rel_path"]
-    if not fp.is_file():
+    data_root = _data_dir().resolve()
+    fp = (data_root / row["rel_path"]).resolve()
+    if not fp.is_relative_to(data_root) or not fp.is_file():
         raise HTTPException(404, "Media file missing on disk")
     raw = fp.read_bytes()
     mime = row["mime_type"]
@@ -2922,7 +3125,7 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     if not is_local:
         raise HTTPException(403, "Open Folder is local-only")
 
-    if not re.match(r"^[A-Za-z0-9._-]+$", str(canvas_id or "")):
+    if str(canvas_id or "") in (".", "..") or not re.match(r"^[A-Za-z0-9._-]+$", str(canvas_id or "")):
         raise HTTPException(400, "Invalid canvas_id format")
 
     row = con.execute(
@@ -3004,11 +3207,16 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
         export_dir = (Path(env_db).resolve().parent / "canvases") if env_db else (root_dir / "data" / "canvases")
         try:
             export_dir.mkdir(parents=True, exist_ok=True)
-            export_path = (export_dir / f"{safe_id}{ext}").resolve()
+            export_root = export_dir.resolve()
+            export_path = (export_root / f"{safe_id}{ext}").resolve()
+            if not export_path.is_relative_to(export_root):
+                raise HTTPException(400, "Invalid export path for canvas")
             if not export_path.is_file() or export_path.read_text(encoding="utf-8", errors="replace") != body:
                 export_path.write_text(body, encoding="utf-8")
             target = export_path
             source_kind = "exported"
+        except HTTPException:
+            raise
         except Exception as exc:
             return JSONResponse(
                 status_code=500,
@@ -3027,9 +3235,9 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     try:
         if os.name == "nt":
             if target.is_file():
-                subprocess.Popen(f'explorer /select,"{target}"', shell=False)
+                subprocess.Popen(["explorer.exe", f"/select,{target}"], shell=False)
             else:
-                subprocess.Popen(["explorer", str(target)], shell=False)
+                subprocess.Popen(["explorer.exe", str(target)], shell=False)
         elif sys.platform == "darwin":
             if target.is_file():
                 subprocess.Popen(["open", "-R", str(target)])
@@ -5505,17 +5713,11 @@ def api_get_config():
 
 @app.post("/api/config")
 def api_set_config(body: dict = Body(...)):
-    cfg_path = ROOT / "config.json"
-    cur = {}
-    if cfg_path.exists():
-        try:
-            cur = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if not isinstance(cur, dict):
-                cur = {}
-        except Exception:
-            cur = {}
-    cur.update(body or {})
-    cfg_path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    from .config import load_config, save_config
+    cur = load_config()
+    if isinstance(body, dict):
+        cur.update(body)
+    save_config(cur)
     return {"ok": True, "config": cur}
 
 
@@ -5531,14 +5733,21 @@ def api_update_apply(body: dict = Body(default={})):
     install_deps = bool((body or {}).get("install_deps", False))
     res = apply_git_update(ROOT, install_deps=install_deps)
     if res.get("ok") and res.get("updated"):
-        try:
-            restart_res = request_server_restart(
-                reason=f"Auto-update applied ({res.get('prev_head', '')} -> {res.get('new_head', '')})",
-                root_dir=ROOT,
-            )
-            res["restart"] = restart_res
-        except Exception as exc:
-            res["restart"] = {"ok": False, "error": str(exc)}
+        if res.get("deps_error"):
+            res["restart"] = {
+                "ok": False,
+                "skipped": True,
+                "error": f"Skipped auto-restart because dependency install failed: {res['deps_error']}",
+            }
+        else:
+            try:
+                restart_res = request_server_restart(
+                    reason=f"Auto-update applied ({res.get('prev_head', '')} -> {res.get('new_head', '')})",
+                    root_dir=ROOT,
+                )
+                res["restart"] = restart_res
+            except Exception as exc:
+                res["restart"] = {"ok": False, "error": str(exc)}
     return res
 
 
