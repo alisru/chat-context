@@ -513,9 +513,27 @@ TOOLS = [
                 "end_line": {"type": "integer", "default": 0, "description": "1-based inclusive end line (if not using old_text)"},
                 "expected_sha256": {"type": "string", "default": "", "description": "Optional optimistic concurrency SHA-256 guard"},
                 "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet"},
+                "edits": {
+                    "type": "array",
+                    "description": "Optional multi-hunk atomic edits for a single file (each item: {old_text, new_text, mode?: replace|insert_after|insert_before|delete})",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string", "default": ""},
+                            "mode": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"], "default": "replace"},
+                        },
+                        "required": ["old_text"],
+                    },
+                },
+                "patches": {
+                    "type": "array",
+                    "description": "Optional all-or-nothing multi-file batch edits (each item: {path, edits?|old_text?, new_text?, expected_sha256?})",
+                    "items": {"type": "object"},
+                },
                 "reason": {"type": "string", "default": "", "description": "Short reason included in the automatic Git checkpoint commit message"},
             },
-            "required": ["path"],
+            "required": [],
         },
     },
     {
