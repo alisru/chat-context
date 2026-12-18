@@ -3956,13 +3956,12 @@ load().then(() => {
             };
             gitBar.append(btnPush);
 
-            wrap.append(gitBar);
-            wrap.append(gitMsg);
-            sfList.append(wrap);
-          } else {
-            sfList.append(row);
-          }
-        });
+                wrap.append(gitBar);
+                wrap.append(gitMsg);
+              });
+            })
+            .catch(() => {});
+        }
       }
     } catch (_) {}
   }
