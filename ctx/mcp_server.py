@@ -3290,6 +3290,18 @@ def _call_tool(name: str, args: dict):
             req_path = str(args.get("path") or "").strip()
             glob_pat = str(args.get("glob") or "*").strip() or "*"
             lim = min(200, max(1, int(args.get("limit") or 50)))
+            zoom_mode = str(args.get("zoom") or "line").strip().lower()
+            if zoom_mode not in ("line", "word", "sentence", "block"):
+                zoom_mode = "line"
+            _ctx_raw = args.get("context")
+            try:
+                _ctx_val = int(_ctx_raw) if _ctx_raw not in (None, "") else 0
+            except (TypeError, ValueError):
+                _ctx_val = 0
+            _ctx_defaults = {"line": 0, "sentence": 1, "word": 10, "block": 2}
+            eff_context = _ctx_val if _ctx_val > 0 else _ctx_defaults[zoom_mode]
+            use_zoom_slicer = (zoom_mode != "line") or (eff_context > 0)
+            from .self_dev import slice_match_span
             skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "data"}
             targets = []
             if req_path:
