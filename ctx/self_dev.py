@@ -717,7 +717,7 @@ def patch_local_file(
     if not pre_ok:
         return {
             "ok": False,
-            "rolled_back": False,
+            "rolled_back": True,
             "error": f"Syntax validation failed before write: {pre_err}",
             "current_sha256": old_hash,
         }
