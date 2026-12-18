@@ -367,6 +367,9 @@ def _optimize_fts(con: sqlite3.Connection, dry_run: bool) -> list[str]:
     return optimized
 
 
+_STAGED_SIDECAR_DIRS: set[str] = set()
+
+
 def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path | None = None) -> dict:
     """Build or rebuild the Gen-7 FractalV7PDXAdapter mmap sidecar via 20k-row streaming."""
     target = Path(db_path)
@@ -374,6 +377,16 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
         return {"built": False, "vectors": 0, "error": f"Database not found: {target}"}
 
     dest_dir = Path(out_dir) if out_dir else (target.parent / "chunks.fractal_v7")
+    tmp_dir_check = dest_dir.parent / f"{dest_dir.name}.tmp"
+    norm_dest = str(dest_dir.resolve()).lower()
+    if norm_dest in _STAGED_SIDECAR_DIRS and tmp_dir_check.exists() and dest_dir.exists():
+        return {
+            "built": False,
+            "staged": True,
+            "restart_required": True,
+            "skipped": "already_staged",
+            "dir": str(tmp_dir_check),
+        }
     con = sqlite3.connect(target, timeout=60)
     try:
         con.execute("PRAGMA busy_timeout = 60000")
