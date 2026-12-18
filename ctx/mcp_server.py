@@ -1986,11 +1986,15 @@ def _call_tool(name: str, args: dict):
                     })
                 if bool(b_args.get("match_messages_only", False)) and q_str:
                     from .arm_organize import filter_matching_messages
+                    _span_raw = b_args.get("span_size")
+                    _span_size = int(_span_raw) if _span_raw not in (None, "") else None
                     msgs_out = filter_matching_messages(
                         msgs_out,
                         query=q_str,
                         match_mode=str(b_args.get("match_mode") or "keyword"),
                         min_score=float(b_args.get("min_score") or 0.25),
+                        span=str(b_args.get("span") or "turn"),
+                        span_size=_span_size,
                     )
                     if not msgs_out:
                         continue
