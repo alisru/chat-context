@@ -3960,7 +3960,7 @@ load().then(() => {
                 wrap.append(gitMsg);
               });
             })
-            .catch(() => {});
+            .catch((e) => { console.warn('[Chat Context] /api/folders/git/info failed:', e); });
         }
       }
     } catch (_) {}
