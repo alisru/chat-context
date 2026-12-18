@@ -178,7 +178,7 @@ def list_staged_edits(
     agent_id: str | None = None,
     root_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Return all pending staged edits (optionally filtered by path / agent_id)."""
+    """Return all pending/conflicted staged edits (optionally filtered by path / agent_id)."""
     repo = Path(root_dir or ROOT_DIR).resolve()
     norm_filter = _norm_lock_key(path.strip()) if (path or "").strip() else ""
     agent_filter = (agent_id or "").strip().lower()
@@ -186,7 +186,7 @@ def list_staged_edits(
         items = _load_staged_edits_locked(repo)
     out = []
     for it in items:
-        if it.get("status", "pending") != "pending":
+        if it.get("status", "pending") not in ("pending", "conflict"):
             continue
         if norm_filter and norm_filter not in _norm_lock_key(str(it.get("path") or "")):
             continue
@@ -203,8 +203,27 @@ def apply_staged_edit(
 ) -> dict[str, Any]:
     """Apply a staged edit by staged_id (or oldest pending for path) via locked patch_local_file."""
     repo = Path(root_dir or ROOT_DIR).resolve()
+    cfg = load_self_dev_config(repo)
+    if not cfg.get("allow_local_write"):
+        return {
+            "ok": False,
+            "error": "Local file edits are disabled. Tick 'Allow MCP File Edits' in the Chat Context Control Panel first.",
+        }
     sid = (staged_id or "").strip()
-    norm_p = _norm_lock_key(path.strip()) if (path or "").strip() else ""
+    raw_p = (path or "").strip()
+    norm_p = ""
+    if raw_p:
+        resolved_t, _mr, _err = _resolve_writable_file(raw_p, cfg, repo)
+        if resolved_t is not None:
+            norm_p = _norm_lock_key(resolved_t)
+        else:
+            cand = Path(raw_p)
+            if not cand.is_absolute():
+                cand = repo / cand
+            try:
+                norm_p = _norm_lock_key(cand.resolve())
+            except Exception:
+                norm_p = _norm_lock_key(raw_p)
     if not sid and not norm_p:
         return {"ok": False, "error": "Provide staged_id or path to apply a staged edit"}
 
@@ -212,32 +231,37 @@ def apply_staged_edit(
         items = _load_staged_edits_locked(repo)
         target_idx = None
         for idx, it in enumerate(items):
-            if it.get("status", "pending") != "pending":
-                continue
-            if sid and str(it.get("id") or "") == sid:
-                target_idx = idx
-                break
-            if not sid and norm_p and _norm_lock_key(str(it.get("path") or "")) == norm_p:
+            st = it.get("status", "pending")
+            if sid:
+                if st in ("pending", "conflict") and str(it.get("id") or "") == sid:
+                    target_idx = idx
+                    break
+            elif st == "pending" and norm_p and _norm_lock_key(str(it.get("path") or "")) == norm_p:
                 target_idx = idx
                 break
         if target_idx is None:
             return {"ok": False, "error": f"No pending staged edit found for {'id=' + sid if sid else 'path=' + path}"}
+        items[target_idx] = dict(items[target_idx], status="applying")
         entry = dict(items[target_idx])
+        _save_staged_edits_locked(repo, items)
 
-    res = patch_local_file(
-        path=str(entry.get("path") or ""),
-        old_text=str(entry.get("old_text") or ""),
-        new_text=str(entry.get("new_text") or ""),
-        start_line=int(entry.get("start_line") or 0),
-        end_line=int(entry.get("end_line") or 0),
-        expected_sha256=str(entry.get("expected_sha256") or ""),
-        create_if_missing=bool(entry.get("create_if_missing", False)),
-        edits=entry.get("edits") if entry.get("edits") is not None else None,
-        reason=str(entry.get("reason") or ""),
-        agent_id=str(entry.get("agent_id") or ""),
-        root_dir=repo,
-        _bypass_stage=True,
-    )
+    try:
+        res = patch_local_file(
+            path=str(entry.get("path") or ""),
+            old_text=str(entry.get("old_text") or ""),
+            new_text=str(entry.get("new_text") or ""),
+            start_line=int(entry.get("start_line") or 0),
+            end_line=int(entry.get("end_line") or 0),
+            expected_sha256=str(entry.get("expected_sha256") or ""),
+            create_if_missing=bool(entry.get("create_if_missing", False)),
+            edits=entry.get("edits") if entry.get("edits") is not None else None,
+            reason=str(entry.get("reason") or ""),
+            agent_id=str(entry.get("agent_id") or ""),
+            root_dir=repo,
+            _bypass_stage=True,
+        )
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
 
     with _STAGED_LOCK:
         items = _load_staged_edits_locked(repo)
@@ -247,18 +271,25 @@ def apply_staged_edit(
                 if res.get("ok"):
                     continue  # applied cleanly — remove from staging queue
                 it = dict(it)
+                it["status"] = "conflict"
                 it["error"] = str(res.get("error") or "Apply failed")
             new_items.append(it)
         _save_staged_edits_locked(repo, new_items)
 
     if res.get("ok"):
         return {**res, "applied_staged_id": entry.get("id", "")}
-    return {**res, "staged_id": entry.get("id", ""), "status": "pending_conflict"}
+    return {**res, "staged_id": entry.get("id", ""), "status": "conflict"}
 
 
 def drop_staged_edit(staged_id: str, root_dir: Path | None = None) -> dict[str, Any]:
-    """Remove a pending staged edit from data/staged_edits.json."""
+    """Remove a staged edit from data/staged_edits.json."""
     repo = Path(root_dir or ROOT_DIR).resolve()
+    cfg = load_self_dev_config(repo)
+    if not cfg.get("allow_local_write"):
+        return {
+            "ok": False,
+            "error": "Local file edits are disabled. Tick 'Allow MCP File Edits' in the Chat Context Control Panel first.",
+        }
     sid = (staged_id or "").strip()
     if not sid:
         return {"ok": False, "error": "staged_id is required"}
@@ -879,7 +910,35 @@ def patch_local_file(
     caller_id = _sanitize_agent_id(agent_id)
     staged_mode = "create" if create_if_missing else ("multi_hunk" if edits is not None else ("line_range" if start_line > 0 and end_line >= start_line else "replace"))
 
+    # Pre-validate patch payload before staging so invalid requests cannot stall the queue
+    if create_if_missing and not target.is_file():
+        if target.exists():
+            return {"ok": False, "error": f"Path exists and is not a file: {target}"}
+        if expected_sha256:
+            return {"ok": False, "error": "Cannot use expected_sha256 when creating a new file"}
+        if old_text or start_line > 0 or end_line > 0 or edits is not None:
+            return {"ok": False, "error": "old_text, edits, and start_line/end_line must be empty when creating a new file"}
+    elif not create_if_missing:
+        if edits is not None:
+            if old_text or start_line > 0 or end_line > 0:
+                return {"ok": False, "error": "Do not combine edits with old_text or start_line/end_line"}
+            if not isinstance(edits, list) or not edits:
+                return {"ok": False, "error": "edits must be a non-empty list of objects"}
+        elif not old_text and not (start_line > 0 and end_line >= start_line):
+            return {"ok": False, "error": "Provide edits, old_text (unique match), or start_line + end_line"}
+
     def _stage_this_edit() -> dict[str, Any]:
+        if not target.is_file() and not create_if_missing:
+            norm_t_chk = _norm_lock_key(target)
+            with _STAGED_LOCK:
+                has_pending_create = any(
+                    it.get("status", "pending") == "pending"
+                    and bool(it.get("create_if_missing"))
+                    and _norm_lock_key(str(it.get("path") or "")) == norm_t_chk
+                    for it in _load_staged_edits_locked(repo)
+                )
+            if not has_pending_create:
+                return {"ok": False, "error": f"File not found: {target}"}
         entry = {
             "id": uuid.uuid4().hex[:10],
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -1145,6 +1204,22 @@ def patch_local_files_batch(
         for norm_key in sorted(seen_targets):
             lock_stack.enter_context(_get_file_lock(norm_key))
 
+        # Prevent batch edits from jumping ahead of pending staged edits on any target file
+        with _STAGED_LOCK:
+            blocking_staged = [
+                _summarize_staged_entry(it)
+                for it in _load_staged_edits_locked(repo)
+                if it.get("status", "pending") == "pending"
+                and _norm_lock_key(str(it.get("path") or "")) in seen_targets
+            ]
+        if blocking_staged:
+            return {
+                "ok": False,
+                "status": "blocked_by_staged",
+                "error": f"Pending staged edit(s) exist for {len(blocking_staged)} target file(s); apply or drop them before running a batch edit",
+                "pending_staged": blocking_staged,
+            }
+
         # Phase 1: full in-memory validation for every file
         for p_idx, item, target, matched_root in resolved_items:
             if not target.is_file():
@@ -1324,15 +1399,31 @@ def run_local_tests(
 
 
 _LOG_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|api_key|key)=)([^&\s\"'\]\)]+)", re.IGNORECASE)
-_LOG_BEARER_TOKEN_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)([^\s\"',;\]\)]+)", re.IGNORECASE)
+_LOG_BEARER_TOKEN_RE = re.compile(r"(Authorization[ \t]*:[ \t]*Bearer[ \t]+)([^\s\"',;\]\)]+)", re.IGNORECASE)
+_LOG_COOKIE_SESSION_RE = re.compile(r"(\bctx_session=)([^;\s\"']+)", re.IGNORECASE)
+_LOG_SHARE_KEY_RE = re.compile(r"\bctx_ro_[A-Za-z0-9_-]{8,}\b")
+_LOG_API_KEY_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk-(?:ant-|proj-|svcacct-|or-)?[A-Za-z0-9_-]{20,}"
+    r"|sk_(?:live|test)_[0-9A-Za-z]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}"
+    r"|github_pat_[0-9A-Za-z_]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r")(?![A-Za-z0-9])"
+)
 
 
 def mask_secrets_in_log(text: str, api_token: str = "") -> str:
-    """Always mask query tokens, Bearer tokens, and exact API_TOKEN matches in log text."""
+    """Always mask query tokens, Bearer tokens, session cookies, share keys, API keys, and exact API_TOKEN matches in log text."""
     if not text:
         return text
     out = _LOG_QUERY_TOKEN_RE.sub(r"\1[HIDDEN]", text)
     out = _LOG_BEARER_TOKEN_RE.sub(r"\1[HIDDEN]", out)
+    out = _LOG_COOKIE_SESSION_RE.sub(r"\1[HIDDEN]", out)
+    out = _LOG_SHARE_KEY_RE.sub("[HIDDEN_SHARE_KEY]", out)
+    out = _LOG_API_KEY_PREFIX_RE.sub("[HIDDEN_KEY]", out)
     tok = (api_token or "").strip()
     if tok and len(tok) >= 4:
         out = out.replace(tok, "[HIDDEN]")
@@ -1368,7 +1459,7 @@ def read_console_logs(lines: int = 100, root_dir: Path | None = None) -> dict[st
     ]
     existing = [(name, p) for name, p in candidates if p.is_file()]
     if not existing:
-        return {"ok": True, "source": None, "line_count": 0, "lines": [], "text": ""}
+        return {"ok": True, "source": None, "line_count": 0, "text": ""}
 
     # Pick the most recently updated log source so live console & server output stay fresh.
     source_name, log_path = max(existing, key=lambda item: item[1].stat().st_mtime)
@@ -1390,7 +1481,6 @@ def read_console_logs(lines: int = 100, root_dir: Path | None = None) -> dict[st
         "ok": True,
         "source": source_name,
         "line_count": len(masked_lines),
-        "lines": masked_lines,
         "text": "\n".join(masked_lines),
     }
 

@@ -830,7 +830,19 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     rhead.pack(fill="x", padx=10, pady=(10, 6))
     tk.Label(rhead, text="Live Server & MCP Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 10, "bold")).pack(side="left")
 
-    current_api_token = _read_current_api_token(ctrl.root_dir)
+    _token_cache: dict[str, Any] = {"mtime_ns": -1, "token": ""}
+
+    def _get_api_token() -> str:
+        tok_path = ctrl.root_dir / "data" / "api_token.txt"
+        try:
+            st_mtime_ns = tok_path.stat().st_mtime_ns if tok_path.is_file() else -1
+        except OSError:
+            st_mtime_ns = -1
+        if not _token_cache["token"] or st_mtime_ns != _token_cache["mtime_ns"]:
+            _token_cache["mtime_ns"] = st_mtime_ns
+            _token_cache["token"] = _read_current_api_token(ctrl.root_dir)
+        return str(_token_cache["token"] or "")
+
     raw_log_lines: list[str] = []
     max_log_lines = 5000
     snapshot_state: dict[str, Any] = {"dirty": False, "last_flush": 0.0}
@@ -860,11 +872,12 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     def render_all_logs() -> None:
         show_key = bool(show_api_key_var.get())
+        api_tok = _get_api_token()
         at_bottom = log_txt.yview()[1] >= 0.99
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
         if raw_log_lines:
-            masked = [mask_log_secrets(ln, api_token=current_api_token, show_api_key=show_key) for ln in raw_log_lines]
+            masked = [mask_log_secrets(ln, api_token=api_tok, show_api_key=show_key) for ln in raw_log_lines]
             log_txt.insert("end", "\n".join(masked) + "\n")
         if at_bottom:
             log_txt.see("end")
@@ -873,7 +886,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     def clear_logs() -> None:
         raw_log_lines.clear()
         snapshot_state["dirty"] = False
-        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
+        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=_get_api_token())
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
@@ -1012,7 +1025,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             if len(raw_log_lines) > max_log_lines:
                 del raw_log_lines[:-max_log_lines]
             snapshot_state["dirty"] = True
-            shown_line = mask_log_secrets(line, api_token=current_api_token, show_api_key=bool(show_api_key_var.get()))
+            shown_line = mask_log_secrets(line, api_token=_get_api_token(), show_api_key=bool(show_api_key_var.get()))
             log_txt.configure(state="normal")
             log_txt.insert("end", shown_line + "\n")
             log_txt.see("end")
@@ -1022,7 +1035,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         if snapshot_state["dirty"] and (time.time() - snapshot_state["last_flush"]) >= 2.0:
             snapshot_state["dirty"] = False
             snapshot_state["last_flush"] = time.time()
-            _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
+            _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=_get_api_token())
 
         # Drain latest status snapshot
         latest_info = None
@@ -1164,7 +1177,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 icon.stop()
             except Exception:
                 pass
-        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=current_api_token)
+        _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=_get_api_token())
         ctrl.shutdown_all()
         try:
             root.destroy()

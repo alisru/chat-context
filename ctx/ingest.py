@@ -74,10 +74,10 @@ _SECRET_TOKEN_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9])"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
-    r"|(?i:\b(?:authorization\s*:\s*(?:bearer|basic)\s+|bearer\s+))[A-Za-z0-9._~+/-]{16,}=*"
-    r"|(?i:\b(?:access_?token|api_?key|secret_?key|aws_secret_access_key|token|secret)\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{16,}"
-    r"|(?i:\b(?:username|user)\s*(?:&|and|/)\s*password\s*[:=]\s*)[^\r\n]+"
-    r"|(?i:\b(?:password|passwd|pwd|pass)\s*[:=]\s*)(?:\"[^\"\r\n]{1,120}\"|'[^'\r\n]{1,120}'|[^\s\"'`,;)]{4,})"
+    r"|(?i:\b(?:authorization[ \t]*:[ \t]*(?:bearer|basic)[ \t]+|bearer[ \t]+))[A-Za-z0-9._~+/-]{16,}=*"
+    r"|(?i:\b(?:access_?token|api_?key|secret_?key|aws_secret_access_key|token|secret)[ \t]*[:=][ \t]*['\"]?)[A-Za-z0-9._~+/=-]{16,}"
+    r"|(?i:\b(?:username|user)[ \t]*(?:&|and|/)[ \t]*password[ \t]*[:=][ \t]*)[^\r\n]+"
+    r"|(?i:\b(?:password|passwd|pwd|pass)[ \t]*[:=][ \t]*)(?:\"[^\"\r\n]{1,120}\"|'[^'\r\n]{1,120}'|[^\s\"'`,;)]{4,})"
     r"|(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"
 )
 

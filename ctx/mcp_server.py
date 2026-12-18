@@ -2491,6 +2491,25 @@ def _call_tool(name: str, args: dict):
                 return _sd.git_log(target_path, limit=int(args.get("limit") or 15))
             if gmode == "branches":
                 return _sd.git_branches(target_path)
+
+            if gmode in ("create_branch", "switch_branch", "commit", "merge", "push"):
+                sd_cfg = _sd.load_self_dev_config(db.ROOT)
+                if not sd_cfg.get("allow_local_write"):
+                    return {
+                        "ok": False,
+                        "error": f"Mutating git mode '{gmode}' is disabled. Tick 'Allow MCP File Edits' in the Chat Context Control Panel first.",
+                    }
+                writable_roots = [
+                    Path(f).resolve()
+                    for f in (sd_cfg.get("writable_folders") or [])
+                    if str(f).strip()
+                ]
+                if not any(target_path == wr or target_path.is_relative_to(wr) for wr in writable_roots):
+                    return {
+                        "ok": False,
+                        "error": f"Path is outside configured writable_folders for mutating git mode '{gmode}': {target_path}",
+                    }
+
             if gmode == "create_branch":
                 return _sd.git_create_branch(
                     target_path,
@@ -3476,6 +3495,7 @@ def _call_tool(name: str, args: dict):
             return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "matches": matches}
 
         if name == "read_file":
+            import hashlib as _hashlib
             import zipfile
             from .config import get_allowed_folders
             roots = get_allowed_folders()
@@ -3485,9 +3505,9 @@ def _call_tool(name: str, args: dict):
             cand = Path(req_path).expanduser()
             if not cand.is_absolute():
                 matched = None
-                for r in roots:
-                    p = (r / cand).resolve()
-                    if p.is_relative_to(r) and p.exists():
+                for base in [db.ROOT, *roots]:
+                    p = (base / cand).resolve()
+                    if any(p == r or p.is_relative_to(r) for r in roots) and p.exists():
                         matched = p
                         break
                 if matched is None:
@@ -3495,13 +3515,22 @@ def _call_tool(name: str, args: dict):
                 cand = matched
             else:
                 cand = cand.resolve()
-                if not any(cand.is_relative_to(r) for r in roots):
+                if not any(cand == r or cand.is_relative_to(r) for r in roots):
                     return {"error": "Path is outside configured allowed_folders", "allowed_folders": [str(r) for r in roots]}
             if not cand.exists() or not cand.is_file():
                 return {"error": f"File not found: {cand}"}
             zip_entry = str(args.get("zip_entry") or "").strip()
-            offset = max(0, int(args.get("offset") or 0))
-            lim = min(400, max(1, int(args.get("limit") or 120)))
+            start_line = int(args.get("start_line") or 0)
+            end_line = int(args.get("end_line") or 0)
+            if start_line > 0:
+                offset = start_line - 1
+                if end_line >= start_line:
+                    lim = min(400, max(1, end_line - start_line + 1))
+                else:
+                    lim = min(400, max(1, int(args.get("limit") or 120)))
+            else:
+                offset = max(0, int(args.get("offset") or 0))
+                lim = min(400, max(1, int(args.get("limit") or 120)))
             max_chars = 32000
             max_stream_bytes = 256 * 1024
 
@@ -3527,6 +3556,8 @@ def _call_tool(name: str, args: dict):
                     collected_bytes += line_bytes + 1
                 return collected, has_more, truncated
 
+            file_sha256 = None
+            total_lines = None
             if cand.suffix.lower() == ".zip":
                 with zipfile.ZipFile(cand, "r") as zf:
                     if not zip_entry:
@@ -3544,25 +3575,46 @@ def _call_tool(name: str, args: dict):
                         with io.TextIOWrapper(zraw, encoding="utf-8", errors="replace") as ztext:
                             sliced, has_more, byte_truncated = _stream_lines(ztext)
             else:
+                # Single-pass stream: collect requested window while computing total_lines and SHA-256
+                hasher = _hashlib.sha256()
+                sliced = []
+                collected_bytes = 0
+                byte_truncated = False
+                has_more = False
+                total_lines = 0
                 with cand.open("r", encoding="utf-8", errors="replace") as ftext:
-                    sliced, has_more, byte_truncated = _stream_lines(ftext)
+                    for ln_idx, raw_line in enumerate(ftext):
+                        total_lines += 1
+                        hasher.update(raw_line.encode("utf-8", errors="replace"))
+                        if ln_idx < offset:
+                            continue
+                        if ln_idx >= offset + lim:
+                            has_more = True
+                            continue
+                        if byte_truncated:
+                            has_more = True
+                            continue
+                        line = raw_line.rstrip("\r\n")
+                        line_bytes = len(line.encode("utf-8", errors="replace"))
+                        if collected_bytes + line_bytes > max_stream_bytes:
+                            remaining = max(0, max_stream_bytes - collected_bytes)
+                            if remaining > 0:
+                                sliced.append(line[:remaining])
+                            byte_truncated = True
+                            has_more = True
+                            continue
+                        sliced.append(line)
+                        collected_bytes += line_bytes + 1
+                file_sha256 = hasher.hexdigest()
 
             from .ingest import redact_secrets
-            body = redact_secrets("\n".join(sliced))
+            raw_joined = "\n".join(sliced)
+            body = redact_secrets(raw_joined)
+            was_redacted = body != raw_joined
             if len(body) > max_chars:
                 body = body[:max_chars] + "\n...[truncated at 32KB]..."
             elif byte_truncated:
                 body = body + "\n...[truncated at 256KB stream cap]..."
-            file_sha256 = None
-            total_lines = None
-            if cand.suffix.lower() != ".zip":
-                try:
-                    import hashlib as _hashlib
-                    raw_text_full = cand.read_text(encoding="utf-8", errors="replace")
-                    file_sha256 = _hashlib.sha256(raw_text_full.encode("utf-8")).hexdigest()
-                    total_lines = raw_text_full.count("\n") + (1 if raw_text_full and not raw_text_full.endswith("\n") else 0)
-                except OSError:
-                    pass
             return {
                 "path": str(cand),
                 "zip_entry": zip_entry or None,
@@ -3571,6 +3623,7 @@ def _call_tool(name: str, args: dict):
                 "total_lines": total_lines,
                 "sha256": file_sha256,
                 "has_more": has_more,
+                "redacted": was_redacted,
                 "content": body,
             }
 

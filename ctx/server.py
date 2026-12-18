@@ -2656,9 +2656,15 @@ def api_get_media_file(
             raw, mime, ext = convert_image_bytes(raw, fmt, quality=quality)
         except Exception as exc:
             raise HTTPException(400, str(exc))
-    headers = {}
-    if download:
-        headers["Content-Disposition"] = f'attachment; filename="{media_id}{ext}"'
+    headers = {"X-Content-Type-Options": "nosniff"}
+    safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{media_id}{ext}") or "media.bin"
+    mime_l = str(mime or "").lower()
+    is_active_media = ("svg" in mime_l) or ("html" in mime_l) or ("xml" in mime_l)
+    if is_active_media:
+        headers["Content-Security-Policy"] = "sandbox"
+        headers["Content-Disposition"] = f'attachment; filename="{safe_fname}"'
+    elif download:
+        headers["Content-Disposition"] = f'attachment; filename="{safe_fname}"'
     return Response(content=raw, media_type=mime, headers=headers)
 
 
@@ -2752,7 +2758,11 @@ def app_harness_raw(canvas_id: str, request: Request, con=Depends(get_con)):
     return Response(
         content=body,
         media_type=mime_for_canvas(atype),
-        headers={"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"},
+        headers={
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads",
+        },
     )
 
 
@@ -2837,14 +2847,14 @@ def api_app_harness_share_link(canvas_id: str, request: Request, con=Depends(get
 
     active_keys = [
         k for k in list_share_keys()
-        if k.get("active") and "canvases" in (k.get("scopes") or [])
+        if k.get("active")
+        and set(k.get("scopes") or []) == {"canvases"}
+        and not (k.get("topic_ids") or [])
     ]
     matched = next(
-        (k for k in active_keys if cid in (k.get("canvas_ids") or []) and len(k.get("canvas_ids") or []) == 1),
+        (k for k in active_keys if list(k.get("canvas_ids") or []) == [cid]),
         None,
     )
-    if matched is None:
-        matched = next((k for k in active_keys if cid in (k.get("canvas_ids") or [])), None)
     reused = matched is not None
     if matched is None:
         matched = create_share_key(
@@ -6098,9 +6108,10 @@ def api_import_archive(body: dict = Body(default={}), con=Depends(get_con)):
     raw_path = str((body or {}).get("path") or "").strip()
     if not raw_path:
         raise HTTPException(400, "path is required (file or folder path)")
+    safe_path = str(_validate_safe_dir(raw_path))
     workspace = str((body or {}).get("workspace") or "default").strip() or "default"
     semantic_split = bool((body or {}).get("semantic_split", True))
-    res = import_archive_path(raw_path, con=con, workspace=workspace, semantic_split=semantic_split)
+    res = import_archive_path(safe_path, con=con, workspace=workspace, semantic_split=semantic_split)
     if res.get("imported_chats", 0) > 0 or res.get("canvases_found", 0) > 0:
         _bump_rev()
     return res
@@ -6121,10 +6132,17 @@ async def api_import_upload(
     from email.policy import default as email_default_policy
     from .importers import import_archive_path
 
+    max_upload_bytes = 100 * 1024 * 1024
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl.isdigit() and int(raw_cl) > max_upload_bytes:
+        raise HTTPException(413, f"Upload exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
+
     content_type = request.headers.get("content-type", "")
     body = await request.body()
     if not body:
         raise HTTPException(400, "At least one file is required")
+    if len(body) > max_upload_bytes:
+        raise HTTPException(413, f"Upload exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
 
     extracted_files: list[tuple[str, bytes]] = []
     if "multipart/form-data" in content_type.lower():
@@ -6148,14 +6166,20 @@ async def api_import_upload(
         raise HTTPException(400, "No valid files uploaded")
 
     with tempfile.TemporaryDirectory(prefix="ctx_upload_") as td:
-        root = Path(td)
+        root = Path(td).resolve()
         saved = 0
         for raw_fname, data in extracted_files:
             raw_name = raw_fname.replace("\\", "/")
-            safe_parts = [part for part in Path(raw_name).parts if part not in ("", ".", "..", "/")]
+            safe_parts = [
+                part
+                for part in raw_name.split("/")
+                if part and part not in (".", "..") and ":" not in part and "\x00" not in part
+            ]
             if not safe_parts:
                 continue
-            dest = root.joinpath(*safe_parts)
+            dest = root.joinpath(*safe_parts).resolve()
+            if not dest.is_relative_to(root):
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             saved += 1
