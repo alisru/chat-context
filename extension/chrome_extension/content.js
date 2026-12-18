@@ -3631,9 +3631,13 @@
             const isSkill = /^skill$/i.test(badge) || /^skill\.md$/i.test(fname);
             card.replaceWith(document.createTextNode(`\n\n[[${isSkill ? 'SKILL' : 'FILE'}: ${fname}]]\n\n`));
           });
-          let text = (clone.innerText || clone.textContent || '').trim();
+          clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+          clone.querySelectorAll('p, div, li, h1, h2, h3, h4, h5, h6, pre, blockquote, tr').forEach(blk => {
+            blk.after(document.createTextNode('\n'));
+          });
+          let text = (clone.textContent || '').trim();
           text = text.replace(/^Claude\s+responded:\s*/i, '').trim();
-          text = text.replace(/[\uE000-\uF8FF]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+          text = text.replace(/[\uE000-\uF8FF]/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
           if (text) msgs.push({ role: 'assistant', text });
         } else if (user) {
           let text = user.innerText.trim();
@@ -3649,7 +3653,10 @@
       });
     } else {
       // Fallback
-      const turns = document.querySelectorAll('[data-testid="assistant-message"], .font-claude-message, [data-testid="user-message"], .cds-user-message-body, .font-user-message');
+      const fbSel = '[data-testid="assistant-message"], .font-claude-message, [data-testid="user-message"], .cds-user-message-body, .font-user-message';
+      const turns = Array.from(document.querySelectorAll(fbSel)).filter(
+        el => !el.parentElement?.closest(fbSel)
+      );
       turns.forEach(el => {
         const isUser = el.matches('[data-testid="user-message"], .cds-user-message-body, .font-user-message');
         let text = el.innerText.trim();
