@@ -87,6 +87,10 @@ def _is_cache_miss_error(exc: Exception) -> bool:
             "offline mode",
             "cannot find the requested files",
             "could not find",
+            "could not find model",
+            "could not load model",
+            "from any source",
+            "cache_dir",
             "no cached",
             "snapshot",
         )
