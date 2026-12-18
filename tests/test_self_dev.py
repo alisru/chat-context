@@ -395,5 +395,126 @@ class TestHierarchicalSpanSlicer(unittest.TestCase):
         self.assertNotIn("Background setup", sent_out[0]["text"])
 
 
+class TestAtomicBatchPatch(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name).resolve()
+        (self.repo / "data").mkdir(parents=True, exist_ok=True)
+        (self.repo / "data" / "self_dev_config.json").write_text(
+            json.dumps({
+                "allow_local_write": True,
+                "auto_git_checkpoint": False,
+                "writable_folders": [str(self.repo)],
+            }),
+            encoding="utf-8",
+        )
+        (self.repo / "a.py").write_text(
+            "ALPHA = 1\nBETA = 2\nGAMMA = 3\nDELTA = 4\n",
+            encoding="utf-8",
+        )
+        (self.repo / "b.json").write_text(
+            json.dumps({"name": "demo", "version": 1}, indent=2),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_multi_hunk_bottom_up_single_file(self):
+        from ctx.self_dev import patch_local_file
+
+        res = patch_local_file(
+            path="a.py",
+            edits=[
+                {"old_text": "ALPHA = 1", "new_text": "ALPHA = 10\nEXTRA = 11", "mode": "replace"},
+                {"old_text": "BETA = 2\n", "mode": "delete"},
+                {"old_text": "GAMMA = 3", "new_text": "# before gamma\n", "mode": "insert_before"},
+                {"old_text": "DELTA = 4", "new_text": "\nEPSILON = 5", "mode": "insert_after"},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertTrue(res["ok"], res)
+        content = (self.repo / "a.py").read_text(encoding="utf-8")
+        self.assertEqual(
+            content,
+            "ALPHA = 10\nEXTRA = 11\n# before gamma\nGAMMA = 3\nDELTA = 4\nEPSILON = 5\n",
+        )
+
+    def test_overlap_rejected_no_modification(self):
+        from ctx.self_dev import patch_local_file
+
+        orig = (self.repo / "a.py").read_text(encoding="utf-8")
+        res = patch_local_file(
+            path="a.py",
+            edits=[
+                {"old_text": "ALPHA = 1\nBETA = 2", "new_text": "X = 1"},
+                {"old_text": "BETA = 2\nGAMMA = 3", "new_text": "Y = 2"},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("overlap", res["error"].lower())
+        self.assertEqual((self.repo / "a.py").read_text(encoding="utf-8"), orig)
+
+    def test_multi_hunk_syntax_error_leaves_file_untouched(self):
+        from ctx.self_dev import patch_local_file
+
+        orig = (self.repo / "a.py").read_text(encoding="utf-8")
+        res = patch_local_file(
+            path="a.py",
+            edits=[
+                {"old_text": "ALPHA = 1", "new_text": "ALPHA = 10"},
+                {"old_text": "GAMMA = 3", "new_text": "def broken(:\n"},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("syntax", res["error"].lower())
+        self.assertEqual((self.repo / "a.py").read_text(encoding="utf-8"), orig)
+
+    def test_batch_multi_file_atomic_and_syntax_rollback(self):
+        from ctx.self_dev import patch_local_files_batch
+
+        orig_a = (self.repo / "a.py").read_text(encoding="utf-8")
+        orig_b = (self.repo / "b.json").read_text(encoding="utf-8")
+
+        # Invalid JSON in second file prevents modifying first file too
+        bad = patch_local_files_batch(
+            [
+                {"path": "a.py", "old_text": "ALPHA = 1", "new_text": "ALPHA = 99"},
+                {"path": "b.json", "old_text": '"version": 1', "new_text": '"version": '},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual((self.repo / "a.py").read_text(encoding="utf-8"), orig_a)
+        self.assertEqual((self.repo / "b.json").read_text(encoding="utf-8"), orig_b)
+
+        # Valid multi-file batch updates both atomically
+        good = patch_local_files_batch(
+            [
+                {"path": "a.py", "edits": [{"old_text": "ALPHA = 1", "new_text": "ALPHA = 99"}]},
+                {"path": "b.json", "old_text": '"version": 1', "new_text": '"version": 2'},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(good["count"], 2)
+        self.assertIn("ALPHA = 99", (self.repo / "a.py").read_text(encoding="utf-8"))
+        self.assertIn('"version": 2', (self.repo / "b.json").read_text(encoding="utf-8"))
+
+    def test_single_hunk_backwards_compat(self):
+        from ctx.self_dev import patch_local_file
+
+        res = patch_local_file(
+            path="a.py",
+            old_text="DELTA = 4",
+            new_text="DELTA = 40",
+            root_dir=self.repo,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertIn("DELTA = 40", (self.repo / "a.py").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
