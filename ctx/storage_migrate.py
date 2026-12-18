@@ -479,10 +479,13 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
             dest_dir.rename(old_dir)
             tmp_dir.rename(dest_dir)
             shutil.rmtree(old_dir, ignore_errors=True)
+            _STAGED_SIDECAR_DIRS.discard(norm_dest)
         except OSError:
             # On Windows, live read-only mmap handles can prevent replacing the directory in place.
             # Leave tmp_dir ready and clean up on next restart/rebuild instead of throwing Errno 22.
-            print(f"[storage_migrate] Active mmap holds {dest_dir} open; staged rebuild in {tmp_dir} (restart required).", flush=True)
+            if norm_dest not in _STAGED_SIDECAR_DIRS:
+                _STAGED_SIDECAR_DIRS.add(norm_dest)
+                print(f"[storage_migrate] Active mmap holds {dest_dir} open; staged rebuild in {tmp_dir} (restart required).", flush=True)
             del vecs, chunk_ids, chat_ids, workspaces, adapter
             gc.collect()
             return {
@@ -495,6 +498,7 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
             }
     else:
         tmp_dir.rename(dest_dir)
+        _STAGED_SIDECAR_DIRS.discard(norm_dest)
     max_cid = int(chunk_ids.max()) if write_pos > 0 else 0
     del vecs, chunk_ids, chat_ids, workspaces, adapter
     gc.collect()
