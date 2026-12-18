@@ -5107,65 +5107,83 @@ def _bump_rev():
 
 
 def _run_once():
-    STATUS.update(state="ingesting", done=0, total=0, error=None)
-    con = connect()
-    try:
-        new_ag, skip_ag, fail_ag = ingest_antigravity(con)
-        new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
-        new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
-        INBOX.mkdir(parents=True, exist_ok=True)
-        new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
-
-        new = new_ag + new_ai + new_gchat + new_inbox
-        skip = skip_ag + skip_ai + skip_gchat + skip_inbox
-        fail = fail_ag + fail_ai + fail_gchat + fail_inbox
-
-        STATUS["state"] = "embedding"
-        embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
-        unload_model()
-
-        if embedded > 0:
-            try:
-                v7_meta = DB_PATH.parent / "chunks.fractal_v7" / "adapter_meta.json"
-                should_rebuild = not v7_meta.exists()
-                if not should_rebuild:
-                    meta_obj = json.loads(v7_meta.read_text(encoding="utf-8"))
-                    cached_max_cid = int(meta_obj.get("max_chunk_id") or 0)
-                    row_max = con.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()
-                    db_max_cid = int(row_max[0]) if row_max else 0
-                    if cached_max_cid == 0 or (db_max_cid - cached_max_cid) > 2000:
-                        should_rebuild = True
-                if should_rebuild:
-                    from .storage_migrate import build_fractal_v7_sidecar
-                    build_fractal_v7_sidecar(DB_PATH)
-            except Exception as exc:
-                print(f"[v7 sidecar update skipped] {exc}")
-
-        has_topics = bool(con.execute("SELECT 1 FROM topics LIMIT 1").fetchone())
-        unassigned_count = con.execute("SELECT count(*) FROM chats WHERE topic_id IS NULL AND emb IS NOT NULL").fetchone()[0]
-
-        # Recluster whenever database has no topics yet, any unassigned chats exist, or forced manually
-        if not has_topics or unassigned_count >= 1 or _force_now.is_set():
-            STATUS["state"] = "grouping"
-            recluster(con, _threshold)
-
+    retry_delays = (0.5, 1.0, 2.0)
+    for attempt in range(len(retry_delays) + 1):
+        STATUS.update(state="ingesting", done=0, total=0, error=None)
+        con = connect()
         try:
-            alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
-            if new > 0 or alias_cnt == 0:
-                from .search_engine import extract_acronyms_from_db
-                extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
-        except Exception:
-            pass
-        STATUS["last"] = {"new": new, "unchanged": skip, "failed": fail, "embedded": embedded}
-        if new or embedded:
-            _bump_rev()
-    except Exception as e:  # log and keep the worker alive
-        STATUS["error"] = str(e)
-        print(f"[sync error] {e}")
-    finally:
-        con.close()
-        STATUS["state"] = "idle"
-        gc.collect()
+            new_ag, skip_ag, fail_ag = ingest_antigravity(con)
+            new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
+            new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
+            INBOX.mkdir(parents=True, exist_ok=True)
+            new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
+            if con.in_transaction:
+                con.commit()
+
+            new = new_ag + new_ai + new_gchat + new_inbox
+            skip = skip_ag + skip_ai + skip_gchat + skip_inbox
+            fail = fail_ag + fail_ai + fail_gchat + fail_inbox
+
+            STATUS["state"] = "embedding"
+            embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
+            unload_model()
+
+            if embedded > 0:
+                try:
+                    v7_meta = DB_PATH.parent / "chunks.fractal_v7" / "adapter_meta.json"
+                    should_rebuild = not v7_meta.exists()
+                    if not should_rebuild:
+                        meta_obj = json.loads(v7_meta.read_text(encoding="utf-8"))
+                        cached_max_cid = int(meta_obj.get("max_chunk_id") or 0)
+                        row_max = con.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()
+                        db_max_cid = int(row_max[0]) if row_max else 0
+                        if cached_max_cid == 0 or (db_max_cid - cached_max_cid) > 2000:
+                            should_rebuild = True
+                    if con.in_transaction:
+                        con.commit()
+                    if should_rebuild:
+                        from .storage_migrate import build_fractal_v7_sidecar
+                        build_fractal_v7_sidecar(DB_PATH)
+                except Exception as exc:
+                    print(f"[v7 sidecar update skipped] {exc}")
+
+            has_topics = bool(con.execute("SELECT 1 FROM topics LIMIT 1").fetchone())
+            unassigned_count = con.execute("SELECT count(*) FROM chats WHERE topic_id IS NULL AND emb IS NOT NULL").fetchone()[0]
+            if con.in_transaction:
+                con.commit()
+
+            # Recluster whenever database has no topics yet, any unassigned chats exist, or forced manually
+            if not has_topics or unassigned_count >= 1 or _force_now.is_set():
+                STATUS["state"] = "grouping"
+                recluster(con, _threshold)
+
+            try:
+                alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
+                if new > 0 or alias_cnt == 0:
+                    from .search_engine import extract_acronyms_from_db
+                    extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
+            except Exception:
+                pass
+            STATUS["last"] = {"new": new, "unchanged": skip, "failed": fail, "embedded": embedded}
+            if new or embedded:
+                _bump_rev()
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
+            STATUS["error"] = str(e)
+            print(f"[sync error] {e}")
+            return
+        except Exception as e:  # log and keep the worker alive
+            STATUS["error"] = str(e)
+            print(f"[sync error] {e}")
+            return
+        finally:
+            con.close()
+            STATUS["state"] = "idle"
+            gc.collect()
 
 
 _last_run = 0.0
