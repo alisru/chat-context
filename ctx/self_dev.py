@@ -98,6 +98,223 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_SENTENCE_ABBREVS = {
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+    "e.g", "i.e", "fig", "no", "inc", "ltd", "approx", "dept", "vol", "al",
+}
+
+_ZOOM_DEFAULTS: dict[str, int] = {
+    "word": 12,
+    "sentence": 1,
+    "line": 0,
+    "block": 2,
+    "turn": 0,
+}
+
+
+def _split_sentence_spans(text: str) -> list[tuple[int, int]]:
+    """Split text into (start, end) spans on sentence boundaries and newlines without breaking decimals/abbreviations."""
+    n = len(text)
+    if n == 0:
+        return []
+    spans: list[tuple[int, int]] = []
+    seg_start = 0
+    for m in re.finditer(r"\r?\n+|(?P<punct>[.!?]+)(?P<ws>\s+)", text):
+        punct = m.group("punct")
+        if punct == ".":
+            pre_idx = m.start()
+            # Avoid splitting on decimals (e.g. "3. ") or common abbreviations / single-letter initials
+            tok_m = re.search(r"([A-Za-z.]+)$", text[max(0, pre_idx - 16):pre_idx])
+            if tok_m:
+                tok_low = tok_m.group(1).lower()
+                if tok_low in _SENTENCE_ABBREVS or (len(tok_low) == 1 and tok_low.isalpha()):
+                    continue
+            cut = m.start("ws")
+        elif punct:
+            cut = m.start("ws")
+        else:
+            cut = m.start()
+        if cut > seg_start:
+            s_a, s_b = seg_start, cut
+            while s_a < s_b and text[s_a].isspace():
+                s_a += 1
+            while s_b > s_a and text[s_b - 1].isspace():
+                s_b -= 1
+            if s_b > s_a:
+                spans.append((s_a, s_b))
+        seg_start = m.end()
+    if seg_start < n:
+        s_a, s_b = seg_start, n
+        while s_a < s_b and text[s_a].isspace():
+            s_a += 1
+        while s_b > s_a and text[s_b - 1].isspace():
+            s_b -= 1
+        if s_b > s_a:
+            spans.append((s_a, s_b))
+    return spans or [(0, n)]
+
+
+def slice_match_span(
+    text: str,
+    match_start: int,
+    match_end: int,
+    zoom: str = "sentence",
+    size: int | None = 1,
+) -> dict[str, Any]:
+    """Slice a sharp contextual window around [match_start, match_end] in `text`.
+
+    Supported zoom levels:
+      - "word": ±size words around match (defaults to 12 if size is None or <= 0)
+      - "sentence": ±size sentences around match (defaults to 1 if size is None or < 0)
+      - "line": matched line(s) plus ±size neighboring lines (defaults to 0)
+      - "block": matched line(s) plus ±size neighboring lines (defaults to 2 if size is None or <= 0)
+      - "turn": full text unchanged
+    """
+    src = text or ""
+    n = len(src)
+    z = str(zoom or "sentence").strip().lower()
+    if z not in _ZOOM_DEFAULTS:
+        z = "sentence"
+
+    if z == "word":
+        eff_size = int(size) if (size is not None and int(size) > 0) else _ZOOM_DEFAULTS["word"]
+    elif z == "block":
+        eff_size = int(size) if (size is not None and int(size) > 0) else _ZOOM_DEFAULTS["block"]
+    elif z == "sentence":
+        eff_size = int(size) if (size is not None and int(size) >= 0) else _ZOOM_DEFAULTS["sentence"]
+    elif z == "line":
+        eff_size = max(0, int(size)) if size is not None else 0
+    else:
+        eff_size = 0
+
+    if n == 0:
+        return {
+            "snippet": "",
+            "zoom": z,
+            "span_size": eff_size,
+            "full_chars": 0,
+            "truncated": False,
+        }
+
+    m0 = max(0, min(int(match_start), n))
+    m1 = max(m0, min(int(match_end), n))
+
+    if z == "turn":
+        return {
+            "snippet": src,
+            "zoom": z,
+            "span_size": 0,
+            "full_chars": n,
+            "truncated": False,
+        }
+
+    if z == "word":
+        toks = [(m.start(), m.end()) for m in re.finditer(r"\S+", src)]
+        if not toks:
+            return {
+                "snippet": "",
+                "zoom": z,
+                "span_size": eff_size,
+                "full_chars": n,
+                "truncated": False,
+            }
+        i_first = None
+        i_last = None
+        for idx, (ts, te) in enumerate(toks):
+            if te > m0 and ts < max(m1, m0 + 1):
+                if i_first is None:
+                    i_first = idx
+                i_last = idx
+        if i_first is None:
+            # Match fell on whitespace; anchor on nearest token at or after m0
+            for idx, (ts, _te) in enumerate(toks):
+                if ts >= m0:
+                    i_first = i_last = idx
+                    break
+            if i_first is None:
+                i_first = i_last = len(toks) - 1
+        assert i_last is not None
+        lo = max(0, i_first - eff_size)
+        hi = min(len(toks) - 1, i_last + eff_size)
+        snippet = src[toks[lo][0]:toks[hi][1]]
+        return {
+            "snippet": snippet,
+            "zoom": z,
+            "span_size": eff_size,
+            "full_chars": n,
+            "truncated": (toks[lo][0] > 0 or toks[hi][1] < n),
+        }
+
+    if z == "sentence":
+        segs = _split_sentence_spans(src)
+        s_first = None
+        s_last = None
+        for idx, (ss, se) in enumerate(segs):
+            if se > m0 and ss < max(m1, m0 + 1):
+                if s_first is None:
+                    s_first = idx
+                s_last = idx
+        if s_first is None:
+            for idx, (ss, _se) in enumerate(segs):
+                if ss >= m0:
+                    s_first = s_last = idx
+                    break
+            if s_first is None:
+                s_first = s_last = len(segs) - 1
+        assert s_last is not None
+        lo = max(0, s_first - eff_size)
+        hi = min(len(segs) - 1, s_last + eff_size)
+        c_start = segs[lo][0]
+        c_end = segs[hi][1]
+        snippet = src[c_start:c_end].strip()
+        return {
+            "snippet": snippet,
+            "zoom": z,
+            "span_size": eff_size,
+            "full_chars": n,
+            "truncated": (c_start > 0 or c_end < n),
+        }
+
+    # z in ("line", "block")
+    lines = src.splitlines(keepends=True)
+    if not lines:
+        return {
+            "snippet": "",
+            "zoom": z,
+            "span_size": eff_size,
+            "full_chars": n,
+            "truncated": False,
+        }
+    line_spans: list[tuple[int, int]] = []
+    pos = 0
+    for ln in lines:
+        end_p = pos + len(ln)
+        line_spans.append((pos, end_p))
+        pos = end_p
+    l_first = None
+    l_last = None
+    for idx, (ls, le) in enumerate(line_spans):
+        if le > m0 and ls < max(m1, m0 + 1):
+            if l_first is None:
+                l_first = idx
+            l_last = idx
+    if l_first is None:
+        l_first = l_last = len(line_spans) - 1
+    assert l_last is not None
+    lo = max(0, l_first - eff_size)
+    hi = min(len(line_spans) - 1, l_last + eff_size)
+    c_start = line_spans[lo][0]
+    c_end = line_spans[hi][1]
+    snippet = src[c_start:c_end].rstrip("\r\n")
+    return {
+        "snippet": snippet,
+        "zoom": z,
+        "span_size": eff_size,
+        "full_chars": n,
+        "truncated": (lo > 0 or hi < len(line_spans) - 1),
+    }
+
+
 def _run_git(repo_dir: Path, args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess:
     kwargs: dict[str, Any] = {
         "cwd": str(repo_dir),
