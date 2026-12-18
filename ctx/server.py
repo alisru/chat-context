@@ -4065,6 +4065,7 @@ def _search_canvases_fts(con, domain_tokens: list[str], phrase: str = "", worksp
         except Exception:
             cv_rows = []
 
+    seen_canvas_keys: set[tuple[str, str]] = set()
     for cr in cv_rows:
         c_cid = str(cr["chat_id"] or "")
         ct = sanitize_title(str(cr["title"] or ""))
@@ -4074,7 +4075,9 @@ def _search_canvases_fts(con, domain_tokens: list[str], phrase: str = "", worksp
         c_boost = 0.10 + (0.08 * t_cov)
         if phrase and phrase in ct_low:
             c_boost = 0.22
-        if len(canvas_list) < 12:
+        dedupe_key = (ct_low, hashlib.sha1(cb[:600].encode("utf-8", errors="ignore")).hexdigest()[:12])
+        if len(canvas_list) < 6 and dedupe_key not in seen_canvas_keys:
+            seen_canvas_keys.add(dedupe_key)
             canvas_list.append({
                 "id": str(cr["id"] or ""),
                 "chat_id": c_cid,
