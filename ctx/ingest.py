@@ -1119,16 +1119,17 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                 if disk_unchanged and db_unchanged:
                     continue
 
-                meta_payload = {
-                    "id": c_id,
-                    "title": c_title,
-                    "chat_id": chat_id,
-                    "chat_title": title,
-                    "chat_url": url,
-                    "type": c_type,
-                    "updated": now_iso,
-                }
-                pending_canvas_writes.append((file_path, c_content, meta_path, meta_payload, legacy_md_to_unlink))
+                if not disk_unchanged:
+                    meta_payload = {
+                        "id": c_id,
+                        "title": c_title,
+                        "chat_id": chat_id,
+                        "chat_title": title,
+                        "chat_url": url,
+                        "type": c_type,
+                        "updated": now_iso,
+                    }
+                    pending_canvas_writes.append((file_path, c_content, meta_path, meta_payload, legacy_md_to_unlink))
 
                 con.execute(
                     """INSERT INTO canvases(id, chat_id, title, content, type, file_path, workspace, updated)
@@ -1138,8 +1139,9 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                        workspace=excluded.workspace, updated=excluded.updated""",
                     (c_id, chat_id, c_title, db_c_content, c_type, str(file_path), workspace, now_iso),
                 )
-                rel_canvas_path = file_path.resolve().relative_to(canvases_root).as_posix()
-                changed_canvases.append((c_title, rel_canvas_path))
+                if not disk_unchanged:
+                    rel_canvas_path = file_path.resolve().relative_to(canvases_root).as_posix()
+                    changed_canvases.append((c_title, rel_canvas_path))
 
         notebook_changed = False
         is_full_scan = bool(payload.get("is_manual"))
