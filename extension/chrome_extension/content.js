@@ -3602,8 +3602,9 @@
     const rawUrl = window.location.href;
     const m = rawUrl.match(/\/chat\/([a-zA-Z0-9_-]+)/);
     const convoId = m ? m[1] : '';
-    const chatId = convoId ? `claude-${convoId}` : undefined;
-    const url = convoId ? `https://claude.ai/chat/${convoId}` : rawUrl.split('?')[0];
+    if (!convoId) return null;
+    const chatId = `claude-${convoId}`;
+    const url = `https://claude.ai/chat/${convoId}`;
 
     let title = document.title.replace(/\s*-\s*Claude.*$/i, '').trim();
     if (!title || title.toLowerCase() === 'claude') {
