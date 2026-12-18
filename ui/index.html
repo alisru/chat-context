@@ -3755,14 +3755,28 @@ load().then(() => {
           const row = mkTargetRow('Custom Folder', sf.path, sf.exists ? '✅ Found' : '⚠ Missing', sf.exists ? '#064e3b' : '#7f1d1d', sf.exists ? '#6ee7b7' : '#fecaca', ctrlWrap);
           row.dataset.sfItem = '1';
           itemEl = row;
-          const g = gitInfoMap[sf.path] || gitInfoMap[sf.resolved];
-          if (g && g.is_repo) {
-            const wrap = document.createElement('div');
-            wrap.dataset.sfItem = '1';
-            itemEl = wrap;
-            wrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;background:#161b26;border:1px solid #1e293b;border-radius:5px;padding:5px 8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
-            row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
-            wrap.append(row);
+          sfList.append(row);
+          sfEntries.push({ sf, row, setItemEl: (el) => { itemEl = el; } });
+        });
+
+        // Hydrate git status bars asynchronously so slow repos never block listing/adding folders.
+        if (sfEntries.length > 0) {
+          api('/api/folders/git/info')
+            .then((gr) => gr.json())
+            .then((gd) => {
+              if (mySeq !== _setupStatusReqSeq) return;
+              const gitInfoMap = (gd && gd.repos) ? gd.repos : {};
+              sfEntries.forEach(({ sf, row, setItemEl }) => {
+                if (!row.isConnected) return;
+                const g = gitInfoMap[sf.path] || gitInfoMap[sf.resolved];
+                if (!g || !g.is_repo) return;
+                const wrap = document.createElement('div');
+                wrap.dataset.sfItem = '1';
+                wrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;background:#161b26;border:1px solid #1e293b;border-radius:5px;padding:5px 8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
+                row.replaceWith(wrap);
+                row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;';
+                wrap.append(row);
+                setItemEl(wrap);
 
             const gitBar = document.createElement('div');
             gitBar.style.cssText = 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0;padding-top:3px;border-top:1px solid #1e293b;font-size:10px;';
