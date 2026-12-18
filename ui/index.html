@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>Chat Context</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" href="/icon.png">
 <style>
   :root { --bg:#0b0f17; --panel:#101624; --line:#243047; --text:#e5edf7; --dim:#8b9bb4; --acc:#38bdf8; }
   * { box-sizing:border-box; }
@@ -150,6 +152,7 @@
     font-size:12px; color:#cbd5e1; background:#161d29;
     border-left:2px solid var(--acc); padding:6px 8px; border-radius:4px;
   }
+  .setup-modal-body > * { flex-shrink:0; }
 </style>
 </head>
 <body>
@@ -2753,7 +2756,7 @@ load().then(() => {
       <strong id="setup-modal-title" style="font-size:15px;">Chat Context v2.11.6 — Setup &amp; Tools</strong>
       <button id="setup-close" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;">✕</button>
     </div>
-    <div style="flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 20px 18px;display:flex;flex-direction:column;gap:12px;color-scheme:dark;">
+    <div class="setup-modal-body" style="flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 20px 18px;display:flex;flex-direction:column;gap:12px;color-scheme:dark;">
 
       <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;">
         <div style="font-weight:600;margin-bottom:4px;">🔌 1-Click MCP Client Auto-Setup</div>
@@ -2877,7 +2880,7 @@ load().then(() => {
         <div id="share-keys-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;"></div>
       </div>
 
-      <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;min-width:0;overflow:hidden;box-sizing:border-box;">
+      <div style="flex-shrink:0;padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;min-width:0;overflow:hidden;box-sizing:border-box;">
         <div style="font-weight:600;margin-bottom:4px;">📁 Source Folders &amp; Canvases</div>
         <div style="color:#94a3b8;font-size:12px;margin-bottom:8px;">Add local folders of Markdown, HTML, code, or Canvas files to index into Chat Context and expose read-only to MCP.</div>
         <div style="display:flex;gap:6px;margin-bottom:8px;min-width:0;flex-wrap:wrap;align-items:center;">

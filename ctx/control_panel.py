@@ -565,6 +565,12 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     if not show_console:
         root.withdraw()
     root.title(f"Chat Context — Console & Control Panel v{app_ver}")
+    try:
+        _ico_path = ctrl.root_dir / "ui" / "icon.ico"
+        if _ico_path.is_file():
+            root.iconbitmap(default=str(_ico_path))
+    except Exception:
+        pass
     root.geometry("980x680")
     root.minsize(820, 560)
     root.configure(bg=BG)
@@ -972,10 +978,14 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         except ImportError:
             return False
         try:
-            img = Image.new("RGBA", (64, 64), (11, 15, 23, 255))
-            draw = ImageDraw.Draw(img)
-            draw.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(34, 211, 238, 255))
-            draw.rounded_rectangle([18, 18, 46, 46], radius=6, fill=(11, 15, 23, 255))
+            _icon_png = ctrl.root_dir / "ui" / "icon.png"
+            if _icon_png.is_file():
+                img = Image.open(_icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            else:
+                img = Image.new("RGBA", (64, 64), (11, 18, 32, 255))
+                draw = ImageDraw.Draw(img)
+                draw.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(34, 211, 238, 255))
+                draw.rounded_rectangle([18, 18, 46, 46], radius=6, fill=(11, 18, 32, 255))
             menu = pystray.Menu(
                 pystray.MenuItem("Open Console", lambda _icon, _item: _restore_console(), default=True),
                 pystray.MenuItem("Open Main Workspace", lambda _icon, _item: root.after(0, lambda: open_app_popup(f"{ctrl.base_url}/"))),

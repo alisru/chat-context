@@ -241,19 +241,21 @@ class TunnelManager:
 
 
 def _create_tray_image(tunnel_active: bool = False, health: str = "ok") -> Any:
-    """Render a 64x64 tray icon with Doctor health dot and tunnel ring."""
+    """Render a 64x64 tray icon from ui/icon.png with Doctor health dot and tunnel ring."""
     from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    icon_png = REPO_ROOT / "ui" / "icon.png"
+    if icon_png.is_file():
+        try:
+            img = Image.open(icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+        except Exception:
+            img = Image.new("RGBA", (64, 64), (11, 18, 32, 255))
+    else:
+        img = Image.new("RGBA", (64, 64), (11, 18, 32, 255))
     draw = ImageDraw.Draw(img)
-    bg = (88, 28, 135, 255) if tunnel_active else (15, 23, 42, 255)
-    ring = (168, 85, 247, 255) if tunnel_active else (56, 189, 248, 255)
-    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=bg, outline=ring, width=3)
-    nodes = [(22, 24), (42, 22), (32, 42)]
-    draw.line([nodes[0], nodes[1], nodes[2], nodes[0]], fill=(148, 163, 184, 255), width=3)
-    for x, y in nodes:
-        draw.ellipse((x - 5, y - 5, x + 5, y + 5), fill=(248, 250, 252, 255))
+    if tunnel_active:
+        draw.rounded_rectangle((2, 2, 62, 62), radius=14, outline=(168, 85, 247, 255), width=3)
     dot = _HEALTH_DOT_COLORS.get(str(health).lower(), _HEALTH_DOT_COLORS["ok"])
-    draw.ellipse((45, 45, 57, 57), fill=dot, outline=(15, 23, 42, 255), width=2)
+    draw.ellipse((45, 45, 59, 59), fill=dot, outline=(11, 18, 32, 255), width=2)
     return img
 
 

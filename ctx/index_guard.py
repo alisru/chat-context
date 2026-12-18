@@ -456,27 +456,37 @@ class IndexProvenanceGuard:
                     to_insert.append((idx, text, norm_emb, new_sha))
 
             to_delete = [
-                (int(row[0]), decompress_text(row[2]))
+                (int(row[0]), decompress_text(row[2]), row[3])
                 for row in existing_rows
                 if int(row[0]) not in keep_ids
             ]
 
             if to_delete:
-                delete_ids = [cid for cid, _ in to_delete]
+                delete_ids = [cid for cid, _, _ in to_delete]
                 fts_present = self._fts_indexed_rowids(delete_ids) if has_fts else None
-                empty_ids = [cid for cid, txt in to_delete if not txt]
+                empty_ids = [cid for cid, txt, _ in to_delete if not txt]
                 recon_texts: dict[int, str] = {}
                 if empty_ids:
                     from .storage_codec import reconstruct_chunks
                     recon_texts = reconstruct_chunks(self.con, empty_ids)
 
                 fts_deletes: list[tuple[int, str, str]] = []
+                stash_pairs: list[tuple[str, bytes | memoryview | None]] = []
                 id_params: list[tuple[int]] = []
-                for cid, old_text in to_delete:
+                for cid, old_text, old_emb in to_delete:
                     eff_text = old_text if old_text else recon_texts.get(cid, "")
+                    if eff_text and old_emb is not None:
+                        stash_pairs.append((eff_text, old_emb))
                     if has_fts and (fts_present is None or cid in fts_present):
                         fts_deletes.append((cid, eff_text, chat_id))
                     id_params.append((cid,))
+
+                if stash_pairs:
+                    try:
+                        from .embed import stash_chunk_embeddings_cache
+                        stash_chunk_embeddings_cache(self.con, stash_pairs)
+                    except Exception:
+                        pass
 
                 if fts_deletes:
                     self.con.executemany(

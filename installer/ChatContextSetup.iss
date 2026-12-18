@@ -24,13 +24,14 @@ OutputBaseFilename=ChatContextSetup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\ui\icon.ico
 
 [Files]
 Source: "..\*"; DestDir: "{app}"; Excludes: ".venv,.venv\*,.git,.git\*,__pycache__,*\__pycache__\*,*.pyc,data\*,workspaces\*,logs\*,installer\dist\*,drawing_board\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"
-Name: "{userstartup}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; Tasks: autostart
+Name: "{group}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"
+Name: "{userstartup}\Chat Context"; Filename: "{app}\{#MyAppExe}"; Parameters: "-B -m ctx.tray"; WorkingDir: "{app}"; IconFilename: "{app}\ui\icon.ico"; Tasks: autostart
 
 [Tasks]
 Name: "autostart"; Description: "Start Chat Context silently in the system tray at login"; Flags: checkedonce

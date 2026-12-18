@@ -1,6 +1,8 @@
 """Chunking + local embeddings + optional cross-encoder reranking (fastembed / ONNX)."""
 import gc
+import hashlib
 import threading
+import time
 import numpy as np
 
 from .storage_codec import (
@@ -56,9 +58,24 @@ def model():
     with _model_lock:
         if _model is None:
             from fastembed import TextEmbedding
-            # Limit worker threads to 2 to prevent ONNX Runtime from allocating
-            # unbounded thread arenas across all CPU cores
-            _model = TextEmbedding(model_name=MODEL_NAME, threads=2)
+            # Limit worker threads to 2 and cap ONNX CPU arena growth so
+            # long batch embeds stay well within bounded RAM.
+            try:
+                _model = TextEmbedding(
+                    model_name=MODEL_NAME,
+                    threads=2,
+                    providers=[
+                        (
+                            "CPUExecutionProvider",
+                            {
+                                "arena_extend_strategy": "kSameAsRequested",
+                                "enable_cpu_mem_arena": False,
+                            },
+                        )
+                    ],
+                )
+            except Exception:
+                _model = TextEmbedding(model_name=MODEL_NAME, threads=2)
         _schedule_unload()
         return _model
 
@@ -103,16 +120,26 @@ def embed_texts(texts):
     if not texts_list:
         return np.zeros((0, 384), dtype=np.float32)
     try:
-        # Constrain batch_size to 32 to cap ONNX intermediate tensor buffer allocations
-        vecs = np.array(list(model().embed(texts_list, batch_size=32)), dtype=np.float32)
-        if vecs.size == 0:
-            return np.zeros((0, 384), dtype=np.float32)
-        if vecs.ndim == 1:
-            vecs = vecs.reshape(1, -1)
-        if not np.all(np.isfinite(vecs)):
-            vecs = np.where(np.isfinite(vecs), vecs, np.float32(0.0))
-        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        return vecs / np.clip(norms, 1e-9, None)
+        # Bucket by string length so short chunks are not padded to 512 tokens,
+        # and run bounded ONNX micro-batches (batch_size=8) in slices of 32.
+        n = len(texts_list)
+        order = sorted(range(n), key=lambda i: len(texts_list[i]))
+        out = np.empty((n, 384), dtype=np.float32)
+        emb_model = model()
+        for s in range(0, n, 32):
+            sub_idx = order[s : s + 32]
+            sub_texts = [texts_list[i] for i in sub_idx]
+            vecs = np.array(list(emb_model.embed(sub_texts, batch_size=8)), dtype=np.float32)
+            if vecs.size == 0:
+                out[sub_idx] = 0.0
+                continue
+            if vecs.ndim == 1:
+                vecs = vecs.reshape(1, -1)
+            if not np.all(np.isfinite(vecs)):
+                vecs = np.where(np.isfinite(vecs), vecs, np.float32(0.0))
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            out[sub_idx] = vecs / np.clip(norms, 1e-9, None)
+        return out
     finally:
         _schedule_unload()
 
@@ -193,31 +220,115 @@ def chunk_messages(msgs, chat_title: str = ""):
     return [c[0] for c in chunk_messages_with_spans(msgs, chat_title=chat_title)]
 
 
+_CHUNK_CACHE_MAX = 35000
+_CHUNK_CACHE_PRUNE = 5000
+
+
+def _ensure_chunk_emb_cache(con) -> None:
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS chunk_emb_cache ("
+        "sha256 BLOB PRIMARY KEY, "
+        "emb BLOB NOT NULL, "
+        "ts REAL NOT NULL"
+        ")"
+    )
+
+
+def stash_chunk_embeddings_cache(con, pairs: list[tuple[str, bytes | memoryview | None]]) -> None:
+    """Persist chunk text SHA-256 -> compact 388B int8_sym_v1 embeddings before deletion."""
+    if not pairs:
+        return
+    _ensure_chunk_emb_cache(con)
+    now_ts = time.time()
+    rows: list[tuple[bytes, bytes, float]] = []
+    for txt, emb in pairs:
+        if not txt or emb is None:
+            continue
+        raw = bytes(emb)
+        ln = len(raw)
+        if ln == 388:
+            compact = raw
+        elif ln in (386, 1536, 768, 384):
+            try:
+                compact = encode_emb_i8(decode_emb_blob(raw))
+            except Exception:
+                continue
+        else:
+            continue
+        sha = hashlib.sha256(txt.encode("utf-8", "replace")).digest()
+        rows.append((sha, compact, now_ts))
+    for off in range(0, len(rows), 500):
+        con.executemany(
+            "INSERT OR REPLACE INTO chunk_emb_cache(sha256, emb, ts) VALUES(?, ?, ?)",
+            rows[off : off + 500],
+        )
+
+
+def lookup_chunk_embeddings_cache(con, shas: list[bytes]) -> dict[bytes, bytes]:
+    """Look up previously computed chunk embeddings by SHA-256 text digest."""
+    if not shas:
+        return {}
+    _ensure_chunk_emb_cache(con)
+    uniq = list(dict.fromkeys(shas))
+    found: dict[bytes, bytes] = {}
+    for off in range(0, len(uniq), 500):
+        batch = uniq[off : off + 500]
+        ph = ",".join("?" for _ in batch)
+        for r in con.execute(
+            f"SELECT sha256, emb FROM chunk_emb_cache WHERE sha256 IN ({ph})",
+            batch,
+        ).fetchall():
+            found[bytes(r[0])] = bytes(r[1])
+    return found
+
+
 def delete_chat_chunks(con, chat_id: str) -> None:
     """Incrementally remove a chat's chunks across chunks_fts, chunk_embeddings, chunk_hashes, and chunks."""
-    old_rows = con.execute("SELECT id, text, chat_id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
+    has_ce = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
+        is not None
+    )
+    if has_ce:
+        old_rows = con.execute(
+            "SELECT c.id, c.text, c.chat_id, COALESCE(ce.emb, c.emb) "
+            "FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+            "WHERE c.chat_id=?",
+            (chat_id,),
+        ).fetchall()
+    else:
+        old_rows = con.execute(
+            "SELECT id, text, chat_id, emb FROM chunks WHERE chat_id=?",
+            (chat_id,),
+        ).fetchall()
     if old_rows:
         has_fts = (
             con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
             is not None
         )
+        texts: dict[int, str] = {}
+        empty_ids: list[int] = []
+        for r in old_rows:
+            cid = int(r[0])
+            t = decompress_text(r[1])
+            texts[cid] = t
+            if not t:
+                empty_ids.append(cid)
+        if empty_ids:
+            texts.update(reconstruct_chunks(con, empty_ids))
+        try:
+            stash_chunk_embeddings_cache(
+                con,
+                [(texts.get(int(r[0]), ""), r[3]) for r in old_rows if r[3] is not None],
+            )
+        except Exception:
+            pass
         if has_fts:
-            texts: dict[int, str] = {}
-            empty_ids: list[int] = []
-            for r in old_rows:
-                cid = int(r[0])
-                t = decompress_text(r[1])
-                texts[cid] = t
-                if not t:
-                    empty_ids.append(cid)
-            if empty_ids:
-                texts.update(reconstruct_chunks(con, empty_ids))
             con.executemany(
                 "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
                 [(int(r[0]), texts.get(int(r[0]), ""), r[2]) for r in old_rows],
             )
         id_params = [(int(r[0]),) for r in old_rows]
-        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone():
+        if has_ce:
             con.executemany("DELETE FROM chunk_embeddings WHERE chunk_id=?", id_params)
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_hashes'").fetchone():
             con.executemany("DELETE FROM chunk_hashes WHERE chunk_id=?", id_params)
@@ -235,10 +346,9 @@ def insert_chat_chunks(
     delete_chat_chunks(con, chat_id)
     cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)").fetchall()}
     has_span_cols = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
-    has_ce = (
-        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
-        is not None
-    )
+    has_ce = False
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone():
+        has_ce = con.execute("SELECT 1 FROM chunk_embeddings LIMIT 1").fetchone() is not None
     use_spans = False
     if has_span_cols and spans is not None and len(spans) == len(chs) and len(chs) > 0:
         row_chk = con.execute(
@@ -288,17 +398,36 @@ def embed_pending(con, progress=None, on_batch=None):
         nonlocal embedded_count, since_notify, pending_items, pending_chunks_total
         if not pending_items:
             return
-        flat_chunks = []
+        _ensure_chunk_emb_cache(con)
         slices = []
-        offset = 0
+        sha_to_text: dict[bytes, str] = {}
         for cid, chs, sp in pending_items:
-            flat_chunks.extend(chs)
-            slices.append((cid, offset, offset + len(chs), chs, sp))
-            offset += len(chs)
+            c_shas = [hashlib.sha256(c.encode("utf-8", "replace")).digest() for c in chs]
+            for c, sh in zip(chs, c_shas):
+                if sh not in sha_to_text:
+                    sha_to_text[sh] = c
+            slices.append((cid, chs, sp, c_shas))
 
-        vecs = embed_texts(flat_chunks)
-        for cid, s_idx, e_idx, chs, sp in slices:
-            cvecs = vecs[s_idx:e_idx]
+        cached_blobs = lookup_chunk_embeddings_cache(con, list(sha_to_text.keys()))
+        missing_shas = [sh for sh in sha_to_text if sh not in cached_blobs]
+        if missing_shas:
+            for b in range(0, len(missing_shas), 64):
+                b_shas = missing_shas[b : b + 64]
+                b_vecs = embed_texts([sha_to_text[sh] for sh in b_shas])
+                now_ts = time.time()
+                cache_rows: list[tuple[bytes, bytes, float]] = []
+                for k_i, sh in enumerate(b_shas):
+                    blob = encode_emb_i8(b_vecs[k_i])
+                    cached_blobs[sh] = blob
+                    cache_rows.append((sh, blob, now_ts))
+                con.executemany(
+                    "INSERT OR REPLACE INTO chunk_emb_cache(sha256, emb, ts) VALUES(?, ?, ?)",
+                    cache_rows,
+                )
+                con.commit()
+
+        for cid, chs, sp, c_shas in slices:
+            cvecs, _valid = decode_emb_batch([cached_blobs[sh] for sh in c_shas])
             insert_chat_chunks(con, cid, chs, cvecs, spans=sp)
             mean = cvecs.mean(axis=0)
             mean_norm = float(np.linalg.norm(mean))
@@ -345,6 +474,22 @@ def embed_pending(con, progress=None, on_batch=None):
             _flush_pending()
 
     _flush_pending()
+    try:
+        has_cache_tbl = (
+            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_emb_cache'").fetchone()
+            is not None
+        )
+        if has_cache_tbl:
+            cache_cnt = int(con.execute("SELECT count(*) FROM chunk_emb_cache").fetchone()[0])
+            if cache_cnt > _CHUNK_CACHE_MAX:
+                con.execute(
+                    "DELETE FROM chunk_emb_cache WHERE rowid IN "
+                    "(SELECT rowid FROM chunk_emb_cache ORDER BY ts ASC LIMIT ?)",
+                    (_CHUNK_CACHE_PRUNE,),
+                )
+                con.commit()
+    except Exception:
+        pass
     if progress is not None:
         progress["done"] = len(rows)
     if since_notify > 0 and on_batch is not None:

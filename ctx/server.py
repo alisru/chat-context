@@ -293,6 +293,25 @@ UI = ROOT / "ui"
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
+    ico = UI / "icon.ico"
+    if ico.is_file():
+        return FileResponse(ico, media_type="image/x-icon")
+    return Response(status_code=204)
+
+
+@app.get("/icon.svg", include_in_schema=False)
+async def app_icon_svg():
+    svg = UI / "icon.svg"
+    if svg.is_file():
+        return FileResponse(svg, media_type="image/svg+xml")
+    return Response(status_code=204)
+
+
+@app.get("/icon.png", include_in_schema=False)
+async def app_icon_png():
+    png = UI / "icon.png"
+    if png.is_file():
+        return FileResponse(png, media_type="image/png")
     return Response(status_code=204)
 
 
