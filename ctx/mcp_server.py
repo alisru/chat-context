@@ -1424,6 +1424,8 @@ CORE_TOOLS = [
                 "limit": {"type": "integer", "default": 25},
                 "path": {"type": "string", "description": "File or folder path for list_files/read_file (inside allowed_folders)"},
                 "glob": {"type": "string", "default": "*", "description": "Optional filename glob for list_files"},
+                "zoom": {"type": "string", "enum": ["line", "word", "sentence", "block"], "default": "line", "description": "Match context zoom window for mode='grep_files'"},
+                "context": {"type": "integer", "description": "Optional window radius for mode='grep_files' (defaults: 0 line, 1 sentence, 10 word, 2 block)"},
                 "zip_entry": {"type": "string", "default": "", "description": "Optional entry path inside a .zip archive for read_file"},
                 "offset": {"type": "integer", "default": 0, "description": "0-based starting line offset for read_file"},
             },
