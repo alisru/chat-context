@@ -469,14 +469,16 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
         except OSError:
             # On Windows, live read-only mmap handles can prevent replacing the directory in place.
             # Leave tmp_dir ready and clean up on next restart/rebuild instead of throwing Errno 22.
+            print(f"[storage_migrate] Active mmap holds {dest_dir} open; staged rebuild in {tmp_dir} (restart required).", flush=True)
             del vecs, chunk_ids, chat_ids, workspaces, adapter
             gc.collect()
             return {
                 "built": False,
                 "staged": True,
+                "restart_required": True,
                 "vectors": int(write_pos),
                 "dir": str(tmp_dir),
-                "error": "Active mmap holds existing sidecar open; staged update in .tmp",
+                "error": "Active mmap holds existing sidecar open; staged update in .tmp (restart required)",
             }
     else:
         tmp_dir.rename(dest_dir)
