@@ -1,6 +1,9 @@
 """Chunking + local embeddings + optional cross-encoder reranking (fastembed / ONNX)."""
+import contextlib
 import gc
 import hashlib
+import inspect
+import os
 import threading
 import time
 import numpy as np
@@ -53,6 +56,67 @@ def _schedule_unload():
         _unload_timer.start()
 
 
+@contextlib.contextmanager
+def _hf_offline_guard(enabled: bool):
+    """Temporarily set or clear HF_HUB_OFFLINE (caller holds _model_lock)."""
+    prev = os.environ.get("HF_HUB_OFFLINE")
+    if enabled:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    else:
+        os.environ.pop("HF_HUB_OFFLINE", None)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev
+
+
+def _is_cache_miss_error(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    if "localentrynotfound" in name or isinstance(exc, FileNotFoundError):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "local_files_only",
+            "offline mode",
+            "cannot find the requested files",
+            "could not find",
+            "no cached",
+            "snapshot",
+        )
+    )
+
+
+def _init_fastembed_local_first(cls, model_name: str, **kwargs):
+    """Load a fastembed model from local cache first; only hit HF Hub on cache miss."""
+    accepts_local_only = False
+    try:
+        sig = inspect.signature(cls.__init__)
+        accepts_local_only = "local_files_only" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_local_only = False
+
+    def _attempt(local_only: bool):
+        call_kwargs = dict(kwargs)
+        if local_only and accepts_local_only:
+            call_kwargs["local_files_only"] = True
+        with _hf_offline_guard(local_only):
+            return cls(model_name=model_name, **call_kwargs)
+
+    try:
+        return _attempt(local_only=True)
+    except Exception as exc:
+        if not _is_cache_miss_error(exc):
+            raise
+        return _attempt(local_only=False)
+
+
 def model():
     global _model
     with _model_lock:
@@ -61,8 +125,9 @@ def model():
             # Limit worker threads to 2 and cap ONNX CPU arena growth so
             # long batch embeds stay well within bounded RAM.
             try:
-                _model = TextEmbedding(
-                    model_name=MODEL_NAME,
+                _model = _init_fastembed_local_first(
+                    TextEmbedding,
+                    MODEL_NAME,
                     threads=2,
                     providers=[
                         (
@@ -75,7 +140,7 @@ def model():
                     ],
                 )
             except Exception:
-                _model = TextEmbedding(model_name=MODEL_NAME, threads=2)
+                _model = _init_fastembed_local_first(TextEmbedding, MODEL_NAME, threads=2)
         _schedule_unload()
         return _model
 
@@ -89,7 +154,7 @@ def reranker():
         if _reranker is None:
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
-                _reranker = TextCrossEncoder(model_name=RERANKER_MODEL_NAME, threads=2)
+                _reranker = _init_fastembed_local_first(TextCrossEncoder, RERANKER_MODEL_NAME, threads=2)
             except Exception as e:
                 print(f"[embed] Cross-encoder reranker unavailable ({e}); using RRF scores.")
                 _reranker_unavailable = True
