@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
 _LEDGER_LOCK = threading.Lock()
+_STAGED_LOCK = threading.Lock()
 _AGENT_ID_RE = re.compile(r"[^A-Za-z0-9._:/-]+")
 
 
@@ -119,6 +121,154 @@ def read_edit_ledger(
         if len(matched) >= n:
             break
     return {"ok": True, "count": len(matched), "entries": matched}
+
+
+def _staged_edits_path(repo: Path) -> Path:
+    return repo / "data" / "staged_edits.json"
+
+
+def _load_staged_edits_locked(repo: Path) -> list[dict[str, Any]]:
+    sp = _staged_edits_path(repo)
+    if not sp.is_file():
+        return []
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_staged_edits_locked(repo: Path, items: list[dict[str, Any]]) -> None:
+    sp = _staged_edits_path(repo)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(sp, json.dumps(items, indent=2, ensure_ascii=False))
+
+
+def _summarize_staged_entry(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": item.get("id", ""),
+        "ts": item.get("ts", ""),
+        "agent_id": item.get("agent_id", "unknown"),
+        "path": item.get("path", ""),
+        "mode": item.get("mode", "replace"),
+        "hunks": len(item["edits"]) if isinstance(item.get("edits"), list) else 1,
+        "expected_sha256": item.get("expected_sha256", ""),
+        "reason": item.get("reason", ""),
+        "status": item.get("status", "pending"),
+        **({"error": item["error"]} if item.get("error") else {}),
+    }
+
+
+def _enqueue_staged_edit(repo: Path, entry: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    norm_t = _norm_lock_key(entry["path"])
+    with _STAGED_LOCK:
+        items = _load_staged_edits_locked(repo)
+        items.append(entry)
+        _save_staged_edits_locked(repo, items)
+        pending = [
+            _summarize_staged_entry(it)
+            for it in items
+            if it.get("status", "pending") == "pending" and _norm_lock_key(str(it.get("path") or "")) == norm_t
+        ]
+    return entry, pending
+
+
+def list_staged_edits(
+    path: str | None = None,
+    agent_id: str | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return all pending staged edits (optionally filtered by path / agent_id)."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    norm_filter = _norm_lock_key(path.strip()) if (path or "").strip() else ""
+    agent_filter = (agent_id or "").strip().lower()
+    with _STAGED_LOCK:
+        items = _load_staged_edits_locked(repo)
+    out = []
+    for it in items:
+        if it.get("status", "pending") != "pending":
+            continue
+        if norm_filter and norm_filter not in _norm_lock_key(str(it.get("path") or "")):
+            continue
+        if agent_filter and str(it.get("agent_id") or "").lower() != agent_filter:
+            continue
+        out.append(_summarize_staged_entry(it))
+    return {"ok": True, "count": len(out), "staged": out}
+
+
+def apply_staged_edit(
+    staged_id: str = "",
+    path: str = "",
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Apply a staged edit by staged_id (or oldest pending for path) via locked patch_local_file."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    sid = (staged_id or "").strip()
+    norm_p = _norm_lock_key(path.strip()) if (path or "").strip() else ""
+    if not sid and not norm_p:
+        return {"ok": False, "error": "Provide staged_id or path to apply a staged edit"}
+
+    with _STAGED_LOCK:
+        items = _load_staged_edits_locked(repo)
+        target_idx = None
+        for idx, it in enumerate(items):
+            if it.get("status", "pending") != "pending":
+                continue
+            if sid and str(it.get("id") or "") == sid:
+                target_idx = idx
+                break
+            if not sid and norm_p and _norm_lock_key(str(it.get("path") or "")) == norm_p:
+                target_idx = idx
+                break
+        if target_idx is None:
+            return {"ok": False, "error": f"No pending staged edit found for {'id=' + sid if sid else 'path=' + path}"}
+        entry = dict(items[target_idx])
+
+    res = patch_local_file(
+        path=str(entry.get("path") or ""),
+        old_text=str(entry.get("old_text") or ""),
+        new_text=str(entry.get("new_text") or ""),
+        start_line=int(entry.get("start_line") or 0),
+        end_line=int(entry.get("end_line") or 0),
+        expected_sha256=str(entry.get("expected_sha256") or ""),
+        create_if_missing=bool(entry.get("create_if_missing", False)),
+        edits=entry.get("edits") if entry.get("edits") is not None else None,
+        reason=str(entry.get("reason") or ""),
+        agent_id=str(entry.get("agent_id") or ""),
+        root_dir=repo,
+        _bypass_stage=True,
+    )
+
+    with _STAGED_LOCK:
+        items = _load_staged_edits_locked(repo)
+        new_items: list[dict[str, Any]] = []
+        for it in items:
+            if str(it.get("id") or "") == str(entry.get("id") or ""):
+                if res.get("ok"):
+                    continue  # applied cleanly — remove from staging queue
+                it = dict(it)
+                it["error"] = str(res.get("error") or "Apply failed")
+            new_items.append(it)
+        _save_staged_edits_locked(repo, new_items)
+
+    if res.get("ok"):
+        return {**res, "applied_staged_id": entry.get("id", "")}
+    return {**res, "staged_id": entry.get("id", ""), "status": "pending_conflict"}
+
+
+def drop_staged_edit(staged_id: str, root_dir: Path | None = None) -> dict[str, Any]:
+    """Remove a pending staged edit from data/staged_edits.json."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    sid = (staged_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "staged_id is required"}
+    with _STAGED_LOCK:
+        items = _load_staged_edits_locked(repo)
+        kept = [it for it in items if str(it.get("id") or "") != sid]
+        if len(kept) == len(items):
+            return {"ok": False, "error": f"Staged edit not found: {sid}"}
+        _save_staged_edits_locked(repo, kept)
+    return {"ok": True, "dropped_id": sid, "remaining": len(kept)}
 
 _FORBIDDEN_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__", "data"}
 _FORBIDDEN_FILENAMES = {"config.json", "api_token.txt", ".env", "self_dev_config.json"}
@@ -709,6 +859,9 @@ def patch_local_file(
     edits: list[dict[str, Any]] | None = None,
     reason: str = "",
     agent_id: str = "",
+    stage: bool = False,
+    non_blocking: bool = False,
+    _bypass_stage: bool = False,
     root_dir: Path | None = None,
 ) -> dict[str, Any]:
     repo = Path(root_dir or ROOT_DIR).resolve()
@@ -724,7 +877,61 @@ def patch_local_file(
         return {"ok": False, "error": err or "Path rejected"}
 
     caller_id = _sanitize_agent_id(agent_id)
-    with _get_file_lock(target):
+    staged_mode = "create" if create_if_missing else ("multi_hunk" if edits is not None else ("line_range" if start_line > 0 and end_line >= start_line else "replace"))
+
+    def _stage_this_edit() -> dict[str, Any]:
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "agent_id": caller_id,
+            "path": str(target),
+            "mode": staged_mode,
+            "old_text": old_text,
+            "new_text": new_text,
+            "start_line": start_line,
+            "end_line": end_line,
+            "edits": edits,
+            "create_if_missing": bool(create_if_missing),
+            "expected_sha256": expected_sha256,
+            "reason": (reason or "").strip()[:240],
+            "status": "pending",
+        }
+        saved, pending = _enqueue_staged_edit(repo, entry)
+        return {
+            "ok": True,
+            "status": "staged",
+            "staged_id": saved["id"],
+            "agent_id": caller_id,
+            "path": str(target),
+            "pending_for_file": pending,
+        }
+
+    if not _bypass_stage:
+        if stage:
+            return _stage_this_edit()
+        norm_target = _norm_lock_key(target)
+        with _STAGED_LOCK:
+            has_pending = any(
+                it.get("status", "pending") == "pending" and _norm_lock_key(str(it.get("path") or "")) == norm_target
+                for it in _load_staged_edits_locked(repo)
+            )
+        if has_pending:
+            return _stage_this_edit()
+
+    file_lock = _get_file_lock(target)
+    acquired = file_lock.acquire(blocking=not non_blocking)
+    if not acquired:
+        return _stage_this_edit()
+    try:
+        if not _bypass_stage:
+            norm_target = _norm_lock_key(target)
+            with _STAGED_LOCK:
+                has_pending = any(
+                    it.get("status", "pending") == "pending" and _norm_lock_key(str(it.get("path") or "")) == norm_target
+                    for it in _load_staged_edits_locked(repo)
+                )
+            if has_pending:
+                return _stage_this_edit()
         if not target.is_file():
             if target.exists():
                 return {"ok": False, "error": f"Path exists and is not a file: {target}"}
@@ -888,6 +1095,8 @@ def patch_local_file(
             "backup_path": str(backup_path),
             "checkpoint": checkpoint_info,
         }
+    finally:
+        file_lock.release()
 
 
 def patch_local_files_batch(
