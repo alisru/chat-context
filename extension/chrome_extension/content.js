@@ -5466,6 +5466,7 @@
       // Also search for any inline artifact cards in chat that have expandable/embedded content
       const artifactCards = document.querySelectorAll('artifact-card, [data-test-id="artifact-card"]');
       artifactCards.forEach((card, idx) => {
+        if (isGeminiPermissionCard(card)) return;
         const cardTitleEl = card.querySelector('.title, [data-test-id="card-title"], h3, h4');
         let cardTitle = cardTitleEl ? cardTitleEl.textContent.trim() : `Artifact ${idx + 1}`;
         cardTitle = cardTitle.replace(/\s*(Export|Download|Close)\s*$/i, '').replace(/\s+/g, ' ').trim();
