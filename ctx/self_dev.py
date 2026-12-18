@@ -78,6 +78,27 @@ def load_self_dev_config(root_dir: Path | None = None) -> dict[str, Any]:
                 cfg.update(raw)
         except Exception:
             pass
+    # Also honour writable_folders saved by the Web UI in config.json (unless isolated via env override)
+    if not os.environ.get("CHAT_CONTEXT_SELF_DEV_CONFIG"):
+        base = Path(root_dir) if root_dir else ROOT_DIR
+        main_cfg_path = base / "config.json"
+        if main_cfg_path.is_file():
+            try:
+                main_raw = json.loads(main_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(main_raw, dict) and isinstance(main_raw.get("writable_folders"), list):
+                    seen: set[str] = set()
+                    merged_w: list[str] = []
+                    for item in list(main_raw["writable_folders"]) + list(cfg.get("writable_folders") or []):
+                        s = str(item).strip()
+                        if not s:
+                            continue
+                        k = os.path.normcase(os.path.normpath(s))
+                        if k not in seen:
+                            seen.add(k)
+                            merged_w.append(s)
+                    cfg["writable_folders"] = merged_w
+            except Exception:
+                pass
     if os.environ.get("CHAT_CONTEXT_ALLOW_LOCAL_WRITE") == "1":
         cfg["allow_local_write"] = True
     if os.environ.get("CHAT_CONTEXT_ALLOW_SELF_RESTART") == "1":
