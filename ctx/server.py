@@ -4204,6 +4204,7 @@ def _search(
     meta_rows = []
 
     if mode == "exact":
+        diagnostics["engine"] = "fts5_exact"
         cand_ids = list(fts_dict.keys())
         if allowed_set is not None:
             cand_ids = [cid for cid in cand_ids if cid in allowed_set]
@@ -4215,6 +4216,7 @@ def _search(
             qv = embed_query(clean_q)
         except Exception as exc:
             degraded = "lexical_only"
+            diagnostics["engine"] = "lexical_only"
             diagnostics["embed_error"] = str(exc)
 
         chunk_ids, mat, abtt_mean, scales_f32 = (np.zeros(0, dtype=np.int64), None, None, None)
@@ -4228,11 +4230,15 @@ def _search(
                 and getattr(pdx_idx, "active_count", 0) > 0
             ):
                 use_pdx_core = True
+                diagnostics["engine"] = "pdx_core"
             else:
                 chunk_ids, mat, abtt_mean, scales_f32 = _get_chunk_index(con, return_abtt=True, return_scales=True)
                 if mat is None or len(chunk_ids) == 0:
                     degraded = "lexical_only"
+                    diagnostics["engine"] = "lexical_only"
                     diagnostics["embed_matrix_empty"] = True
+                else:
+                    diagnostics["engine"] = "int8_vector"
 
         if degraded == "lexical_only":
             # Graceful lexical fallback when embedder fails or chunk embeddings are empty
