@@ -760,6 +760,160 @@ def patch_local_file(
     }
 
 
+def patch_local_files_batch(
+    patches: list[dict[str, Any]],
+    *,
+    reason: str = "",
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """All-or-nothing multi-file atomic batch edit.
+
+    Phase 1 validates every target path, writable/forbidden guard, SHA-256 guard,
+    hunk uniqueness/non-overlap, and in-memory syntax check BEFORE touching disk.
+    Phase 2 checkpoints enclosing git repos, writes backups, atomically writes all
+    modified files, and rolls back every already-written file if any write or
+    post-write syntax check fails.
+    """
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    cfg = load_self_dev_config(repo)
+    if not cfg.get("allow_local_write"):
+        return {
+            "ok": False,
+            "error": "Local file edits are disabled. Tick 'Allow MCP File Edits' in the Chat Context Control Panel first.",
+        }
+    if not isinstance(patches, list) or not patches:
+        return {"ok": False, "error": "patches must be a non-empty list of objects"}
+
+    staged: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+
+    # Phase 1: full in-memory validation for every file
+    for p_idx, item in enumerate(patches):
+        if not isinstance(item, dict):
+            return {"ok": False, "error": f"patches[{p_idx}] must be an object"}
+        raw_path = str(item.get("path") or "").strip()
+        target, matched_root, err = _resolve_writable_file(raw_path, cfg, repo)
+        if err or target is None or matched_root is None:
+            return {"ok": False, "error": f"patches[{p_idx}] ({raw_path}): {err or 'Path rejected'}", "failed_path": raw_path}
+        norm_t = os.path.normcase(str(target))
+        if norm_t in seen_targets:
+            return {"ok": False, "error": f"Duplicate target path in batch: {target}", "failed_path": str(target)}
+        seen_targets.add(norm_t)
+        if not target.is_file():
+            return {"ok": False, "error": f"File not found: {target}", "failed_path": str(target)}
+
+        original = target.read_text(encoding="utf-8")
+        old_hash = _sha256_text(original)
+        exp_sha = str(item.get("expected_sha256") or "").strip()
+        if exp_sha and exp_sha != old_hash:
+            return {
+                "ok": False,
+                "error": f"expected_sha256 mismatch for {target}",
+                "failed_path": str(target),
+                "current_sha256": old_hash,
+            }
+
+        edits_list = item.get("edits")
+        old_text = str(item.get("old_text") or "")
+        new_text = str(item.get("new_text") or "")
+        start_line = int(item.get("start_line") or 0)
+        end_line = int(item.get("end_line") or 0)
+
+        if edits_list is not None:
+            if old_text or start_line > 0 or end_line > 0:
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): do not combine edits with old_text or start_line/end_line", "failed_path": str(target)}
+            updated_opt, edit_err = _apply_multi_hunk_edits(original, edits_list)
+            if edit_err or updated_opt is None:
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): {edit_err}", "failed_path": str(target)}
+            updated = updated_opt
+        elif old_text:
+            cnt = original.count(old_text)
+            if cnt == 0:
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text not found", "failed_path": str(target)}
+            if cnt > 1:
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): old_text matched {cnt} times", "failed_path": str(target)}
+            updated = original.replace(old_text, new_text, 1)
+        elif start_line > 0 and end_line >= start_line:
+            lines = original.splitlines(keepends=True)
+            if end_line > len(lines):
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): end_line {end_line} exceeds file length {len(lines)}", "failed_path": str(target)}
+            replacement = new_text
+            if replacement and not replacement.endswith("\n") and lines[end_line - 1].endswith("\n"):
+                replacement += "\n"
+            updated = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:])
+        else:
+            return {"ok": False, "error": f"patches[{p_idx}] ({target}): provide edits, old_text, or start_line+end_line", "failed_path": str(target)}
+
+        pre_ok, pre_err = _validate_syntax_text(target, updated)
+        if not pre_ok:
+            return {
+                "ok": False,
+                "rolled_back": False,
+                "error": f"patches[{p_idx}] ({target}): syntax validation failed before write: {pre_err}",
+                "failed_path": str(target),
+            }
+
+        staged.append({
+            "target": target,
+            "matched_root": matched_root,
+            "original": original,
+            "updated": updated,
+            "old_hash": old_hash,
+            "new_hash": _sha256_text(updated),
+        })
+
+    # Phase 2: checkpoints (once per unique git root) + backups + atomic writes with rollback
+    checkpoints: dict[str, dict[str, Any]] = {}
+    if cfg.get("auto_git_checkpoint", True):
+        for entry in staged:
+            git_root = _find_enclosing_git_repo(entry["target"].parent) or entry["matched_root"]
+            gk = os.path.normcase(str(git_root))
+            if gk not in checkpoints:
+                msg = f"chore(checkpoint): pre-MCP batch edit ({len(staged)} file(s))" + (f" ({reason.strip()[:60]})" if reason.strip() else "")
+                checkpoints[gk] = git_checkpoint(git_root, msg)
+
+    backup_dir = repo / "data" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    written: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
+
+    try:
+        for entry in staged:
+            target = entry["target"]
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+            backup_path = backup_dir / f"{ts}_{entry['old_hash'][:8]}_{target.name}.bak"
+            _atomic_write_text(backup_path, entry["original"])
+            _atomic_write_text(target, entry["updated"])
+            written.append(entry)
+            syn_ok, syn_err = _validate_syntax(target)
+            if not syn_ok:
+                raise ValueError(f"Post-write syntax validation failed for {target}: {syn_err}")
+            results.append({
+                "path": str(target),
+                "old_sha256": entry["old_hash"],
+                "new_sha256": entry["new_hash"],
+                "backup_path": str(backup_path),
+            })
+    except Exception as exc:
+        for entry in reversed(written):
+            try:
+                _atomic_write_text(entry["target"], entry["original"])
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "rolled_back": True,
+            "error": f"Batch edit failed — rolled back {len(written)} written file(s): {exc}",
+        }
+
+    return {
+        "ok": True,
+        "count": len(results),
+        "files": results,
+        "checkpoints": list(checkpoints.values()),
+    }
+
+
 def run_local_tests(
     *,
     pattern: str = "test_*.py",
