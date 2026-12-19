@@ -660,8 +660,26 @@ def _ensure_git_repo(repo_dir: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _prune_checkpoint_refs(repo: Path, keep: int = 50) -> None:
+    """Keep only the newest `keep` refs under refs/chat-context/checkpoints/."""
+    r = _run_git(
+        repo,
+        [
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname)",
+            "refs/chat-context/checkpoints",
+        ],
+    )
+    if r.returncode != 0:
+        return
+    refs = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    for stale_ref in refs[max(1, int(keep)):]:
+        _run_git(repo, ["update-ref", "-d", stale_ref])
+
+
 def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str, Any]:
-    """Commit any uncommitted changes as a safety checkpoint and return the commit hash."""
+    """Snapshot uncommitted changes to refs/chat-context/checkpoints/ without committing on HEAD."""
     base = Path(repo_dir or ROOT_DIR).resolve()
     repo = _find_enclosing_git_repo(base) or base
     ok, err = _ensure_git_repo(repo)
@@ -672,46 +690,112 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
     if st.returncode != 0:
         return {"ok": False, "error": (st.stderr or st.stdout or "git status failed").strip()}
 
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    ts_utc = datetime.now(timezone.utc)
+    ts = ts_utc.strftime("%Y-%m-%d %H:%M:%SZ")
     msg = (message or "").strip() or f"chore(checkpoint): pre-MCP snapshot {ts}"
 
+    head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    head_hash = head.stdout.strip() if head.returncode == 0 else ""
+
     if not st.stdout.strip():
-        head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
-        commit_hash = head.stdout.strip() if head.returncode == 0 else ""
         return {
             "ok": True,
             "committed": False,
+            "checkpointed": False,
             "clean": True,
-            "commit_hash": commit_hash,
+            "commit_hash": head_hash,
             "message": "Working tree already clean",
         }
 
-    add_r = _run_git(repo, ["add", "-A"])
-    if add_r.returncode != 0:
-        return {"ok": False, "error": (add_r.stderr or add_r.stdout or "git add failed").strip()}
+    # Build a temporary index snapshot so HEAD and the active branch index stay untouched.
+    tmp_index = Path(tempfile.gettempdir()) / f"ctx_ckpt_idx_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    env = dict(os.environ)
+    env["GIT_INDEX_FILE"] = str(tmp_index)
+    try:
+        head_full = _run_git(repo, ["rev-parse", "--verify", "HEAD"])
+        if head_full.returncode == 0 and head_full.stdout.strip():
+            subprocess.run(
+                ["git", "read-tree", head_full.stdout.strip()],
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+        add_r = subprocess.run(
+            ["git", "add", "-A"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        if add_r.returncode != 0:
+            return {"ok": False, "error": (add_r.stderr or add_r.stdout or "git add failed").strip()}
 
-    com_r = _run_git(repo, ["commit", "-m", msg])
-    if com_r.returncode != 0:
-        # Could be clean after .gitignore
-        if "nothing to commit" in (com_r.stdout + com_r.stderr).lower():
-            head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
-            return {"ok": True, "committed": False, "clean": True, "commit_hash": head.stdout.strip()}
-        return {"ok": False, "error": (com_r.stderr or com_r.stdout or "git commit failed").strip()}
+        tree_r = subprocess.run(
+            ["git", "write-tree"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        if tree_r.returncode != 0 or not tree_r.stdout.strip():
+            return {"ok": False, "error": (tree_r.stderr or tree_r.stdout or "git write-tree failed").strip()}
+        tree_oid = tree_r.stdout.strip()
 
-    head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
-    commit_hash = head.stdout.strip() if head.returncode == 0 else ""
+        commit_args = ["git", "commit-tree", tree_oid, "-m", msg]
+        if head_full.returncode == 0 and head_full.stdout.strip():
+            commit_args.extend(["-p", head_full.stdout.strip()])
+        ct_r = subprocess.run(
+            commit_args,
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        if ct_r.returncode != 0 or not ct_r.stdout.strip():
+            return {"ok": False, "error": (ct_r.stderr or ct_r.stdout or "git commit-tree failed").strip()}
+        snap_oid = ct_r.stdout.strip()
+    finally:
+        try:
+            tmp_index.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    ref_name = f"refs/chat-context/checkpoints/{ts_utc.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    upd_r = _run_git(repo, ["update-ref", ref_name, snap_oid])
+    if upd_r.returncode != 0:
+        return {"ok": False, "error": (upd_r.stderr or upd_r.stdout or "git update-ref failed").strip()}
+    _prune_checkpoint_refs(repo, keep=50)
+
+    short_snap = snap_oid[:7]
     try:
         save_self_dev_config(
-            {"last_checkpoint_hash": commit_hash, "last_checkpoint_at": ts},
+            {
+                "last_checkpoint_hash": short_snap,
+                "last_checkpoint_ref": ref_name,
+                "last_checkpoint_at": ts,
+            },
             root_dir=repo,
         )
     except Exception:
         pass
     return {
         "ok": True,
-        "committed": True,
+        "committed": False,
+        "checkpointed": True,
         "clean": False,
-        "commit_hash": commit_hash,
+        "commit_hash": short_snap,
+        "checkpoint_oid": snap_oid,
+        "checkpoint_ref": ref_name,
+        "head_hash": head_hash,
         "message": msg,
     }
 
