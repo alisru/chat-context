@@ -261,6 +261,27 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
         self.assertNotIn("error", sk)
         self.assertIsInstance(sk, dict)
 
+        # grep_files supports max_per_file, files_only, and compact grouping
+        g_files = mcp_server._call_tool(
+            "canvases",
+            {"mode": "grep_files", "path": str(proj), "query": "return", "files_only": True},
+        )
+        self.assertEqual(g_files["count"], 1)
+        self.assertEqual(g_files["files"], [str(mod)])
+
+        g_cap = mcp_server._call_tool(
+            "canvases",
+            {"mode": "grep_files", "path": str(proj), "query": "return", "max_per_file": 1, "compact": True},
+        )
+        self.assertEqual(g_cap["count"], 1)
+        self.assertIn(str(mod), g_cap.get("grouped", {}))
+
+        # list_files compact trims repeated root field while preserving default compatibility
+        l_comp = mcp_server._call_tool("canvases", {"mode": "list_files", "path": str(proj), "compact": True})
+        self.assertTrue(l_comp["files"])
+        self.assertNotIn("root", l_comp["files"][0])
+        self.assertNotIn("allowed_folders", l_comp)
+
 
 if __name__ == "__main__":
     unittest.main()

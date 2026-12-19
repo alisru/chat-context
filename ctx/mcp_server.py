@@ -1452,6 +1452,9 @@ CORE_TOOLS = [
                 "limit": {"type": "integer", "default": 25},
                 "path": {"type": "string", "description": "File or folder path for list_files/read_file (inside allowed_folders)"},
                 "glob": {"type": "string", "default": "*", "description": "Optional filename glob for list_files"},
+                "max_per_file": {"type": "integer", "default": 0, "description": "Optional per-file match cap for grep_files (0 = unlimited)"},
+                "files_only": {"type": "boolean", "default": False, "description": "Return unique matching file paths only for grep_files"},
+                "compact": {"type": "boolean", "default": False, "description": "Trim repeated allowed_folders/root fields from list_files/grep_files responses"},
                 "zoom": {"type": "string", "enum": ["line", "word", "sentence", "block"], "default": "line", "description": "Match context zoom window for mode='grep_files'"},
                 "context": {"type": "integer", "description": "Optional window radius for mode='grep_files' (defaults: 0 line, 1 sentence, 10 word, 2 block)"},
                 "zip_entry": {"type": "string", "default": "", "description": "Optional entry path inside a .zip archive for read_file"},
@@ -3377,6 +3380,20 @@ def _call_tool(name: str, args: dict):
                             })
             total_files = len(files_out)
             paged_files = files_out[offset_n : offset_n + lim]
+            if bool(args.get("compact", False)):
+                paged_files = [{k: v for k, v in f.items() if k != "root"} for f in paged_files]
+                resp_list = {
+                    "dirs": [{"name": d["name"], "path": d["path"]} for d in dirs_out[:200]],
+                    "dir_count": len(dirs_out),
+                    "total_files": total_files,
+                    "offset": offset_n,
+                    "count": len(paged_files),
+                    "has_more": (offset_n + lim) < total_files,
+                    "files": paged_files,
+                }
+                if not req_path:
+                    resp_list["allowed_folders"] = [str(r) for r in roots]
+                return resp_list
             return {
                 "allowed_folders": [str(r) for r in roots],
                 "dirs": dirs_out[:200],
@@ -3398,6 +3415,9 @@ def _call_tool(name: str, args: dict):
             req_path = str(args.get("path") or "").strip()
             glob_pat = str(args.get("glob") or "*").strip() or "*"
             lim = min(200, max(1, int(args.get("limit") or 50)))
+            max_per_file = max(0, int(args.get("max_per_file") or 0))
+            files_only = bool(args.get("files_only", False))
+            compact_grep = bool(args.get("compact", False))
             zoom_mode = str(args.get("zoom") or "line").strip().lower()
             if zoom_mode not in ("line", "word", "sentence", "block"):
                 zoom_mode = "line"
@@ -3442,12 +3462,17 @@ def _call_tool(name: str, args: dict):
             except re.error:
                 rx = re.compile(re.escape(pat), re.IGNORECASE)
             matches = []
+            matched_files: list[str] = []
+            seen_files: set[str] = set()
             files_scanned = 0
             text_exts = {".py", ".html", ".js", ".css", ".json", ".md", ".txt", ".bat", ".sh", ".yml", ".yaml", ".toml", ".sql"}
 
             def _scan_one(fp: Path):
                 nonlocal files_scanned
-                if len(matches) >= lim:
+                if files_only:
+                    if len(matched_files) >= lim:
+                        return
+                elif len(matches) >= lim:
                     return
                 if fp.suffix.lower() not in text_exts:
                     return
@@ -3457,7 +3482,17 @@ def _call_tool(name: str, args: dict):
                     if fp.stat().st_size > 2 * 1024 * 1024:
                         return
                     files_scanned += 1
-                    if not use_zoom_slicer:
+                    file_hits = 0
+                    if files_only:
+                        with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                            for line in fh:
+                                if rx.search(line):
+                                    fp_str = str(fp)
+                                    if fp_str not in seen_files:
+                                        seen_files.add(fp_str)
+                                        matched_files.append(fp_str)
+                                    return
+                    elif not use_zoom_slicer:
                         with fp.open("r", encoding="utf-8", errors="replace") as fh:
                             for ln, line in enumerate(fh, 1):
                                 if rx.search(line):
@@ -3466,7 +3501,10 @@ def _call_tool(name: str, args: dict):
                                         "line_num": ln,
                                         "snippet": line.rstrip("\r\n")[:240],
                                     })
+                                    file_hits += 1
                                     if len(matches) >= lim:
+                                        return
+                                    if max_per_file and file_hits >= max_per_file:
                                         return
                     else:
                         content = fp.read_text(encoding="utf-8", errors="replace")
@@ -3488,7 +3526,10 @@ def _call_tool(name: str, args: dict):
                                     "zoom": sliced["zoom"],
                                     "span_size": sliced["span_size"],
                                 })
+                                file_hits += 1
                                 if len(matches) >= lim:
+                                    return
+                                if max_per_file and file_hits >= max_per_file:
                                     return
                             pos += len(line)
                 except OSError:
@@ -3504,10 +3545,17 @@ def _call_tool(name: str, args: dict):
                             if fn.startswith("."):
                                 continue
                             _scan_one(Path(dirpath) / fn)
-                            if len(matches) >= lim:
+                            if (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
                                 break
-                        if len(matches) >= lim:
+                        if (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
                             break
+            if files_only:
+                return {"query": pat, "files_scanned": files_scanned, "count": len(matched_files), "files": matched_files}
+            if compact_grep:
+                grouped: dict[str, list[dict]] = {}
+                for m_item in matches:
+                    grouped.setdefault(m_item["path"], []).append({k: v for k, v in m_item.items() if k != "path"})
+                return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "grouped": grouped}
             return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "matches": matches}
 
         if name == "read_file":
