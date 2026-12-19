@@ -58,7 +58,7 @@ def load_config() -> Dict[str, Any]:
     with _CONFIG_LOCK:
         if CONFIG_PATH.exists():
             try:
-                user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
                 if isinstance(user_cfg, dict):
                     for k, v in user_cfg.items():
                         if k in cfg and isinstance(cfg[k], dict):

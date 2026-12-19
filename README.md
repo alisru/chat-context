@@ -1,3 +1,4 @@
+<!-- mcp-name: io.github.alisru/chat-context -->
 # Chat Context `v2.11.6`
 
 > *Developed by and for people with short-term memory loss — and that includes AI.*
@@ -81,7 +82,7 @@ For web-based AI clients that require a remote HTTPS MCP endpoint (such as Gemin
 | `idea_and_lineage` | `radar`, `stalled`, `unfinished`, `concept_evolution` | Surface open loops, stalled threads, unbuilt ideas, and concept evolution. |
 | `graph_context` | — | 1–2 hop knowledge-graph traversal from a chat, canvas, file path, or concept. |
 
-Run `python -m ctx.mcp_server --full` to expose all 56 flat tools instead of the default 12-tool compact core.
+Run `python -m ctx.mcp_server --full` to expose all 64 flat tools instead of the default 13-tool compact core.
 
 ## Documentation
 

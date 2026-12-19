@@ -947,23 +947,29 @@ class ClipboardPackager:
 
     def _table_exists(self, table_name: str) -> bool:
         try:
-            cur = self._cursor()
-            row = cur.execute(
-                "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
-                (table_name,),
-            ).fetchone()
-            return row is not None
-        except sqlite3.Error:
-            return False
+            from .db import table_exists_any
+            return table_exists_any(self.conn, table_name)
+        except Exception:
+            try:
+                cur = self._cursor()
+                row = cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+                    (table_name,),
+                ).fetchone()
+                return row is not None
+            except sqlite3.Error:
+                return False
 
     def _table_columns(self, table_name: str) -> set[str]:
-        if not self._table_exists(table_name):
-            return set()
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
             return set()
         try:
+            from .db import find_table_schema
+            schema = find_table_schema(self.conn, table_name)
+            if not schema:
+                return set()
             cur = self._cursor()
-            rows = cur.execute(f"PRAGMA table_info({table_name})").fetchall()
+            rows = cur.execute(f'PRAGMA "{schema}".table_info({table_name})').fetchall()
             return {str(row["name"]).lower() for row in rows}
         except sqlite3.Error:
             return set()
@@ -1396,6 +1402,7 @@ class ClipboardPackager:
             blob_checks: list[str] = []
             if has_chunk_text:
                 blob_checks.append("typeof(c.text) = 'blob'")
+                blob_checks.append("COALESCE(c.text, '') = ''")
             or_parts = list(term_checks) + blob_checks
             if or_parts:
                 where_clauses.append(f"({' OR '.join(or_parts)})")

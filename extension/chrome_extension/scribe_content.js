@@ -154,12 +154,23 @@
       }
     }
     const ac = (root.getAttribute('autocomplete') || '').toLowerCase();
-    if (ac.includes('password') || ac.includes('cc-') || ac.includes('current-password')) {
+    if (
+      ac.includes('password') ||
+      ac.includes('cc-') ||
+      ac.includes('current-password') ||
+      ac.includes('new-password') ||
+      ac.includes('one-time-code')
+    ) {
       sensitiveElements.add(root);
       return true;
     }
-    const name = (root.getAttribute('name') || root.id || '').toLowerCase();
-    if (name.includes('pass') || name.includes('pin') || name.includes('cvv') || name.includes('card')) {
+    const name = (
+      (root.getAttribute('name') || '') + ' ' +
+      (root.id || '') + ' ' +
+      (root.getAttribute('aria-label') || '') + ' ' +
+      (root.getAttribute('placeholder') || '')
+    ).toLowerCase();
+    if (/\b(pass|password|passwd|pin|cvv|cvc|card|otp|2fa|totp|mfa|recovery|seed|mnemonic|api[-_ ]?key|secret|auth[-_ ]?token)\b/.test(name)) {
       sensitiveElements.add(root);
       return true;
     }

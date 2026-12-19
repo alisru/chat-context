@@ -216,13 +216,13 @@ def _extract_candidates(text_list, min_len=3):
     return counts
 
 
-def agglomerative_cluster(dist_matrix, threshold=0.68):
+def agglomerative_cluster(dist_matrix, threshold=0.68, copy: bool = True):
     """Vectorized numpy agglomerative clustering with average linkage via Lance-Williams update."""
     n = len(dist_matrix)
     if n <= 1:
         return [[i] for i in range(n)]
     clusters = {i: [i] for i in range(n)}
-    d = np.array(dist_matrix, dtype=np.float32, copy=True)
+    d = np.array(dist_matrix, dtype=np.float32, copy=copy)
     np.fill_diagonal(d, np.inf)
     sizes = np.ones(n, dtype=np.float32)
     alive = np.ones(n, dtype=bool)
@@ -328,12 +328,16 @@ def recluster(con, threshold=0.68):
     centered_norms = np.linalg.norm(centered, axis=1, keepdims=True)
     norm_centered = centered / np.clip(centered_norms, 1e-9, None)
 
-    # Cosine distance on centered embeddings
-    dist_matrix = np.clip(1.0 - (norm_centered @ norm_centered.T), 0.0, 2.0)
+    # Cosine distance on centered embeddings (in-place to avoid 3x (N,N) float32 allocations)
+    dist_matrix = (norm_centered @ norm_centered.T).astype(np.float32, copy=False)
+    np.subtract(1.0, dist_matrix, out=dist_matrix)
+    np.clip(dist_matrix, 0.0, 2.0, out=dist_matrix)
     np.fill_diagonal(dist_matrix, 0.0)
 
     # Cluster unassigned chats
-    clusters_raw = agglomerative_cluster(dist_matrix, threshold=threshold)
+    clusters_raw = agglomerative_cluster(dist_matrix, threshold=threshold, copy=False)
+    del dist_matrix
+    gc.collect()
     cluster_members = [[ids[idx] for idx in c] for c in clusters_raw]
 
     from .text_hygiene import clean_display_snippet, noise_score, sanitize_title
@@ -353,11 +357,15 @@ def recluster(con, threshold=0.68):
             ct = sanitize_title(str(r["title"] or ""))
             if ct:
                 lst.append(ct)
+    from .storage_codec import decompress_text, reconstruct_chunks
     chunks_by_chat: dict[str, list[str]] = {}
-    for r in con.execute("SELECT chat_id, text FROM chunks WHERE idx < 4 ORDER BY chat_id, idx"):
+    c_rows = con.execute("SELECT id, chat_id, text FROM chunks WHERE idx < 4 ORDER BY chat_id, idx").fetchall()
+    empty_cids = [int(r["id"]) for r in c_rows if not decompress_text(r["text"])]
+    recon_map = reconstruct_chunks(con, empty_cids) if empty_cids else {}
+    for r in c_rows:
         cid = str(r["chat_id"])
-        t_raw = str(r["text"] or "")
-        if noise_score(t_raw) < 0.55:
+        t_raw = decompress_text(r["text"]) or recon_map.get(int(r["id"]), "")
+        if t_raw and noise_score(t_raw) < 0.55:
             lst = chunks_by_chat.setdefault(cid, [])
             if len(lst) < 4:
                 lst.append(t_raw)
@@ -485,10 +493,14 @@ def _label_tree_nodes(con, tree, ids, mat):
 
     chunks_by_chat: dict[str, list[str]] = {}
     try:
-        for r in con.execute("SELECT chat_id, text FROM chunks WHERE idx < 4 ORDER BY chat_id, idx").fetchall():
+        from .storage_codec import decompress_text, reconstruct_chunks
+        t_c_rows = con.execute("SELECT id, chat_id, text FROM chunks WHERE idx < 4 ORDER BY chat_id, idx").fetchall()
+        empty_t_cids = [int(r["id"]) for r in t_c_rows if not decompress_text(r["text"])]
+        t_recon = reconstruct_chunks(con, empty_t_cids) if empty_t_cids else {}
+        for r in t_c_rows:
             cid = str(r["chat_id"])
-            t_raw = str(r["text"] or "")
-            if noise_score(t_raw) < 0.55:
+            t_raw = decompress_text(r["text"]) or t_recon.get(int(r["id"]), "")
+            if t_raw and noise_score(t_raw) < 0.55:
                 lst = chunks_by_chat.setdefault(cid, [])
                 if len(lst) < 4:
                     lst.append(t_raw)

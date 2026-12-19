@@ -36,7 +36,7 @@ def _flush_touches_unlocked(path: Path, force: bool = False) -> None:
     last = _LAST_FLUSH_TS.get(pkey, 0.0)
     if not force and (now_mono - last) < _TOUCH_FLUSH_INTERVAL_S:
         return
-    keys = _load_keys_unlocked(path)
+    keys = _load_keys_unlocked(path, strict=True)
     changed = False
     for k in keys:
         kid = str(k.get("id") or "")
@@ -97,7 +97,7 @@ def _store_path(store_path: Optional[Path] = None) -> Path:
     return Path(store_path) if store_path is not None else SHARE_KEYS_PATH
 
 
-def _load_keys_unlocked(path: Path) -> list[dict[str, Any]]:
+def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
@@ -106,7 +106,11 @@ def _load_keys_unlocked(path: Path) -> list[dict[str, Any]]:
             return [k for k in raw["keys"] if isinstance(k, dict)]
         if isinstance(raw, list):
             return [k for k in raw if isinstance(k, dict)]
-    except Exception:
+        if strict:
+            raise ValueError(f"Unexpected share_keys.json format in {path}")
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Refusing to overwrite unreadable share_keys store {path}: {exc}") from exc
         return []
     return []
 
@@ -199,7 +203,8 @@ def create_share_key(
         "use_count": 0,
     }
     with _LOCK:
-        keys = _load_keys_unlocked(path)
+        _flush_touches_unlocked(path, force=True)
+        keys = _load_keys_unlocked(path, strict=True)
         keys.insert(0, rec)
         _save_keys_unlocked(path, keys)
     return dict(rec)
@@ -271,12 +276,16 @@ def revoke_share_key(key_id: str, store_path: Optional[Path] = None) -> bool:
     if not kid:
         return False
     path = _store_path(store_path)
+    pkey = str(path)
     with _LOCK:
-        keys = _load_keys_unlocked(path)
+        _flush_touches_unlocked(path, force=True)
+        keys = _load_keys_unlocked(path, strict=True)
         for k in keys:
             if k.get("id") == kid:
                 k["revoked"] = True
                 _save_keys_unlocked(path, keys)
+                if pkey in _PENDING_TOUCHES:
+                    _PENDING_TOUCHES[pkey].pop(kid, None)
                 return True
     return False
 
@@ -286,10 +295,13 @@ def delete_share_key(key_id: str, store_path: Optional[Path] = None) -> bool:
     if not kid:
         return False
     path = _store_path(store_path)
+    pkey = str(path)
     with _LOCK:
-        keys = _load_keys_unlocked(path)
+        keys = _load_keys_unlocked(path, strict=True)
         new_keys = [k for k in keys if k.get("id") != kid]
         if len(new_keys) == len(keys):
             return False
         _save_keys_unlocked(path, new_keys)
+        if pkey in _PENDING_TOUCHES:
+            _PENDING_TOUCHES[pkey].pop(kid, None)
         return True

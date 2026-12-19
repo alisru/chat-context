@@ -67,7 +67,7 @@ def resolve_canvases_dir(canvases_dir: str | Path | None = None, workspace_root:
         cfg_file = repo_root / "config.json"
         if cfg_file.is_file():
             try:
-                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
                 if isinstance(cfg, dict) and isinstance(cfg.get("canvases_dir"), str):
                     raw = cfg["canvases_dir"].strip()
             except (OSError, json.JSONDecodeError):

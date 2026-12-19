@@ -727,17 +727,56 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 (cid, "local-canvas", chat_title or f"Imported Canvases ({ws})", now_iso, now_iso, 0, 0.0, chat_url or "", ws),
             )
 
+    import os as _os
+
     imported = skipped = failed = 0
     imported_by_chat = {}
     allowed_exts = {".md", ".txt", ".html", ".htm"}
+    skip_dirs = {
+        ".git", ".venv", "venv", "node_modules", "__pycache__",
+        "dev_archive", "dist", "build", "canvases - copy",
+        "_recovered_brain_files", "_ai files and chat logs",
+    }
+    in_chat_context_root = root.name.lower() == "chat_context" or any(p.name.lower() == "chat_context" for p in root.parents)
 
-    for f in sorted(root.rglob("*")):
-        if not f.is_file() or f.name.startswith(".") or f.name.endswith(".meta.json"):
-            continue
-        if f.suffix.lower() not in allowed_exts:
+    candidate_files: list[Path] = []
+    for dirpath, dirnames, filenames in _os.walk(root):
+        dp = Path(dirpath)
+        pruned = []
+        for d in sorted(dirnames):
+            dl = d.lower()
+            if dl in skip_dirs or dl.startswith("."):
+                continue
+            if dl == "chat_context" and not in_chat_context_root:
+                continue
+            if dl == "_vft md" and dp.name.lower() == "site":
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.endswith(".meta.json"):
+                continue
+            fp = dp / fn
+            if fp.suffix.lower() in allowed_exts:
+                candidate_files.append(fp)
+
+    existing_paths: set[str] = set()
+    try:
+        for (fp_ex,) in con.execute("SELECT file_path FROM canvases WHERE file_path IS NOT NULL AND file_path != ''").fetchall():
+            if fp_ex:
+                existing_paths.add(str(fp_ex).lower())
+    except sqlite3.Error:
+        existing_paths = set()
+
+    for f in candidate_files:
+        if not f.is_file():
             continue
         try:
             if not f.resolve().is_relative_to(root):
+                skipped += 1
+                continue
+            # Skip files already indexed under any chat_id (prevents re-scanning real chat canvases as local files)
+            if str(f).lower() in existing_paths:
                 skipped += 1
                 continue
             raw = f.read_text(encoding="utf-8", errors="replace").strip()
@@ -804,6 +843,7 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 (c_id, chat_id, title, db_content, c_type, str(f), ws, now_iso),
             )
             imported += 1
+            existing_paths.add(str(f).lower())
             imported_by_chat.setdefault(chat_id, []).append(
                 {"id": c_id, "title": title, "content": content, "created_at": now_iso}
             )
@@ -1074,10 +1114,10 @@ def import_chatgpt_export(path_or_data, con=None, workspace: str = "default") ->
                     )
                     if not cand:
                         return {"ok": False, "error": "No conversations.json found inside ZIP", "conversations": 0, "imported": 0, "failed": 0}
-                    data = json.loads(z.read(cand).decode("utf-8", errors="replace"))
+                    data = json.loads(_read_zip_member_capped(z, cand).decode("utf-8", errors="replace"))
             else:
                 data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
             return {"ok": False, "error": str(exc), "conversations": 0, "imported": 0, "failed": 0}
 
     if not isinstance(data, list):
@@ -1186,8 +1226,13 @@ def import_takeout_zip(zip_path, con=None, semantic_split: bool = True) -> dict:
             ]
             if not target_names:
                 return {"ok": False, "error": "No MyActivity.html or MyActivity.json found in Takeout ZIP", "imported": 0, "skipped": 0}
+            max_total_bytes = 300 * 1024 * 1024
+            total_uncompressed = 0
             with tempfile.TemporaryDirectory(prefix="ctx_takeout_") as td:
                 for member in target_names:
+                    info = z.getinfo(member)
+                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        return {"ok": False, "error": f"Blocked symlink entry in Takeout ZIP: {member}", "imported": 0, "skipped": 0}
                     matched_members.append(member)
                     norm_member = member.replace("\\", "/")
                     safe_base = Path(norm_member).name
@@ -1195,14 +1240,19 @@ def import_takeout_zip(zip_path, con=None, semantic_split: bool = True) -> dict:
                         continue
                     ext = Path(safe_base).suffix.lower()
                     out_p = Path(td) / safe_base
-                    out_p.write_bytes(_read_zip_member_capped(z, member))
+                    remaining = max(0, max_total_bytes - total_uncompressed)
+                    if remaining <= 0:
+                        return {"ok": False, "error": "Takeout ZIP exceeds total uncompressed limit (300 MB)", "imported": 0, "skipped": 0}
+                    data = _read_zip_member_capped(z, member, max_bytes=min(150 * 1024 * 1024, remaining))
+                    total_uncompressed += len(data)
+                    out_p.write_bytes(data)
                     if ext == ".html":
                         r = import_takeout_html(out_p, con=con, semantic_split=semantic_split)
                     else:
                         r = import_takeout_json(out_p, con=con, semantic_split=semantic_split)
                     total_imported += int(r.get("imported", 0) or r.get("chats_imported", 0) or 0)
                     total_skipped += int(r.get("skipped", 0) or 0)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
         return {"ok": False, "error": str(exc), "imported": 0, "skipped": 0}
     finally:
         if own_con:
@@ -1246,6 +1296,9 @@ def _detect_and_import_single_file(
                     }
                 if "conversations.json" in lower_basenames:
                     member = lower_basenames["conversations.json"]
+                    c_info = z.getinfo(member)
+                    if ((c_info.external_attr >> 16) & 0o170000) == 0o120000:
+                        return {"file": p.name, "format": "zip_error", "ok": False, "imported": 0, "canvases": 0, "error": f"Blocked symlink entry: {member}"}
                     sample = json.loads(_read_zip_member_capped(z, member).decode("utf-8", errors="replace"))
                     first = sample[0] if isinstance(sample, list) and sample else {}
                     if isinstance(first, dict) and "mapping" in first:

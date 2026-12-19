@@ -184,8 +184,11 @@ function renderAll() {
   renderTimeline();
 }
 
-function renderTimeline() {
+let visibleLimit = 600;
+
+function renderTimeline(resetLimit = true) {
   if (!DATA) return;
+  if (resetLimit) visibleLimit = 600;
   const q = ($('#q').value || '').trim().toLowerCase();
   let items = (Array.isArray(DATA.events) ? DATA.events : []).filter(ev => {
     if (!ev) return false;
@@ -200,8 +203,9 @@ function renderTimeline() {
   });
 
   if (newestFirst) items = items.slice().reverse();
-  $('#shown-count').textContent = items.length > 600
-    ? `Showing 600 of ${items.length.toLocaleString()} milestones`
+  const shown = items.slice(0, visibleLimit);
+  $('#shown-count').textContent = items.length > shown.length
+    ? `Showing ${shown.length.toLocaleString()} of ${items.length.toLocaleString()} milestones`
     : `${items.length.toLocaleString()} milestones shown`;
 
   if (!items.length) {
@@ -209,8 +213,8 @@ function renderTimeline() {
     return;
   }
 
-  $('#timeline').innerHTML = items.slice(0, 600).map(ev => {
-    const ext = (ev.url && /^https?:\/\//i.test(ev.url)) ? `<a href="${esc(ev.url)}" target="_blank" rel="noreferrer">Original chat ↗</a>` : '';
+  const cardsHtml = shown.map(ev => {
+    const ext = (ev.url && /^https?:\/\//i.test(ev.url)) ? `<a href="${esc(ev.url)}" target="_blank" rel="noopener noreferrer">Original chat ↗</a>` : '';
     return `<div class="ev ${esc(ev.category)}">
       <div class="ev-head">
         <span class="ev-date">${esc(ev.date)}</span>
@@ -225,6 +229,18 @@ function renderTimeline() {
       </div>
     </div>`;
   }).join('');
+  const remaining = items.length - shown.length;
+  const moreHtml = remaining > 0
+    ? `<div style="text-align:center;margin:16px 0;"><button id="load-more-btn" style="padding:8px 16px;border-radius:8px;cursor:pointer;">Load more (${Math.min(600, remaining).toLocaleString()} of ${remaining.toLocaleString()} remaining)</button></div>`
+    : '';
+  $('#timeline').innerHTML = cardsHtml + moreHtml;
+  const moreBtn = $('#load-more-btn');
+  if (moreBtn) {
+    moreBtn.onclick = () => {
+      visibleLimit += 600;
+      renderTimeline(false);
+    };
+  }
 }
 
 $('#bars').onclick = (e) => {

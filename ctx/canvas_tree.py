@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from .db import decompress_text
@@ -346,16 +347,13 @@ def patch_canvas_node(
     now = _now_iso()
     doc_hash = _sha256(assembled)
 
-    # Persist updated canvas content to disk (if file_path exists) and SQLite (pointer preview if on disk)
-    from .db import make_canvas_db_content
+    # Persist updated canvas content to disk (if file_path is a safe text file) and SQLite (pointer preview if on disk)
+    from .db import _is_safe_canvas_disk_path, make_canvas_db_content
     fp_str = str(row["file_path"] or "").strip()
-    if fp_str:
+    if fp_str and str(row["type"] or "").lower() != "zip_bundle":
         try:
-            from .config import get_allowed_folders
-            from .db import CANVASES_DIR, ROOT
             fp_path = Path(fp_str).resolve()
-            safe_roots = [CANVASES_DIR.resolve(), ROOT.resolve(), *(p.resolve() for p in get_allowed_folders())]
-            if any(fp_path == r or fp_path.is_relative_to(r) for r in safe_roots) and fp_path.is_file():
+            if _is_safe_canvas_disk_path(fp_path) and fp_path.is_file():
                 fp_path.write_text(assembled, encoding="utf-8")
         except OSError:
             pass

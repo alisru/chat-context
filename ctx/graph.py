@@ -554,7 +554,12 @@ def record_co_retrieval(
     src = int(src_node_id)
     updated = 0
 
-    buf = _CO_RETRIEVAL_BUFFER.setdefault(src, deque(maxlen=_CO_RETRIEVAL_WINDOW))
+    buf = _CO_RETRIEVAL_BUFFER.get(src)
+    if buf is None:
+        if len(_CO_RETRIEVAL_BUFFER) >= 2048:
+            _CO_RETRIEVAL_BUFFER.pop(next(iter(_CO_RETRIEVAL_BUFFER)))
+        buf = deque(maxlen=_CO_RETRIEVAL_WINDOW)
+        _CO_RETRIEVAL_BUFFER[src] = buf
 
     for raw_dst in dst_node_ids:
         dst = int(raw_dst)

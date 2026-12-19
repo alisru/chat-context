@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.alisru/chat-context",
+  "description": "Local-first AI conversation memory, hybrid search, knowledge graph, skills library, and Living Canvases.",
+  "repository": {
+    "url": "https://github.com/alisru/chat-context",
+    "source": "github"
+  },
+  "version": "2.11.7",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "chat-context-mcp",
+      "version": "2.11.7",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

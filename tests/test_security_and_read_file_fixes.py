@@ -282,6 +282,80 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
         self.assertNotIn("root", l_comp["files"][0])
         self.assertNotIn("allowed_folders", l_comp)
 
+    def test_auth_host_session_rate_limit_public_headers_and_media_containment(self):
+        # 1. Invalid Host header on local request must be blocked (DNS rebinding guard)
+        r_host = self.client.get("/api/status", headers={"Host": "evil.example.com"})
+        self.assertEqual(r_host.status_code, 403)
+
+        # 2. Cross-site Origin on local state-changing request must be blocked (CSRF guard)
+        r_csrf = self.client.post(
+            "/api/config",
+            headers={"Origin": "https://evil.example.com"},
+            json={"test": 1},
+        )
+        self.assertEqual(r_csrf.status_code, 403)
+
+        # 3. /public must return hardened headers
+        r_pub = self.client.get("/public")
+        self.assertEqual(r_pub.status_code, 200)
+        self.assertEqual(r_pub.headers.get("referrer-policy"), "no-referrer")
+        self.assertEqual(r_pub.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(r_pub.headers.get("x-frame-options"), "DENY")
+        self.assertIn("frame-ancestors 'none'", r_pub.headers.get("content-security-policy", ""))
+
+        # 4. /api/auth/unlock issues opaque ctx_sess_ cookie (not raw API_TOKEN) and rate limits failures
+        with server._UNLOCK_FAIL_LOCK:
+            server._UNLOCK_FAILS.clear()
+        r_ok = self.client.post(
+            "/api/auth/unlock",
+            json={"token": server.API_TOKEN},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_ok.status_code, 303)
+        sess_cookie = r_ok.cookies.get("ctx_session", "")
+        self.assertTrue(sess_cookie.startswith("ctx_sess_"))
+        self.assertNotEqual(sess_cookie, server.API_TOKEN)
+        self.assertTrue(server._verify_session_token(sess_cookie))
+
+        for i in range(server._UNLOCK_MAX_FAILS):
+            rf = self.client.post("/api/auth/unlock", json={"token": f"wrong-{i}"})
+            self.assertEqual(rf.status_code, 401)
+        r_rl = self.client.post("/api/auth/unlock", json={"token": "wrong-extra"})
+        self.assertEqual(r_rl.status_code, 429)
+        with server._UNLOCK_FAIL_LOCK:
+            server._UNLOCK_FAILS.clear()
+
+        # 5. api_get_media_file blocks rel_path traversal outside _data_dir()
+        from ctx.media_store import ensure_media_schema
+        con = db.connect(self.db_path)
+        try:
+            ensure_media_schema(con)
+            con.execute(
+                "INSERT INTO media_assets(id, chat_id, source, rel_path, mime_type, ext, size_bytes, sha256, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("trav_1", "c1", "test", "../../outside_secret.txt", "text/plain", ".txt", 10, "deadbeef", "2026-12-19T00:00:00Z"),
+            )
+            con.commit()
+        finally:
+            con.close()
+        r_trav = self.client.get("/api/media/trav_1/file")
+        self.assertEqual(r_trav.status_code, 404)
+
+        # 6. resolve_canvas_content skips binary (.zip) and sensitive filenames
+        zp = self.root / "bundle.zip"
+        zp.write_bytes(b"PK\x03\x04binary")
+        self.assertEqual(db.resolve_canvas_content(str(zp), "manifest text"), "manifest text")
+        tok_f = self.root / "api_token.txt"
+        tok_f.write_text("TOP_SECRET", encoding="utf-8")
+        self.assertEqual(db.resolve_canvas_content(str(tok_f), "safe db text"), "safe db text")
+
+        # 7. share_keys delete removes pending buffered touches
+        sk_path = Path(os.environ["CHAT_CONTEXT_SHARE_KEYS_PATH"])
+        rec = share_keys.create_share_key(label="BufTest", scopes=["canvases"], store_path=sk_path)
+        self.assertIsNotNone(share_keys.verify_share_key(rec["token"], store_path=sk_path, touch=True))
+        self.assertTrue(share_keys.delete_share_key(rec["id"], store_path=sk_path))
+        self.assertNotIn(rec["id"], share_keys._PENDING_TOUCHES.get(str(sk_path), {}))
+
 
 if __name__ == "__main__":
     unittest.main()

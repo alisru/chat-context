@@ -179,7 +179,18 @@
   <!-- Group 3: MCP Tunnel + Copy MCP URL + Start/Stop Tunnel + MCP Safety (MCP Safety next to MCP) -->
   <div class="rt-group">
     <span class="rt-pill" id="rt-tunnel-pill">Tunnel: …</span>
-    <button class="rt-btn" id="rt-copy-mcp-btn" title="Copy live MCP endpoint URL">Copy MCP URL</button>
+    <div class="rt-dropdown-wrap">
+      <button class="rt-btn" id="rt-copy-mcp-btn" title="Copy live MCP endpoint URLs (with token)">Copy MCP URL ▾</button>
+      <div class="rt-dropdown" id="rt-copy-mcp-menu" style="min-width:220px;">
+        <button class="rt-btn" data-mcp-tier="" title="Full admin MCP (all tools + restarts)">⚡ Full Admin (/mcp)</button>
+        <button class="rt-btn" data-mcp-tier="chats" title="Chats, search, digests, and insights only">💬 Chats Only (/mcp/chats)</button>
+        <button class="rt-btn" data-mcp-tier="canvases" title="Chats + Canvases (no local files or Git)">📄 Canvases (/mcp/canvases)</button>
+        <button class="rt-btn" data-mcp-tier="files" title="Chats + Canvases + local files (no Git/restart)">📁 Files (/mcp/files)</button>
+        <button class="rt-btn" data-mcp-tier="git" title="Chats + Canvases + local files + Git">🔀 Git (/mcp/git)</button>
+        <div style="height:1px;background:#263042;margin:2px 0;"></div>
+        <button class="rt-btn" data-mcp-tier="readonly" title="Read-only MCP endpoint">🔒 Read-Only (/mcp/readonly)</button>
+      </div>
+    </div>
     <button class="rt-btn" id="rt-tunnel-toggle-btn" title="Start or Stop ngrok MCP Tunnel">Start Tunnel</button>
     <div class="rt-dropdown-wrap">
       <button class="rt-btn blue" id="rt-safety-btn" title="MCP Dev Safety &amp; Git Checkpoints">🛡️ MCP Safety ▾</button>
@@ -614,17 +625,60 @@ function renderDashboardMarkdownSafeHtml(md) {
   const formatInline = (s) => {
     const linkTokens = [];
     const sameTab = getDashPrefs().canvasExternalLinks === 'this_tab';
-    let out = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, href) => {
-      const idx = linkTokens.length;
-      const formattedLbl = formatInlineBasic(lbl);
-      const safeHref = /^https?:\/\//i.test(href) ? escapeDashboardHtml(href.replace(/&amp;/g, '&')) : '#';
-      linkTokens.push(
-        sameTab
-          ? `<a href="${safeHref}" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
-          : `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
-      );
-      return `\u0000LINK_${idx}\u0000`;
-    });
+    let out = '';
+    let pos = 0;
+    while (pos < s.length) {
+      const openIdx = s.indexOf('[', pos);
+      if (openIdx === -1) {
+        out += s.slice(pos);
+        break;
+      }
+      const closeBracket = s.indexOf('](', openIdx + 1);
+      if (closeBracket === -1) {
+        out += s.slice(pos);
+        break;
+      }
+      const lbl = s.slice(openIdx + 1, closeBracket);
+      if (lbl.includes('\n') || lbl.includes('[')) {
+        out += s.slice(pos, openIdx + 1);
+        pos = openIdx + 1;
+        continue;
+      }
+      const urlStart = closeBracket + 2;
+      if (!/^https?:\/\//i.test(s.slice(urlStart))) {
+        out += s.slice(pos, urlStart);
+        pos = urlStart;
+        continue;
+      }
+      let depth = 0;
+      let cursor = urlStart;
+      while (cursor < s.length) {
+        const ch = s[cursor];
+        if (/\s/.test(ch)) break;
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          if (depth === 0) break;
+          depth--;
+        }
+        cursor++;
+      }
+      if (cursor < s.length && s[cursor] === ')' && depth === 0) {
+        const href = s.slice(urlStart, cursor);
+        const idx = linkTokens.length;
+        const formattedLbl = formatInlineBasic(lbl);
+        const safeHref = /^https?:\/\//i.test(href) ? escapeDashboardHtml(href.replace(/&amp;/g, '&')) : '#';
+        linkTokens.push(
+          sameTab
+            ? `<a href="${safeHref}" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
+            : `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline;">${formattedLbl}</a>`
+        );
+        out += s.slice(pos, openIdx) + `\u0000LINK_${idx}\u0000`;
+        pos = cursor + 1;
+      } else {
+        out += s.slice(pos, urlStart);
+        pos = urlStart;
+      }
+    }
     out = formatInlineBasic(out);
     return out.replace(/\u0000LINK_(\d+)\u0000/g, (_, idx) => linkTokens[parseInt(idx, 10)] || '');
   };
@@ -4452,12 +4506,27 @@ load().then(() => {
           (!k.revoked ? `<button data-act="revoke" style="background:#451a1a;color:#fca5a5;border:1px solid #7f1d1d;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;margin-left:auto;">🚫 Revoke</button>` : '') +
           `<button data-act="delete" style="background:#1f2937;color:#9ca3af;border:1px solid #374151;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">🗑</button>` +
           `</div>`;
-        card.querySelector('[data-copy="mcp"]').onclick = () => { navigator.clipboard.writeText(k.mcp_url); };
-        card.querySelector('[data-copy="api"]').onclick = () => { navigator.clipboard.writeText(k.api_canvases_url); };
-        card.querySelector('[data-open="viewer"]').onclick = () => { window.open(k.viewer_url, '_blank', 'noopener'); };
+        const cpMcp = card.querySelector('[data-copy="mcp"]');
+        const cpApi = card.querySelector('[data-copy="api"]');
+        cpMcp.onclick = async () => {
+          try { await copyToClipboard(k.mcp_url); flashButtonText(cpMcp, '✓ Copied', '📋 Copy MCP Link'); }
+          catch (_) { flashButtonText(cpMcp, '✗ Failed', '📋 Copy MCP Link'); }
+        };
+        cpApi.onclick = async () => {
+          try { await copyToClipboard(k.api_canvases_url); flashButtonText(cpApi, '✓ Copied', '📋 Copy API Link'); }
+          catch (_) { flashButtonText(cpApi, '✗ Failed', '📋 Copy API Link'); }
+        };
+        card.querySelector('[data-open="viewer"]').onclick = () => { window.open(k.viewer_url, '_blank', 'noopener,noreferrer'); };
         const revBtn = card.querySelector('[data-act="revoke"]');
-        if (revBtn) revBtn.onclick = async () => { await api('/api/share-keys/' + encodeURIComponent(k.id) + '/revoke', { method: 'POST' }); loadShareKeys(); };
-        card.querySelector('[data-act="delete"]').onclick = async () => { await api('/api/share-keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); loadShareKeys(); };
+        if (revBtn) revBtn.onclick = async () => {
+          try { await api('/api/share-keys/' + encodeURIComponent(k.id) + '/revoke', { method: 'POST' }); loadShareKeys(); }
+          catch (err) { alert('Failed to revoke share key: ' + (err?.message || err)); }
+        };
+        card.querySelector('[data-act="delete"]').onclick = async () => {
+          if (!confirm(`Delete share key "${k.label || k.id}"?\n\nAnyone using this link will immediately lose access.`)) return;
+          try { await api('/api/share-keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); loadShareKeys(); }
+          catch (err) { alert('Failed to delete share key: ' + (err?.message || err)); }
+        };
         shareKeysListEl.appendChild(card);
       }
     } catch (e) {
@@ -5047,9 +5116,14 @@ if (_skillsBtn) {
   });
   document.getElementById('pm-btn-copy-md')?.addEventListener('click', async e => {
     if (pmState.lastData?.markdown) {
-      await navigator.clipboard.writeText(pmState.lastData.markdown);
       const b = e.currentTarget; const old = b.textContent;
-      b.textContent = '✓ Copied!'; setTimeout(() => { b.textContent = old; }, 1200);
+      try {
+        await copyToClipboard(pmState.lastData.markdown);
+        b.textContent = '✓ Copied!';
+      } catch (_) {
+        b.textContent = '✗ Failed';
+      }
+      setTimeout(() => { b.textContent = old; }, 1200);
     }
   });
   document.getElementById('pm-btn-save-task')?.addEventListener('click', async () => {
@@ -5128,7 +5202,9 @@ if (_skillsBtn) {
 </script>
 <script>
 (function() {
+  let _rtMcpBaseUrl = location.origin;
   let _rtMcpUrl = location.origin + '/mcp';
+  let _rtApiToken = '';
   let _rtTunnelOn = false;
   let _sideMode = 'chats';
   let _sideCanvases = [];
@@ -5159,7 +5235,9 @@ if (_skillsBtn) {
       const diskEl = document.getElementById('rt-disk-pill');
       if (diskEl) diskEl.textContent = `Disk: ${disk.total_human || '0 B'}`;
       const pub = (st.public_base_url || location.origin).replace(/\/+$/, '');
+      _rtMcpBaseUrl = pub;
       _rtMcpUrl = pub + '/mcp';
+      if (st.api_token) _rtApiToken = String(st.api_token);
       _rtTunnelOn = Boolean(st.tunnel_detected);
       const tunEl = document.getElementById('rt-tunnel-pill');
       if (tunEl) {
@@ -5202,13 +5280,44 @@ if (_skillsBtn) {
       if (btn) { btn.textContent = 'Console Offline'; setTimeout(() => { btn.textContent = '🖥️ Console'; }, 1800); }
     }
   });
-  document.getElementById('rt-copy-mcp-btn')?.addEventListener('click', async () => {
-    const btn = document.getElementById('rt-copy-mcp-btn');
-    try {
-      await navigator.clipboard.writeText(_rtMcpUrl);
-      if (btn) { btn.textContent = 'Copied!'; setTimeout(() => { btn.textContent = 'Copy MCP URL'; }, 1500); }
-    } catch (_) {}
-  });
+  function _buildMcpTierUrl(tier) {
+    const base = (_rtMcpBaseUrl || location.origin).replace(/\/+$/, '');
+    const suffix = tier ? `/mcp/${tier}` : '/mcp';
+    const tok = _rtApiToken || (typeof getAuthToken === 'function' ? getAuthToken() : '') || '';
+    return tok ? `${base}${suffix}?token=${encodeURIComponent(tok)}` : `${base}${suffix}`;
+  }
+
+  const copyMcpBtn = document.getElementById('rt-copy-mcp-btn');
+  const copyMcpMenu = document.getElementById('rt-copy-mcp-menu');
+  if (copyMcpBtn && copyMcpMenu) {
+    copyMcpBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyMcpMenu.classList.toggle('open');
+    });
+    document.addEventListener('click', (e) => {
+      if (!copyMcpMenu.contains(e.target) && e.target !== copyMcpBtn) copyMcpMenu.classList.remove('open');
+    });
+    copyMcpMenu.querySelectorAll('[data-mcp-tier]').forEach((item) => {
+      item.addEventListener('click', async () => {
+        const tier = item.dataset.mcpTier || '';
+        const url = _buildMcpTierUrl(tier);
+        try {
+          await copyToClipboard(url);
+          const orig = item.textContent;
+          item.textContent = '✓ Copied!';
+          copyMcpBtn.textContent = tier ? `Copied /mcp/${tier}!` : 'Copied /mcp!';
+          setTimeout(() => {
+            item.textContent = orig;
+            copyMcpBtn.textContent = 'Copy MCP URL ▾';
+          }, 1500);
+        } catch (_) {
+          copyMcpBtn.textContent = 'Copy failed';
+          setTimeout(() => { copyMcpBtn.textContent = 'Copy MCP URL ▾'; }, 1500);
+        }
+        copyMcpMenu.classList.remove('open');
+      });
+    });
+  }
   document.getElementById('rt-tunnel-toggle-btn')?.addEventListener('click', async () => {
     await cpAction(_rtTunnelOn ? 'stop_ngrok' : 'start_ngrok');
     setTimeout(refreshRuntimeBar, 1500);
@@ -5297,11 +5406,16 @@ if (_skillsBtn) {
     delBtn.textContent = '🗑️ Delete Entry';
     delBtn.onclick = async () => {
       if (!confirm('Delete this Auto-Scribe entry?')) return;
-      await fetch('/api/scribe/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: entry.id }),
-      });
+      try {
+        await api('/api/scribe/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: entry.id }),
+        });
+      } catch (err) {
+        alert('Failed to delete Auto-Scribe entry: ' + (err?.message || err));
+        return;
+      }
       _sideScribe = _sideScribe.filter(x => x.id !== entry.id);
       renderSideScribe();
       mainEl.innerHTML = '<p class="dim">Entry deleted. Pick another Auto-Scribe entry.</p>';

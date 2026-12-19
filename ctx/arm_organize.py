@@ -91,11 +91,10 @@ def ensure_organize_columns(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE chats ADD COLUMN {col} {col_def}")
 
     con.execute("CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_name, updated DESC)")
-    has_main_canvases = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
-    ).fetchone()
-    if has_main_canvases:
-        canvas_cols = {r[1] for r in con.execute("PRAGMA table_info(canvases)")}
+    from .db import find_table_schema
+    cv_schema = find_table_schema(con, "canvases")
+    if cv_schema:
+        canvas_cols = {r[1] for r in con.execute(f'PRAGMA "{cv_schema}".table_info(canvases)')}
         for col, col_def in [
             ("summary", "TEXT DEFAULT ''"),
             ("tags_json", "TEXT DEFAULT '{}'"),
@@ -104,8 +103,8 @@ def ensure_organize_columns(con: sqlite3.Connection) -> None:
             ("summarized_at", "TEXT DEFAULT ''"),
         ]:
             if col not in canvas_cols:
-                con.execute(f"ALTER TABLE canvases ADD COLUMN {col} {col_def}")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_project ON canvases(project_name, updated DESC)")
+                con.execute(f'ALTER TABLE "{cv_schema}".canvases ADD COLUMN {col} {col_def}')
+        con.execute(f'CREATE INDEX IF NOT EXISTS "{cv_schema}".idx_canvases_project ON canvases(project_name, updated DESC)')
     con.commit()
 
 
@@ -234,12 +233,20 @@ def queue_unsummarized(
         if workspace:
             where.append("workspace = ?")
             params.append(workspace.strip())
-        rows = con.execute(
+        from .db import resolve_canvas_content
+        raw_rows = con.execute(
             f"SELECT id, chat_id, title, type, workspace, project_name, updated, first_seen, summarized_at, "
-            f"SUBSTR(content, 1, ?) AS preview, LENGTH(content) AS content_chars "
+            f"file_path, content "
             f"FROM canvases WHERE {' AND '.join(where)} ORDER BY updated DESC LIMIT ?",
-            (prev_cap, *params, lim),
+            (*params, lim),
         ).fetchall()
+        rows = []
+        for rr in raw_rows:
+            rd = dict(rr)
+            full_txt = resolve_canvas_content(rd.pop("file_path", None), rd.pop("content", None))
+            rd["preview"] = full_txt[:prev_cap]
+            rd["content_chars"] = len(full_txt)
+            rows.append(rd)
         total_pending = con.execute(
             f"SELECT COUNT(*) FROM canvases WHERE {' AND '.join(where)}",
             params,
@@ -459,8 +466,9 @@ def list_by_project(
         except Exception:
             d["tags"] = {}
         if "topics_json" in d:
+            raw_tj = d.pop("topics_json", None)
             try:
-                d["topics"] = json.loads(d.pop("topics_json") or "[]") if d["topics_json"] else []
+                d["topics"] = json.loads(raw_tj) if raw_tj else []
             except Exception:
                 d["topics"] = []
         items_out.append(d)
@@ -535,14 +543,36 @@ def upload_zip_artifact(
     except zipfile.BadZipFile as e:
         return {"error": f"Invalid ZIP archive: {e}"}
 
+    _WIN_RESERVED = frozenset(
+        {"CON", "PRN", "AUX", "NUL"}
+        | {f"COM{i}" for i in range(1, 10)}
+        | {f"LPT{i}" for i in range(1, 10)}
+    )
+    seen_members: set[str] = set()
     entries: list[dict[str, Any]] = []
     total_uncompressed = 0
     max_uncompressed = max_uncompressed_mb * 1024 * 1024
     with zf:
         for info in zf.infolist():
             member = info.filename.replace("\\", "/")
-            if member.startswith("/") or ".." in Path(member).parts or re.match(r"^[A-Za-z]:", member):
+            if "\x00" in member or member.startswith("/") or ".." in Path(member).parts or re.match(r"^[A-Za-z]:", member):
                 return {"error": f"Blocked unsafe zip path (zip-slip): {info.filename}"}
+            # Reject symlinks inside ZIP archives
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                return {"error": f"Blocked symlink entry in zip archive: {info.filename}"}
+            for part in Path(member).parts:
+                if part in ("", "."):
+                    continue
+                if part.endswith((".", " ")):
+                    return {"error": f"Blocked unsafe zip path segment: {info.filename}"}
+                stem = part.split(".", 1)[0].upper()
+                if stem in _WIN_RESERVED:
+                    return {"error": f"Blocked reserved Windows device name in zip: {info.filename}"}
+            norm_key = member.rstrip("/").lower()
+            if not info.is_dir():
+                if norm_key in seen_members:
+                    return {"error": f"Duplicate entry in zip archive: {info.filename}"}
+                seen_members.add(norm_key)
             total_uncompressed += info.file_size
             if total_uncompressed > max_uncompressed:
                 return {"error": f"ZIP uncompressed content exceeds {max_uncompressed_mb} MB limit"}
@@ -552,7 +582,6 @@ def upload_zip_artifact(
         uploads_root = (Path(root_dir) / "data" / "mcp_uploads" / proj_slug / f"{bundle_slug}_{sha8}").resolve()
         uploads_root.mkdir(parents=True, exist_ok=True)
         zip_dest = uploads_root / safe_name
-        zip_dest.write_bytes(raw_bytes)
 
         extracted_dir = uploads_root / "files"
         text_previews: list[str] = []
@@ -586,6 +615,7 @@ def upload_zip_artifact(
                                     return {"error": f"ZIP uncompressed content exceeds {max_uncompressed_mb} MB limit"}
                                 dst.write(chunk)
                         staged_items.append((member, target_tmp))
+                    zip_dest.write_bytes(raw_bytes)
                     extracted_dir.mkdir(parents=True, exist_ok=True)
                     for member, target_tmp in staged_items:
                         dest = (extracted_root / member).resolve()
@@ -600,7 +630,10 @@ def upload_zip_artifact(
                                 text_previews.append(chunk_txt)
                                 used_preview += len(chunk_txt)
             except Exception as exc:
+                zip_dest.unlink(missing_ok=True)
                 return {"error": f"Failed to extract ZIP archive safely: {exc}"}
+        else:
+            zip_dest.write_bytes(raw_bytes)
 
     now = _now_iso()
     chat_id = f"mcp-uploads-{proj_slug}"
@@ -1283,7 +1316,8 @@ def hydrate_gdrive_stubs(
         cid = str(r["id"])
         chat_id = str(r["chat_id"] or "")
         title = str(r["title"] or cid)
-        content = str(r["content"] or "")
+        from .storage_codec import decompress_text
+        content = decompress_text(r["content"] or "")
         old_fp = str(r["file_path"] or "").strip()
 
         drive_id, kind, _url = _parse_gdrive_stub(cid, content)

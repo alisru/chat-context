@@ -360,6 +360,37 @@
 
     if (type === 'CC_GET_MONACO') {
       postToIsolated('CC_MONACO_MODELS', { reqId, models: readAllMonacoModels() });
+    } else if (type === 'CC_SET_MONACO') {
+      let ok = false;
+      let reason = 'monaco_unavailable';
+      try {
+        const models = window.monaco?.editor?.getModels?.() || [];
+        if (models.length > 0 && typeof payload?.content === 'string') {
+          const targetUri = typeof payload.targetUri === 'string' ? payload.targetUri : '';
+          let targetModel = targetUri
+            ? models.find((m) => (m?.uri ? m.uri.toString() : '') === targetUri)
+            : null;
+          if (!targetModel) targetModel = models[models.length - 1];
+          if (targetModel && typeof targetModel.pushEditOperations === 'function' && typeof targetModel.getFullModelRange === 'function') {
+            targetModel.pushEditOperations(
+              [],
+              [{ range: targetModel.getFullModelRange(), text: payload.content }],
+              () => null
+            );
+            ok = true;
+            reason = 'ok';
+          } else {
+            reason = 'monaco_model_missing_edit_api';
+          }
+        } else if (models.length === 0) {
+          reason = 'no_monaco_models';
+        } else {
+          reason = 'invalid_content';
+        }
+      } catch (err) {
+        reason = String(err?.message || err);
+      }
+      postToIsolated('CC_SET_MONACO_RESULT', { reqId, ok, reason });
     } else if (type === 'CC_HYDRATE_TPLS' && Array.isArray(payload)) {
       for (const tpl of payload) {
         if (tpl && tpl.build && tpl.kind && tpl.rpcId && tpl.freqTpl) {

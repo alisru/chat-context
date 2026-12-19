@@ -6165,6 +6165,7 @@
     }
 
     const firstMsg = chat.messages[0];
+    if (!isManual && window.location.hostname.includes('claude.ai') && !/^\/chat\/[A-Za-z0-9_-]+/.test(window.location.pathname)) return;
     const firstMsgSnippet = firstMsg ? (firstMsg.text || '').slice(0, 40) : '';
     const lastMsg = chat.messages[chat.messages.length - 1];
     const lastMsgSnippet = lastMsg ? (lastMsg.text || '').slice(-40) : '';
@@ -6263,9 +6264,26 @@
   }
 
   function hasActiveChatId(normUrl) {
-    if (/\/(?:app|share|task|tasks|prompt|gem\/[^/]+|chat|c|notebook)\/[a-zA-Z0-9_-]{4,}/.test(normUrl || '')) return true;
-    if (/\/agent(?:\/|$|\?)/.test(normUrl || '')) return true;
-    return !!document.querySelector('[data-test-id="user-query"], [data-testid="vega-turn-list"]');
+    const u = String(normUrl || '').trim();
+    if (!u) return false;
+    const rejectSlug = /^(?:new|home|settings|plugins|recents|projects|explore|gpts|apps|auth|login|account|billing|upgrade)$/i;
+    if (u.includes('claude.ai')) {
+      const m = u.match(/\/chat\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
+      return !!(m && !rejectSlug.test(m[1]));
+    }
+    if (u.includes('chatgpt.com') || u.includes('chat.openai.com')) {
+      const m = u.match(/\/(?:c|share)\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
+      return !!(m && !rejectSlug.test(m[1]));
+    }
+    if (u.includes('gemini.google.com')) {
+      const m = u.match(/\/(?:app|share|task|tasks|prompt|gem\/[^/]+)\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
+      return !!(m && !rejectSlug.test(m[1]));
+    }
+    if (u.includes('notebooklm.google.com') || u.includes('notebook.google.com')) {
+      const m = u.match(/\/notebook\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
+      return !!(m && !rejectSlug.test(m[1]));
+    }
+    return false;
   }
 
   function getCanonicalChatId(normUrl) {

@@ -555,16 +555,8 @@ class InboxIngestor:
                         (chat_id, doc.source, doc.title, doc.started, doc.updated, len(doc.messages), workspace),
                     )
                     if has_chunks:
-                        old_chunks = self.conn.execute(
-                            "SELECT id, text, chat_id FROM chunks WHERE chat_id = ?", (chat_id,)
-                        ).fetchall()
-                        if old_chunks:
-                            if has_chunks_fts:
-                                self.conn.executemany(
-                                    "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
-                                    [(r[0], r[1], r[2]) for r in old_chunks],
-                                )
-                            self.conn.execute("DELETE FROM chunks WHERE chat_id = ?", (chat_id,))
+                        from .embed import delete_chat_chunks
+                        delete_chat_chunks(self.conn, chat_id)
                     self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
                     for idx, m in enumerate(doc.messages):
                         self.conn.execute(

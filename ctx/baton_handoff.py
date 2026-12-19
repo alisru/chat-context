@@ -419,7 +419,8 @@ class BatonHandoffBuilder:
             return []
         scored: list[tuple[float, str]] = []
         for r in rows:
-            ntoks = extract_token_set(f"{r.get('title', '')} {r.get('content', '')} {r.get('tags', '')} {r.get('entity_key', '')}")
+            r_content = decompress_text(r.get("content", ""))
+            ntoks = extract_token_set(f"{r.get('title', '')} {r_content} {r.get('tags', '')} {r.get('entity_key', '')}")
             ov = keywords & ntoks
             if not ov:
                 continue
@@ -428,7 +429,7 @@ class BatonHandoffBuilder:
                 sc += 0.5
             if str(r.get("category", "")).lower() in {"decision", "rule", "constraint"}:
                 sc += 0.3
-            scored.append((sc, f"[Memory: {r.get('title', '')}] {truncate_text(normalize_whitespace(str(r.get('content', ''))), 180)}"))
+            scored.append((sc, f"[Memory: {r.get('title', '')}] {truncate_text(normalize_whitespace(r_content), 180)}"))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [t for _, t in scored]
 
@@ -465,7 +466,7 @@ class BatonHandoffBuilder:
                 "title": str(r.get("title", "Untitled")),
                 "type": str(r.get("type", "artifact")),
                 "file_path": str(r.get("file_path", "")),
-                "excerpt": truncate_text(normalize_whitespace(str(r.get("content", ""))), 220),
+                "excerpt": truncate_text(normalize_whitespace(decompress_text(r.get("content", ""))), 220),
             }
             for r in rows[:6]
         ]
@@ -522,7 +523,8 @@ class PastSelfCritic:
                 params.append(workspace)
             cur = self._conn.execute(sql, params)
             for r in _rows_to_dicts(cur, cur.fetchall()):
-                full = f"{r.get('title', '')} {r.get('content', '')}"
+                r_content = decompress_text(r.get("content", ""))
+                full = f"{r.get('title', '')} {r_content}"
                 ov = prop_toks & extract_token_set(full)
                 if not ov:
                     continue
@@ -545,7 +547,7 @@ class PastSelfCritic:
                         source_type="memory_note",
                         ref_id=str(r["id"]),
                         title=str(r.get("title", "")),
-                        excerpt=truncate_text(normalize_whitespace(str(r.get("content", ""))), 260),
+                        excerpt=truncate_text(normalize_whitespace(r_content), 260),
                         caution_signals=sorted(set(signals)),
                         score=score,
                     )

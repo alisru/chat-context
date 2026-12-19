@@ -607,12 +607,25 @@ class CanvasCloudSync:
             # --- 2. Google Drive Sync as Native Google Docs (ONLY changed files) ---
             if gdrive_enabled:
                 if CANVASES_DIR.exists():
-                    rclone_remote = gdrive_cfg.get("rclone_remote", "gdrive").strip(":")
-                    folder_name = gdrive_cfg.get("folder_name", "Canvases").strip("/")
+                    rclone_remote = str(gdrive_cfg.get("rclone_remote", "gdrive") or "").strip().strip(":")
+                    folder_name = str(gdrive_cfg.get("folder_name", "Canvases") or "").strip().strip("/")
+                    root_folder_id = str(gdrive_cfg.get("root_folder_id", "") or "").strip()
+                    if (
+                        not rclone_remote
+                        or rclone_remote.startswith("-")
+                        or folder_name.startswith("-")
+                        or ".." in folder_name.replace("\\", "/").split("/")
+                        or (root_folder_id and root_folder_id.startswith("-"))
+                        or any(ch in f"{rclone_remote}{folder_name}{root_folder_id}" for ch in ("\x00", "\n", "\r"))
+                    ):
+                        print("[canvas-sync] Invalid Google Drive sync config values; skipping Drive sync.", flush=True)
+                        gdrive_ok = False
+                        continue_drive = False
+                    else:
+                        continue_drive = True
                     target_dest = f"{rclone_remote}:{folder_name}"
-                    root_folder_id = gdrive_cfg.get("root_folder_id", "").strip()
 
-                    if target_paths:
+                    if continue_drive and target_paths:
                         GDOCS_STAGING_DIR.mkdir(parents=True, exist_ok=True)
                         canvases_root = CANVASES_DIR.resolve()
                         staging_root = GDOCS_STAGING_DIR.resolve()

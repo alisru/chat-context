@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chat-context-mcp"
+version = "2.11.7"
+description = "Local-first AI conversation memory, Gen-7 Fractal vector search, knowledge graph, skills library, and Living Canvases MCP server."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Chat Context" }
+]
+keywords = ["mcp", "model-context-protocol", "ai-memory", "sqlite", "semantic-search", "local-first"]
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.28.0",
+    "fastembed>=0.3.2",
+    "numpy>=1.24.0",
+    "beautifulsoup4>=4.12.0",
+]
+
+[project.optional-dependencies]
+tray = [
+    "pystray>=0.19.5",
+    "pillow>=10.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/alisru/chat-context"
+Repository = "https://github.com/alisru/chat-context"
+Issues = "https://github.com/alisru/chat-context/issues"
+
+[project.scripts]
+chat-context-mcp = "ctx.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["ctx*"]
+exclude = ["tests*", "dev_archive*", "benchmarks*", "data*", "canvases*", "workspaces*"]

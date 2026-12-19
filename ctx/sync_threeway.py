@@ -586,15 +586,14 @@ class ThreeWayCanvasSync:
         by_id: dict[str, tuple[str, str]] = {}
         by_title: dict[str, tuple[str, str]] = {}
 
-        table_exists = self.con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'canvases'"
-        ).fetchone()
-        if not table_exists:
+        from .db import find_table_schema, resolve_canvas_content
+        cv_schema = find_table_schema(self.con, "canvases")
+        if not cv_schema:
             return by_path, by_id, by_title
 
         cols = {
             row[1]
-            for row in self.con.execute("PRAGMA table_info(canvases)").fetchall()
+            for row in self.con.execute(f'PRAGMA "{cv_schema}".table_info(canvases)').fetchall()
         }
         id_col = "id" if "id" in cols else ("canvas_id" if "canvas_id" in cols else None)
         if id_col is None:
@@ -619,8 +618,8 @@ class ThreeWayCanvasSync:
         for row in cur.fetchall():
             cid = str(row[0])
             title = str(row[1] or "")
-            content = str(row[2] or "")
             fpath = str(row[3] or "")
+            content = resolve_canvas_content(fpath, row[2])
             stored_hash = str(row[4] or "")
             canvas_sha = stored_hash if stored_hash else sha256_text(content)
             entry = (cid, canvas_sha)

@@ -628,11 +628,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     apiFetch('/api/continue', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId })
+      body: JSON.stringify({ chat_id: chatId, engine: 'v57' })
     }, 20000)
       .then(async (r) => {
         if (r.status === 405) {
-          const fallback = await apiFetch('/api/continue?chat_name=' + encodeURIComponent(chatId), {}, 20000);
+          const fallback = await apiFetch('/api/continue?engine=v57&chat_name=' + encodeURIComponent(chatId), {}, 20000);
           if (!fallback.ok) throw await createHttpError(fallback);
           return fallback.json();
         }

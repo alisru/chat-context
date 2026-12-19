@@ -530,7 +530,7 @@ def compute_storage_stats(con=None, root_dir: Path | None = None) -> dict[str, A
     # 1. Main chats.sqlite (+ WAL/SHM)
     chats_bytes = 0
     chats_files = 0
-    for name in ("chats.sqlite", "chats.sqlite-wal", "chats.sqlite-shm"):
+    for name in ("chats.sqlite", "chats.sqlite-wal", "chats.sqlite-shm", "canvases.sqlite", "canvases.sqlite-wal", "canvases.sqlite-shm"):
         p = data_root / name
         if p.is_file():
             chats_bytes += p.stat().st_size

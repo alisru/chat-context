@@ -848,9 +848,9 @@ def render_app_harness_html(
         "raw_src": raw_src,
         "meta_src": meta_src,
         "download_name": dl_name,
-        "source_chat_id": sc_id if has_real_chat else "",
-        "source_chat_title": sc_title if has_real_chat else "",
-        "source_chat_url": sc_url if has_real_chat else "",
+        "source_chat_id": "" if readonly else (sc_id if has_real_chat else ""),
+        "source_chat_title": "" if readonly else (sc_title if has_real_chat else ""),
+        "source_chat_url": "" if readonly else (sc_url if has_real_chat else ""),
     }).replace("</", "<\\/")
 
     back_btn = "" if readonly else '<a class="btn" href="/apps">&larr; Apps</a>'
@@ -1810,7 +1810,10 @@ async function pollStatus() {
     if (!res.ok) return;
     const data = await res.json();
     const counts = data.counts || {};
-    document.getElementById("counts-pill").textContent = `${counts.chats || 0} chats · ${counts.canvases || 0} canvases`;
+    const idxFiles = counts.indexed_files || 0;
+    document.getElementById("counts-pill").textContent = idxFiles > 0
+      ? `${counts.chats || 0} chats · ${counts.canvases || 0} canvases · ${idxFiles} files`
+      : `${counts.chats || 0} chats · ${counts.canvases || 0} canvases`;
 
     const base = data.public_base_url || location.origin;
     currentMcpUrl = base.replace(/\\/+$/, "") + "/mcp";

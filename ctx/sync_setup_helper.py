@@ -754,7 +754,8 @@ def list_remote_git_repos(repo_url: str = "") -> dict[str, Any]:
     owner = slug.split("/", 1)[0] if slug and "/" in slug else ""
     if owner:
         import json as _json
-        api_url = f"https://api.github.com/users/{owner}/repos?per_page=100&sort=updated"
+        from urllib.parse import quote as _url_quote
+        api_url = f"https://api.github.com/users/{_url_quote(owner, safe='')}/repos?per_page=100&sort=updated"
         req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "chat-context"})
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -873,12 +874,12 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
             cache_dir.mkdir(parents=True, exist_ok=True)
             if not (cache_dir / "HEAD").exists():
                 subprocess.run([git_bin, "init", "--bare"], cwd=str(cache_dir), capture_output=True, timeout=10)
-                subprocess.run([git_bin, "remote", "add", "origin", clean_url], cwd=str(cache_dir), capture_output=True, timeout=10)
+                subprocess.run([git_bin, "remote", "add", "--", "origin", clean_url], cwd=str(cache_dir), capture_output=True, timeout=10)
             else:
-                subprocess.run([git_bin, "remote", "set-url", "origin", clean_url], cwd=str(cache_dir), capture_output=True, timeout=10)
+                subprocess.run([git_bin, "remote", "set-url", "--", "origin", clean_url], cwd=str(cache_dir), capture_output=True, timeout=10)
 
             fetch_res = subprocess.run(
-                [git_bin, "fetch", "--depth", "1", "--filter=blob:none", "origin", clean_branch],
+                [git_bin, "fetch", "--depth", "1", "--filter=blob:none", "--", "origin", clean_branch],
                 cwd=str(cache_dir),
                 capture_output=True,
                 text=True,

@@ -1541,6 +1541,97 @@ def read_server_state(root_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
+def wait_for_server_ready(
+    *,
+    max_wait_s: float = 8.0,
+    poll_interval_s: float = 0.5,
+    port: int | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Bounded MCP waiting room: pass if running, wait if restarting, fail fast if stopped."""
+    import urllib.request
+
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    snap = read_server_state(repo)
+    st = str(snap.get("state") or "unknown").strip().lower()
+    target_port = int(port or snap.get("port") or os.environ.get("CHAT_CONTEXT_PORT") or 8767)
+    status_url = f"http://127.0.0.1:{target_port}/api/status"
+
+    def _probe_port() -> bool:
+        try:
+            with urllib.request.urlopen(status_url, timeout=1.0) as resp:
+                return 200 <= int(getattr(resp, "status", 200)) < 500
+        except Exception:
+            return False
+
+    if st == "stopped":
+        return {
+            "ok": False,
+            "state": "stopped",
+            "wait": False,
+            "retry": False,
+            "waited_s": 0.0,
+            "error": "Server is stopped; do not wait.",
+        }
+
+    if st == "running" or _probe_port():
+        return {
+            "ok": True,
+            "state": "running",
+            "wait": False,
+            "retry": True,
+            "waited_s": 0.0,
+            "message": "Server is running",
+        }
+
+    if st != "restarting":
+        return {
+            "ok": True,
+            "state": st,
+            "wait": False,
+            "retry": True,
+            "waited_s": 0.0,
+            "message": snap.get("message") or "Proceeding without waiting-room state",
+        }
+
+    deadline = time.time() + max(0.5, float(max_wait_s))
+    interval = max(0.1, float(poll_interval_s))
+    waited = 0.0
+    while time.time() < deadline:
+        time.sleep(interval)
+        waited = round(time.time() - (deadline - max(0.5, float(max_wait_s))), 2)
+        cur = read_server_state(repo)
+        cur_st = str(cur.get("state") or "").strip().lower()
+        if cur_st == "stopped":
+            return {
+                "ok": False,
+                "state": "stopped",
+                "wait": False,
+                "retry": False,
+                "waited_s": waited,
+                "error": "Server stopped during restart; do not wait.",
+            }
+        if _probe_port() or cur_st == "running":
+            return {
+                "ok": True,
+                "state": "running",
+                "wait": False,
+                "retry": True,
+                "waited_s": waited,
+                "message": "Server is running",
+            }
+
+    return {
+        "ok": False,
+        "state": "restarting",
+        "wait": True,
+        "retry": True,
+        "retry_after_s": 3,
+        "waited_s": round(max(0.5, float(max_wait_s)), 2),
+        "error": "Server is restarting; wait and retry.",
+    }
+
+
 def run_local_tests(
     *,
     pattern: str = "test_*.py",
@@ -2276,17 +2367,56 @@ def git_switch_branch(path: str | Path | None = None, name: str = "") -> dict[st
 
 
 def git_commit(path: str | Path | None = None, message: str = "") -> dict[str, Any]:
-    """Commit local changes in the enclosing repository (reusing git_checkpoint semantics)."""
+    """Commit local changes directly to the active branch (HEAD) in the enclosing repository."""
     repo, err = _resolve_git_repo(path)
     if err:
         return {"ok": False, "error": err}
     if repo is None:
         return {"ok": False, "error": "Not inside a git repository"}
-    res = git_checkpoint(repo, message=message)
-    if res.get("ok"):
-        res["repo_root"] = str(repo)
-        res["branch"] = _current_branch(repo)
-    return res
+    ok, repo_err = _ensure_git_repo(repo)
+    if not ok:
+        return {"ok": False, "error": repo_err}
+
+    st = _run_git(repo, ["status", "--porcelain"])
+    if st.returncode != 0:
+        return {"ok": False, "error": (st.stderr or st.stdout or "git status failed").strip()}
+
+    head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    head_hash = head.stdout.strip() if head.returncode == 0 else ""
+    branch = _current_branch(repo)
+
+    if not st.stdout.strip():
+        return {
+            "ok": True,
+            "committed": False,
+            "clean": True,
+            "commit_hash": head_hash,
+            "repo_root": str(repo),
+            "branch": branch,
+            "message": "Working tree already clean",
+        }
+
+    add_r = _run_git(repo, ["add", "-A"], timeout=30.0)
+    if add_r.returncode != 0:
+        return {"ok": False, "error": (add_r.stderr or add_r.stdout or "git add failed").strip()}
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    msg = (message or "").strip() or f"chore: MCP commit {ts}"
+    commit_r = _run_git(repo, ["commit", "-m", msg], timeout=30.0)
+    if commit_r.returncode != 0:
+        return {"ok": False, "error": (commit_r.stderr or commit_r.stdout or "git commit failed").strip()}
+
+    new_head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    new_hash = new_head.stdout.strip() if new_head.returncode == 0 else head_hash
+    return {
+        "ok": True,
+        "committed": True,
+        "clean": True,
+        "commit_hash": new_hash,
+        "repo_root": str(repo),
+        "branch": branch,
+        "message": msg,
+    }
 
 
 def git_merge(path: str | Path | None = None, source_branch: str = "") -> dict[str, Any]:

@@ -114,6 +114,24 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertFalse(run["wait"])
         self.assertTrue(run["retry"])
 
+    def test_wait_for_server_ready_stopped_vs_restarting(self):
+        from ctx.self_dev import wait_for_server_ready, write_server_state
+
+        base = Path(self._tmp.name)
+        write_server_state("stopped", reason="off", port=1, root_dir=base)
+        off = wait_for_server_ready(max_wait_s=0.2, poll_interval_s=0.05, port=1, root_dir=base)
+        self.assertFalse(off["ok"])
+        self.assertEqual(off["state"], "stopped")
+        self.assertFalse(off["wait"])
+        self.assertFalse(off["retry"])
+
+        write_server_state("restarting", reason="reboot", restart_seq=44, port=1, root_dir=base)
+        busy = wait_for_server_ready(max_wait_s=0.2, poll_interval_s=0.05, port=1, root_dir=base)
+        self.assertFalse(busy["ok"])
+        self.assertEqual(busy["state"], "restarting")
+        self.assertTrue(busy["wait"])
+        self.assertTrue(busy["retry"])
+
     def test_syntax_error_auto_rollback_and_path_guard(self):
         from ctx.self_dev import patch_local_file, save_self_dev_config
 
@@ -549,6 +567,69 @@ class TestAtomicBatchPatch(unittest.TestCase):
         )
         self.assertTrue(res["ok"], res)
         self.assertIn("DELTA = 40", (self.repo / "a.py").read_text(encoding="utf-8"))
+
+    def test_waiting_room_elapsed_wait_fast_fail_and_mid_restart_recovery(self):
+        import http.server
+        import socketserver
+        import threading
+        import time
+        from ctx.self_dev import wait_for_server_ready, write_server_state
+
+        base = Path(self._tmp.name)
+
+        # 1. Stopped fails fast without waiting
+        write_server_state("stopped", reason="off", port=1, root_dir=base)
+        t0 = time.monotonic()
+        off = wait_for_server_ready(max_wait_s=1.0, poll_interval_s=0.1, port=1, root_dir=base)
+        elapsed_off = time.monotonic() - t0
+        self.assertFalse(off["ok"])
+        self.assertEqual(off["state"], "stopped")
+        self.assertFalse(off["wait"])
+        self.assertFalse(off["retry"])
+        self.assertLess(elapsed_off, 0.4)
+
+        # 2. Restarting on closed port waits roughly max_wait_s
+        write_server_state("restarting", reason="reboot", restart_seq=47, port=1, root_dir=base)
+        t1 = time.monotonic()
+        busy = wait_for_server_ready(max_wait_s=0.5, poll_interval_s=0.1, port=1, root_dir=base)
+        elapsed_busy = time.monotonic() - t1
+        self.assertFalse(busy["ok"])
+        self.assertEqual(busy["state"], "restarting")
+        self.assertTrue(busy["wait"])
+        self.assertTrue(busy["retry"])
+        self.assertGreaterEqual(elapsed_busy, 0.42)
+
+        # 3. Port opening mid-restart recovers to running
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            def log_message(self, *_args):
+                return
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+        port = httpd.server_address[1]
+        write_server_state("restarting", reason="booting", restart_seq=48, port=port, root_dir=base)
+
+        def _serve_later():
+            time.sleep(0.25)
+            httpd.serve_forever()
+
+        srv_thread = threading.Thread(target=_serve_later, daemon=True)
+        srv_thread.start()
+        try:
+            t2 = time.monotonic()
+            rec = wait_for_server_ready(max_wait_s=2.0, poll_interval_s=0.1, port=port, root_dir=base)
+            elapsed_rec = time.monotonic() - t2
+            self.assertTrue(rec["ok"], rec)
+            self.assertEqual(rec["state"], "running")
+            self.assertFalse(rec["wait"])
+            self.assertGreaterEqual(elapsed_rec, 0.18)
+            self.assertLess(elapsed_rec, 1.5)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

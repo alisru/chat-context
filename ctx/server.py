@@ -157,11 +157,12 @@ _UNLOCK_FAIL_LOCK = threading.Lock()
 _UNLOCK_FAILS: dict[str, list[float]] = {}
 _UNLOCK_WINDOW_S = 60.0
 _UNLOCK_MAX_FAILS = 5
+_UNLOCK_GLOBAL_MAX_FAILS = 25
 _GDRIVE_OAUTH_LOCK = threading.Lock()
 _GDRIVE_OAUTH_LAST_TS = 0.0
 _GDRIVE_OAUTH_PROC = None
 _GDRIVE_OAUTH_COOLDOWN_S = 15.0
-_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "testserver"})
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 
 def _sessions_file() -> Path:
@@ -181,8 +182,13 @@ def _load_sessions_unlocked() -> dict[str, float]:
                 for k, v in raw.items()
                 if isinstance(k, str) and isinstance(v, (int, float)) and float(v) > now
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to parse %s: %s", p, exc)
+        try:
+            bak = p.with_name(f"{p.name}.corrupt.bak")
+            p.replace(bak)
+        except OSError:
+            pass
     return {}
 
 
@@ -233,15 +239,17 @@ def _verify_session_token(c_tok: str) -> bool:
     return False
 
 
-def _is_allowed_local_host(host_hdr: str) -> bool:
+def _is_allowed_local_host(host_hdr: str, client_host: str = "") -> bool:
     raw = (host_hdr or "").strip().lower()
     if not raw:
-        return True
+        return client_host == "testclient"
     if raw.startswith("["):
         end = raw.find("]")
         hostname = raw[: end + 1] if end != -1 else raw
     else:
         hostname = raw.split(":", 1)[0]
+    if hostname == "testserver":
+        return client_host == "testclient"
     return hostname in _LOCAL_HOSTNAMES
 
 
@@ -257,10 +265,20 @@ def _get_allowed_extension_ids() -> list[str]:
 
 
 def _client_rate_key(request: Request) -> str:
-    xf = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    cf = (request.headers.get("cf-connecting-ip") or "").strip()
     host = request.client.host if request.client else "unknown"
-    return cf or xf or host
+    if host in ("127.0.0.1", "::1"):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        via = (request.headers.get("via") or "").strip()
+        xfp = (request.headers.get("x-forwarded-proto") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        if via or xfp:
+            cf = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf:
+                return cf
+    return host
 
 
 def _is_https_request(request: Request) -> bool:
@@ -275,11 +293,14 @@ async def _remote_auth_guard(request, call_next):
         request.headers.get("cf-connecting-ip")
         or request.headers.get("x-forwarded-for")
         or request.headers.get("x-real-ip")
+        or request.headers.get("x-forwarded-host")
+        or request.headers.get("x-forwarded-proto")
+        or request.headers.get("via")
         or request.headers.get("forwarded")
     )
     is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
     host_hdr = (request.headers.get("host") or "").strip().lower()
-    if is_local and not _is_allowed_local_host(host_hdr):
+    if is_local and not _is_allowed_local_host(host_hdr, client_host):
         return Response(status_code=403, content="Forbidden: invalid Host header for local request")
     path = request.url.path
     is_unlock_post = request.method == "POST" and path == "/api/auth/unlock"
@@ -287,7 +308,7 @@ async def _remote_auth_guard(request, call_next):
     is_public_api = path.startswith("/api/public/") or path == "/api/public"
     is_app_harness_read = request.method == "GET" and (path.startswith("/app/") or path.startswith("/api/app/"))
     is_mcp_readonly_path = path in ("/mcp", "/mcp/readonly")
-    is_mcp_scoped_path = path in ("/mcp/chats", "/mcp/canvases", "/mcp/files", "/mcp/git")
+    is_mcp_scoped_path = path in ("/mcp/chats", "/mcp/canvases", "/mcp/files", "/mcp/git", "/mcp/dev")
     is_mcp_path = is_mcp_readonly_path or is_mcp_scoped_path
     allow_query_tok = is_mcp_path or is_public_api or is_public_viewer or is_app_harness_read
 
@@ -326,6 +347,8 @@ async def _remote_auth_guard(request, call_next):
         is_ext_origin = origin_low.startswith("chrome-extension://")
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if not is_ext_origin:
+            if origin_low == "null":
+                return Response(status_code=403, content="Forbidden: opaque-origin request blocked on state-changing request")
             if sec_fetch == "cross-site":
                 return Response(status_code=403, content="Forbidden: cross-site request blocked")
             if origin_hdr and host_hdr:
@@ -392,9 +415,15 @@ async def auth_unlock(request: Request):
     rkey = _client_rate_key(request)
     now = time.monotonic()
     with _UNLOCK_FAIL_LOCK:
-        recent = [ts for ts in _UNLOCK_FAILS.get(rkey, []) if now - ts < _UNLOCK_WINDOW_S]
-        _UNLOCK_FAILS[rkey] = recent
-        if len(recent) >= _UNLOCK_MAX_FAILS:
+        for k in list(_UNLOCK_FAILS.keys()):
+            kept = [ts for ts in _UNLOCK_FAILS[k] if now - ts < _UNLOCK_WINDOW_S]
+            if kept:
+                _UNLOCK_FAILS[k] = kept
+            else:
+                _UNLOCK_FAILS.pop(k, None)
+        recent = _UNLOCK_FAILS.get(rkey, [])
+        total_recent = sum(len(v) for v in _UNLOCK_FAILS.values())
+        if len(recent) >= _UNLOCK_MAX_FAILS or total_recent >= _UNLOCK_GLOBAL_MAX_FAILS:
             raise HTTPException(status_code=429, detail="Too many failed unlock attempts. Try again in a minute.")
 
     raw_body = await request.body()
@@ -784,6 +813,173 @@ for _mcp_tier in ("chats", "canvases", "files", "git"):
     _register_scoped_mcp_routes(_mcp_tier)
 
 
+# ── Optional Companion dev_runner_mcp Reverse Proxy (/mcp/dev) ───────────
+
+_DEV_RUNNER_DEFAULTS = {
+    "dev_runner_enabled": False,
+    "dev_runner_url": "http://127.0.0.1:8770/mcp",
+    "dev_runner_dir": "",
+    "dev_runner_token_file": "",
+}
+
+
+def _load_dev_runner_config(root: Path | None = None) -> dict:
+    """Load off-by-default dev_runner_mcp config from config.json with safe sibling fallbacks."""
+    base_root = Path(root) if root is not None else ROOT
+    raw: dict = {}
+    cfg_path = base_root / "config.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except Exception:
+            raw = {}
+    enabled = bool(raw.get("dev_runner_enabled", _DEV_RUNNER_DEFAULTS["dev_runner_enabled"]))
+    url = str(raw.get("dev_runner_url") or _DEV_RUNNER_DEFAULTS["dev_runner_url"]).strip()
+    dr_dir = str(raw.get("dev_runner_dir") or "").strip()
+    if not dr_dir:
+        dr_dir = str((base_root.parent / "dev_runner_mcp"))
+    tok_file = str(raw.get("dev_runner_token_file") or "").strip()
+    if not tok_file:
+        tok_file = str(Path(dr_dir) / "data" / "token.txt")
+    return {
+        "dev_runner_enabled": enabled,
+        "dev_runner_url": url,
+        "dev_runner_dir": dr_dir,
+        "dev_runner_token_file": tok_file,
+    }
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    """Allow only http/https loopback targets (127.0.0.1, localhost, ::1) to prevent SSRF."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _read_dev_runner_token(cfg: dict) -> str:
+    """Read upstream bearer token from DEV_RUNNER_TOKEN env or dev_runner_token_file (never log)."""
+    env_tok = os.environ.get("DEV_RUNNER_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tf_str = str(cfg.get("dev_runner_token_file") or "").strip()
+    if not tf_str:
+        return ""
+    try:
+        tf = Path(tf_str)
+        if tf.is_file():
+            return tf.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+    return ""
+
+
+@app.api_route(
+    "/mcp/dev",
+    methods=["HEAD", "GET", "POST", "DELETE", "OPTIONS"],
+    name="mcp_dev_proxy",
+)
+async def mcp_dev_proxy(request: Request):
+    """Admin-only loopback reverse proxy to optional companion dev_runner_mcp (/mcp/dev)."""
+    import urllib.error
+    import urllib.request
+
+    if request.method == "OPTIONS":
+        return Response(status_code=204)
+    if getattr(request.state, "auth_role", "") != "admin" or getattr(request.state, "share_key", None):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "Admin or local access required for /mcp/dev"},
+        )
+    cfg = _load_dev_runner_config()
+    if not cfg["dev_runner_enabled"]:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "ok": False,
+                "error": 'dev_runner_mcp proxy is disabled. Set "dev_runner_enabled": true in config.json to enable /mcp/dev.',
+            },
+        )
+    target_url = cfg["dev_runner_url"]
+    if not _is_loopback_http_url(target_url):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": "dev_runner_url must be a loopback http(s) URL (127.0.0.1, localhost, or ::1).",
+            },
+        )
+
+    body = await request.body() if request.method in ("POST", "PUT", "PATCH", "DELETE") else None
+    max_proxy_bytes = 16 * 1024 * 1024
+    if body and len(body) > max_proxy_bytes:
+        return JSONResponse(status_code=413, content={"ok": False, "error": "Request body exceeds 16 MB proxy limit"})
+    fwd_headers: dict[str, str] = {}
+    for hname in ("accept", "content-type", "mcp-session-id", "mcp-protocol-version"):
+        hval = request.headers.get(hname)
+        if hval:
+            fwd_headers[hname.title()] = hval
+    upstream_tok = _read_dev_runner_token(cfg)
+    if upstream_tok:
+        fwd_headers["Authorization"] = f"Bearer {upstream_tok}"
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    t0 = time.perf_counter()
+    upstream_req = urllib.request.Request(
+        target_url,
+        data=body if (body and len(body) > 0) else None,
+        headers=fwd_headers,
+        method=request.method,
+    )
+
+    def _do_proxy_call():
+        with opener.open(upstream_req, timeout=30.0) as resp:
+            raw_out = resp.read(max_proxy_bytes + 1)
+            if len(raw_out) > max_proxy_bytes:
+                raise ValueError("Upstream response exceeds 16 MB limit")
+            status_c = int(getattr(resp, "status", 200) or 200)
+            c_type = resp.headers.get("Content-Type") or "application/json"
+            sess_id = resp.headers.get("Mcp-Session-Id") or ""
+            return raw_out, status_c, c_type, sess_id
+
+    try:
+        resp_body, status_code, ct, sid = await asyncio.to_thread(_do_proxy_call)
+    except ValueError as ve:
+        return JSONResponse(status_code=502, content={"ok": False, "error": str(ve)})
+    except urllib.error.HTTPError as he:
+        resp_body = he.read(max_proxy_bytes) if hasattr(he, "read") else b""
+        status_code = int(he.code or 502)
+        ct = he.headers.get("Content-Type") if he.headers else "application/json"
+        sid = he.headers.get("Mcp-Session-Id") if he.headers else ""
+    except (urllib.error.URLError, OSError, TimeoutError):
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[mcp/dev] method={request.method} status=502 dt={dt_ms:.1f}ms upstream_unavailable", flush=True)
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "error": f"dev_runner_mcp upstream unavailable at {target_url}. Start Dev Runner (:8770) first.",
+            },
+        )
+
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[mcp/dev] method={request.method} status={status_code} dt={dt_ms:.1f}ms", flush=True)
+    out_headers: dict[str, str] = {}
+    if sid:
+        out_headers["Mcp-Session-Id"] = sid
+    return Response(content=resp_body, status_code=status_code, media_type=(ct or "application/json").split(";")[0].strip(), headers=out_headers)
+
+
 # ── Admin Share Key Management (local / full admin token only) ─────────────
 
 def _normalize_public_url(raw: str) -> str:
@@ -1039,7 +1235,7 @@ def api_public_skills(request: Request):
 def api_public_skill_detail(skill_name: str, request: Request):
     _require_share_key(request, "skills")
     from . import skills_library
-    res = skills_library.get_skill(skill_name, include_resources=False)
+    res = skills_library.get_skill(skill_name, include_resources=False, include_local_agents=False)
     if not res.get("ok"):
         raise HTTPException(404, res.get("error", "Skill not found"))
     return {"readonly": True, "name": res.get("name"), "content": res.get("content")}
@@ -1289,10 +1485,14 @@ def _normalize_served_files(items: list, *, seen: set[str] | None = None) -> lis
     return out
 
 
-def _attach_chat_artifacts_summary(con, items: list[dict]) -> None:
-    """Attach lightweight served_files and canvas_titles summaries to chat result items."""
+_ARTIFACT_SUMMARY_CAP = 5
+
+
+def _attach_chat_artifacts_summary(con, items: list[dict], max_items: int = _ARTIFACT_SUMMARY_CAP) -> None:
+    """Attach capped lightweight served_files and canvas_titles summaries to chat result items."""
     if not items:
         return
+    cap = max(1, int(max_items or _ARTIFACT_SUMMARY_CAP))
     cids = []
     seen = set()
     for it in items:
@@ -1334,9 +1534,15 @@ def _attach_chat_artifacts_summary(con, items: list[dict]) -> None:
     for it in items:
         cid = str(it.get("chat_id") or it.get("id") or "").strip()
         if cid in sf_map and "served_files" not in it:
-            it["served_files"] = sf_map[cid]
+            sf_list = sf_map[cid]
+            it["served_files"] = sf_list[:cap]
+            if len(sf_list) > cap:
+                it["served_files_total"] = len(sf_list)
         if cid in cv_map and "canvas_titles" not in it:
-            it["canvas_titles"] = cv_map[cid]
+            cv_list = cv_map[cid]
+            it["canvas_titles"] = cv_list[:cap]
+            if len(cv_list) > cap:
+                it["canvas_titles_total"] = len(cv_list)
 
 
 @app.get("/api/chat/{cid}/artifacts")
@@ -1561,12 +1767,17 @@ def api_chat_details(
             sp = get_scribe_db_path()
             if sp.exists() and sp != DB_PATH:
                 s_con = connect_scribe(init=False)
-                if _resolve_chat_row(s_con, clean_chat_id, allow_tail_like=False):
-                    con.close()
-                    con = s_con
-                else:
-                    s_con.close()
-                    raise HTTPException(status_code=404, detail=f"Chat not found: {clean_chat_id}")
+                s_adopted = False
+                try:
+                    if _resolve_chat_row(s_con, clean_chat_id, allow_tail_like=False):
+                        con.close()
+                        con = s_con
+                        s_adopted = True
+                    else:
+                        raise HTTPException(status_code=404, detail=f"Chat not found: {clean_chat_id}")
+                finally:
+                    if not s_adopted:
+                        s_con.close()
             else:
                 raise HTTPException(status_code=404, detail=f"Chat not found: {clean_chat_id}")
         res = ChatContinuationEngine(con).continue_chat(
@@ -1845,6 +2056,18 @@ def censor_chat(body: dict = Body(...), con=Depends(get_con)):
                 logger.warning("Failed to delete media_assets during censor for %s: %s", chat_id, exc)
         con.execute("DELETE FROM canvases WHERE chat_id=?", (chat_id,))
         con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+        if "chunks_fts" in existing_tables:
+            try:
+                chunk_rows = con.execute("SELECT id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
+                if chunk_rows:
+                    cids_del = [int(r[0]) for r in chunk_rows]
+                    texts_del = reconstruct_chunks(con, cids_del)
+                    con.executemany(
+                        "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
+                        [(cid_d, texts_del.get(cid_d, ""), chat_id) for cid_d in cids_del],
+                    )
+            except Exception as exc:
+                logger.warning("Failed to prune chunks_fts during censor for %s: %s", chat_id, exc)
         con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
         con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
 
@@ -2679,7 +2902,9 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
     from .app_harness import get_canvas_activity, get_open_viewer_ids, list_hosted_canvases
     base, is_tunnel, base_src = _resolve_public_base_url(request)
     chats_cnt = con.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
-    canvases_cnt = con.execute("SELECT COUNT(*) FROM canvases").fetchone()[0]
+    canvases_total_cnt = con.execute("SELECT COUNT(*) FROM canvases").fetchone()[0]
+    indexed_files_cnt = con.execute("SELECT COUNT(*) FROM canvases WHERE chat_id LIKE 'local-canvases-%'").fetchone()[0]
+    canvases_cnt = canvases_total_cnt - indexed_files_cnt
     recent = list_hosted_canvases(con, limit=40)
     from .sync_status import ensure_sync_columns, list_unsynced_chats
     ensure_sync_columns(con)
@@ -2714,6 +2939,34 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
         }
     except Exception:
         pass
+    is_local_req = False
+    try:
+        chost = (request.client.host if request.client else "").strip().lower()
+        host_hdr = (request.headers.get("host") or "").strip().lower().split(":", 1)[0]
+        fwd_hdr = (
+            request.headers.get("cf-connecting-ip")
+            or request.headers.get("x-forwarded-for")
+            or request.headers.get("x-real-ip")
+            or request.headers.get("x-forwarded-host")
+            or request.headers.get("x-forwarded-proto")
+            or request.headers.get("via")
+            or request.headers.get("forwarded")
+        )
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        origin_ok = True
+        if origin_hdr:
+            origin_host = (urllib.parse.urlparse(origin_hdr).hostname or "").strip().lower()
+            origin_ok = origin_host in _LOCAL_HOSTNAMES
+        is_local_req = (
+            chost in _LOCAL_HOSTNAMES
+            and (host_hdr in _LOCAL_HOSTNAMES or (not host_hdr and chost == "testclient"))
+            and not fwd_hdr
+            and sec_fetch != "cross-site"
+            and origin_ok
+        )
+    except Exception:
+        is_local_req = False
     return {
         "ok": True,
         "port": 8767,
@@ -2721,9 +2974,12 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
         "public_base_url": base,
         "tunnel_detected": is_tunnel,
         "base_url_source": base_src,
+        "api_token": API_TOKEN if is_local_req else "",
         "counts": {
             "chats": chats_cnt,
             "canvases": canvases_cnt,
+            "indexed_files": indexed_files_cnt,
+            "canvases_total": canvases_total_cnt,
             "html_apps": sum(1 for x in recent if x["type"] == "html"),
             "markdown_docs": sum(1 for x in recent if x["type"] == "markdown"),
         },
@@ -2901,7 +3157,11 @@ def api_upload_media(body: dict = Body(default={}), con=Depends(get_con)):
         raise HTTPException(400, "data_b64 is required")
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
-    max_mb = int(load_storage_settings().get("max_image_mb", 15))
+    raw_b64 = "".join(raw_b64.split())
+    try:
+        max_mb = max(1, min(100, int(load_storage_settings().get("max_image_mb", 15))))
+    except (TypeError, ValueError):
+        max_mb = 15
     max_b64_len = (max_mb * 1024 * 1024 * 4 // 3) + 1024
     if len(raw_b64) > max_b64_len:
         raise HTTPException(413, f"Image payload exceeds max_image_mb limit ({max_mb} MB)")
@@ -3108,6 +3368,9 @@ def api_app_harness_open_popup(canvas_id: str, request: Request, con=Depends(get
         request.headers.get("cf-connecting-ip")
         or request.headers.get("x-forwarded-for")
         or request.headers.get("x-real-ip")
+        or request.headers.get("x-forwarded-host")
+        or request.headers.get("x-forwarded-proto")
+        or request.headers.get("via")
         or request.headers.get("forwarded")
     )
     is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
@@ -3186,6 +3449,9 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
         request.headers.get("cf-connecting-ip")
         or request.headers.get("x-forwarded-for")
         or request.headers.get("x-real-ip")
+        or request.headers.get("x-forwarded-host")
+        or request.headers.get("x-forwarded-proto")
+        or request.headers.get("via")
         or request.headers.get("forwarded")
     )
     is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
@@ -3302,7 +3568,10 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     try:
         if os.name == "nt":
             if target.is_file():
-                subprocess.Popen(["explorer.exe", f"/select,{target}"], shell=False)
+                target_str = str(target)
+                if any(ch in target_str for ch in ('"', "\r", "\n", "\x00")):
+                    raise HTTPException(400, "Invalid characters in target path")
+                subprocess.Popen(f'explorer.exe /select,"{target_str}"', shell=False)
             else:
                 subprocess.Popen(["explorer.exe", str(target)], shell=False)
         elif sys.platform == "darwin":
@@ -3835,6 +4104,12 @@ def _legacy_hybrid_related_chats(con, cid: str | None, query_text: str, k: int =
                 empty_cids.append(cid_int)
             chunks_by_chat.setdefault(cr[1], []).append((cid_int, dec_txt))
     recon_map = reconstruct_chunks(con, empty_cids) if empty_cids else {}
+    def _clean_card_snip(s: str) -> str:
+        s = re.sub(r"(?:\s*>\s*){2,}", " ", s or "")
+        s = re.sub(r"^\s*>\s*", "", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+
     out = []
     for comb, ocid, meta, shared in top_scored:
         best_snip = ""
@@ -3848,21 +4123,22 @@ def _legacy_hybrid_related_chats(con, cid: str | None, query_text: str, k: int =
                 continue
             low = txt.lower()
             has_kw = any(t in low for t in kw_tokens[:6])
+            is_continue_stub = bool(re.match(r"^\s*(?:\[user\]\s*)?(?:see\s+and\s+)?continue\b", low)) and len(txt.strip()) < 160
             parts = re.split(r"\[assistant\]", txt, flags=re.IGNORECASE)
             if len(parts) > 1:
                 ans = " ".join(parts[1:])
                 if has_kw or not best_snip:
-                    cand = _query_centered_snippet(ans, kw_tokens, max_chars=240)
+                    cand = _clean_card_snip(_query_centered_snippet(ans, kw_tokens, max_chars=240))
                     if len(cand) >= 25:
                         best_snip = cand
                         if has_kw:
                             break
-            elif has_kw and not best_snip:
-                best_snip = _query_centered_snippet(txt, kw_tokens, max_chars=240)
-            elif not fallback_snip:
-                fallback_snip = _query_centered_snippet(txt, kw_tokens, max_chars=240)
+            elif has_kw and not best_snip and not is_continue_stub:
+                best_snip = _clean_card_snip(_query_centered_snippet(txt, kw_tokens, max_chars=240))
+            elif not fallback_snip and not is_continue_stub:
+                fallback_snip = _clean_card_snip(_query_centered_snippet(txt, kw_tokens, max_chars=240))
         if not best_snip:
-            best_snip = fallback_snip or (_query_centered_snippet(first_txt, kw_tokens, max_chars=240) if first_txt else "")
+            best_snip = fallback_snip or (_clean_card_snip(_query_centered_snippet(first_txt, kw_tokens, max_chars=240)) if first_txt else "")
         out.append({
             **meta,
             "score": round(comb, 3),
@@ -4774,10 +5050,11 @@ def _search(
         chat_results = []
         for cid, data in chats_map.items():
             best = data["best_chunk"]
-            snip_c = data["snip_chunk"]
+            snip_c = best if best.get("_noise", 0) < 0.55 else data["snip_chunk"]
             cv_hit = canvas_by_chat.get(cid)
             cv_boost = cv_hit["boost"] if cv_hit else 0.0
-            multi_boost = min(0.04, (data["matching_chunks"] - 1) * 0.01)
+            # Tiny diminishing-returns tiebreaker so huge chats cannot bury a better 1-chunk match
+            multi_boost = min(0.012, math.log1p(max(0, data["matching_chunks"] - 1)) * 0.002)
             final_score = round(min(1.0, data["max_score"] + multi_boost + cv_boost), 3)
             res_item = {
                 "chat_id": cid,
@@ -5701,15 +5978,22 @@ def _start_worker():
     threading.Thread(target=_startup_skill_harvest, daemon=True).start()
 
     def _startup_remediate_canvases():
+        rcon = None
         try:
             from .ingest import remediate_legacy_canvas_extensions
-            with connect() as rcon:
-                res = remediate_legacy_canvas_extensions(rcon)
-                if res.get("remediated"):
-                    _bump_rev()
-                    print(f"[canvas-remediate] Fixed {res['remediated']} legacy .md canvas extension(s)", flush=True)
+            rcon = connect()
+            res = remediate_legacy_canvas_extensions(rcon)
+            if res.get("remediated"):
+                _bump_rev()
+                print(f"[canvas-remediate] Fixed {res['remediated']} legacy .md canvas extension(s)", flush=True)
         except Exception:
             pass
+        finally:
+            if rcon is not None:
+                try:
+                    rcon.close()
+                except Exception:
+                    pass
 
     threading.Thread(target=_startup_remediate_canvases, daemon=True).start()
 
@@ -5769,13 +6053,14 @@ def api_run_watchers(workspace: str = "default", con=Depends(get_con)):
 
 @app.get("/api/config")
 def api_get_config():
-    cfg_path = ROOT / "config.json"
-    if cfg_path.exists():
-        try:
-            return json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    from .config import load_config
+    cfg = json.loads(json.dumps(load_config()))
+    gs = cfg.get("gdrive_sync")
+    if isinstance(gs, dict):
+        for sk in ("oauth_client_secret", "picker_api_key"):
+            if gs.get(sk):
+                gs[sk] = "***REDACTED***"
+    return cfg
 
 
 @app.post("/api/config")
@@ -5783,9 +6068,16 @@ def api_set_config(body: dict = Body(...)):
     from .config import load_config, save_config
     cur = load_config()
     if isinstance(body, dict):
-        cur.update(body)
+        incoming = json.loads(json.dumps(body))
+        in_gs = incoming.get("gdrive_sync")
+        cur_gs = cur.get("gdrive_sync") if isinstance(cur.get("gdrive_sync"), dict) else {}
+        if isinstance(in_gs, dict):
+            for sk in ("oauth_client_secret", "picker_api_key"):
+                if in_gs.get(sk) == "***REDACTED***" and cur_gs.get(sk):
+                    in_gs[sk] = cur_gs[sk]
+        cur.update(incoming)
     save_config(cur)
-    return {"ok": True, "config": cur}
+    return {"ok": True, "config": api_get_config()}
 
 
 @app.get("/api/update/check")
@@ -6652,8 +6944,21 @@ def api_stalled_ideas(min_turns: int = 6, days_quiet: int = 14, limit: int = 20,
         con.close()
 
 
+def _reject_cross_origin_mutating_get(request: Request) -> None:
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        raise HTTPException(403, "Cross-origin state-changing GET blocked")
+    origin_hdr = (request.headers.get("origin") or "").strip()
+    if origin_hdr:
+        origin_host = (urllib.parse.urlparse(origin_hdr).hostname or "").strip().lower()
+        if origin_host and origin_host not in _LOCAL_HOSTNAMES:
+            raise HTTPException(403, "Cross-origin state-changing GET blocked")
+
+
 @app.get("/api/doctor")
-def api_doctor(fix: bool = False, auto_fix: bool = False, dry_run: bool = True):
+def api_doctor(request: Request, fix: bool = False, auto_fix: bool = False, dry_run: bool = True):
+    if (fix or auto_fix) and not dry_run:
+        _reject_cross_origin_mutating_get(request)
     from .env_doctor import EnvironmentDoctor
     doc = EnvironmentDoctor(DB_PATH, ROOT)
     return doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose()
@@ -6713,6 +7018,7 @@ def api_continue_chat(
     related_limit: int = 4,
     token_budget: int = 3500,
     workspace: str | None = None,
+    engine: str = "paragon",
 ):
     from .chat_continuation import ChatContinuationEngine
     related_limit = max(0, min(int(related_limit), 20))
@@ -6725,9 +7031,23 @@ def api_continue_chat(
             related_limit=related_limit,
             token_budget=token_budget,
             workspace=workspace,
+            engine=engine,
         )
     finally:
         con.close()
+
+
+@app.post("/api/continue")
+def api_continue_chat_post(payload: dict = Body(default={})):
+    chat_name = str(payload.get("chat_name") or payload.get("chat_id") or "").strip()
+    return api_continue_chat(
+        chat_name=chat_name,
+        include_related_sessions=bool(payload.get("include_related_sessions", True)),
+        related_limit=int(payload.get("related_limit", 4) or 4),
+        token_budget=int(payload.get("token_budget", 3500) or 3500),
+        workspace=payload.get("workspace"),
+        engine=str(payload.get("engine") or "paragon"),
+    )
 
 
 @app.post("/api/workspaces/toggle")
@@ -6738,7 +7058,9 @@ def api_workspace_toggle(payload: dict = Body(...)):
 
 
 @app.get("/api/index/audit")
-def api_index_audit(repair: bool = False):
+def api_index_audit(request: Request, repair: bool = False):
+    if repair:
+        _reject_cross_origin_mutating_get(request)
     from .index_guard import IndexProvenanceGuard
     con = connect()
     try:
@@ -7873,7 +8195,8 @@ if __name__ == "__main__":
                 except Exception:
                     pass
                 try:
-                    self._fp.write(data)
+                    _safe_data = re.sub(r"([?&]token=)[^&\s\"']+", r"\1***", str(data)) if isinstance(data, str) else data
+                    self._fp.write(_safe_data)
                 except Exception:
                     pass
                 return len(data)

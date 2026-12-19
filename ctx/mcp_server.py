@@ -105,19 +105,47 @@ def _build_fts_tokens(q: str) -> list[str]:
     return [f'"{tok}"*' if len(tok) >= 3 else f'"{tok}"' for tok in raw_toks]
 
 
+_PROTECTED_FILENAMES = {
+    "api_token.txt",
+    "share_keys.json",
+    "self_dev_config.json",
+    "sessions.json",
+    "config.json",
+    "rclone.conf",
+    ".env",
+}
+_PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".db")
+
+
+def _is_protected_path(p: Path) -> bool:
+    name_low = p.name.lower()
+    if name_low in _PROTECTED_FILENAMES:
+        return True
+    if name_low.startswith(".env."):
+        return True
+    return any(part.lower() == ".git" for part in p.parts)
+
+
 def _resolve_safe_export_path(raw_out: str, default_dir: Path) -> tuple[Path | None, str | None]:
     out_p = Path(str(raw_out)).expanduser()
     if not out_p.is_absolute():
         out_p = default_dir / out_p
     resolved = out_p.resolve()
+    if _is_protected_path(resolved) or resolved.name.lower().endswith(_PROTECTED_SUFFIXES):
+        return None, f"Refusing to write to protected filename or database path: {resolved}"
     from .config import get_allowed_folders
+    data_dir = (db.ROOT / "data").resolve()
     allowed_roots = [
-        (db.ROOT / "data").resolve(),
+        (data_dir / "exports").resolve(),
+        (data_dir / "capsules").resolve(),
+        (data_dir / "prompt_exports").resolve(),
+        (data_dir / "tmp_packs").resolve(),
+        default_dir.resolve(),
         Path(tempfile.gettempdir()).resolve(),
         *get_allowed_folders(),
     ]
     if not any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots):
-        return None, f"out_path is outside allowed export directories (db.ROOT/data or allowed_folders): {resolved}"
+        return None, f"out_path is outside allowed export directories (exports/capsules/tmp or allowed_folders): {resolved}"
     return resolved, None
 
 
@@ -1395,41 +1423,34 @@ CORE_TOOLS = [
                 "topic_name": {"type": "string"},
                 "target": {"type": "string", "default": "markdown"},
                 "token_budget": {"type": "integer", "default": 3500},
+                "engine": {"type": "string", "enum": ["paragon", "v57"], "default": "paragon"},
             },
         },
     },
     {
         "name": "canvases",
-        "description": "List/read captured Canvases ('list', 'get'), create/host a live local HTML app or doc ('save'), surgically inspect/patch sections ('outline', 'get_node', 'patch_node'), read local files ('list_files', 'read_file'), or upload a .zip bundle ('upload_zip').",
+        "description": "Captured Canvases, live HTML/doc apps ('save'), surgical section patches ('outline', 'get_node', 'patch_node'), zip uploads ('upload_zip'), and project/tag organization.",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "setup_shortcuts", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
-                "recursive": {"type": "boolean", "default": False, "description": "Optional recursive traversal for mode='list_files'"},
-                "old_text": {"type": "string", "default": "", "description": "Exact unique text to replace for mode='patch_file'"},
-                "new_text": {"type": "string", "default": "", "description": "Replacement text for mode='patch_file'"},
-                "expected_sha256": {"type": "string", "default": "", "description": "Optional SHA-256 guard for mode='patch_file'"},
-                "create_if_missing": {"type": "boolean", "default": False, "description": "Create the file atomically inside writable_folders if it does not exist yet (mode='patch_file')"},
-                "edits": {"type": "array", "description": "Optional multi-hunk atomic edits for a single file (mode='patch_file'): [{old_text, new_text, mode?}]", "items": {"type": "object"}},
-                "patches": {"type": "array", "description": "Optional all-or-nothing multi-file batch edits (mode='patch_file'): [{path, edits?|old_text?, new_text?, expected_sha256?, create_if_missing?}]", "items": {"type": "object"}},
-                "reason": {"type": "string", "default": "", "description": "Short reason for mode='patch_file' or mode='restart_server'"},
-                "pattern": {"type": "string", "default": "test_*.py", "description": "Test glob or comma-separated test files for mode='run_tests'"},
-                "lines": {"type": "integer", "default": 100, "description": "Tail line count for mode='read_logs' (1-500, always secret-masked)"},
-                "agent_id": {"type": "string", "default": "", "description": "Optional agent identifier for mode='patch_file' attribution or mode='read_ledger'/'list_staged' filter"},
-                "staged_id": {"type": "string", "default": "", "description": "Staged edit ID for mode='apply_staged' or mode='drop_staged'"},
-                "stage": {"type": "boolean", "default": False, "description": "Park edit in staging queue instead of applying immediately (mode='patch_file')"},
-                "non_blocking": {"type": "boolean", "default": False, "description": "Stage edit if file lock is busy instead of blocking (mode='patch_file')"},
-                "content": {"type": "string", "default": "", "description": "Full HTML/Markdown/code content for mode='save'"},
-                "artifact_type": {"type": "string", "enum": ["", "html", "markdown", "code", "text"], "default": "", "description": "Optional type for mode='save' (auto-detected if omitted)"},
-                "node_id": {"type": "string", "default": "", "description": "Node ID for get_node/patch_node"},
-                "node_title": {"type": "string", "default": "", "description": "Node title match for get_node/patch_node"},
-                "new_content": {"type": "string", "default": "", "description": "Replacement text for patch_node"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "canvas_id": {"type": "string"},
+                "content": {"type": "string", "default": "", "description": "Full HTML/MD/code"},
+                "artifact_type": {"type": "string", "enum": ["", "html", "markdown", "code", "text"], "default": ""},
+                "node_id": {"type": "string", "default": ""},
+                "node_title": {"type": "string", "default": ""},
+                "new_content": {"type": "string", "default": ""},
                 "patch_mode": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"], "default": "replace"},
                 "expected_hash": {"type": "string", "default": ""},
-                "start_line": {"type": "integer", "default": 0},
-                "end_line": {"type": "integer", "default": 0},
                 "push_live": {"type": "boolean", "default": True},
+                "filename": {"type": "string"},
+                "zip_b64": {"type": "string"},
+                "source_path": {"type": "string"},
+                "project_name": {"type": "string"},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "tags": {"type": "object"},
                 "kind": {"type": "string", "enum": ["canvases", "chats"], "default": "canvases"},
                 "target_type": {"type": "string", "enum": ["canvas", "chat"]},
                 "target_id": {"type": "string"},
@@ -1438,27 +1459,49 @@ CORE_TOOLS = [
                 "sort_by": {"type": "string", "enum": ["updated", "first_seen", "title", "type", "project"], "default": "updated"},
                 "preset": {"type": "string", "enum": ["general", "vft"], "default": "general"},
                 "items": {"type": "array", "items": {"type": "object"}},
-                "filename": {"type": "string", "description": "Archive name for upload_zip"},
-                "zip_b64": {"type": "string", "description": "Base64-encoded .zip bytes for upload_zip"},
-                "source_path": {"type": "string", "description": "Optional local .zip path for upload_zip"},
-                "project_name": {"type": "string", "description": "Optional project bucket for upload_zip"},
-                "title": {"type": "string", "description": "Optional display title for upload_zip"},
-                "summary": {"type": "string", "description": "Optional summary for upload_zip"},
-                "tags": {"type": "object", "description": "Optional {Category: [subtags]} map for upload_zip"},
-                "canvas_id": {"type": "string"},
                 "query": {"type": "string", "default": ""},
                 "chat_id": {"type": "string", "default": ""},
                 "workspace": {"type": "string", "default": ""},
                 "limit": {"type": "integer", "default": 25},
-                "path": {"type": "string", "description": "File or folder path for list_files/read_file (inside allowed_folders)"},
-                "glob": {"type": "string", "default": "*", "description": "Optional filename glob for list_files"},
-                "max_per_file": {"type": "integer", "default": 0, "description": "Optional per-file match cap for grep_files (0 = unlimited)"},
-                "files_only": {"type": "boolean", "default": False, "description": "Return unique matching file paths only for grep_files"},
-                "compact": {"type": "boolean", "default": False, "description": "Trim repeated allowed_folders/root fields from list_files/grep_files responses"},
-                "zoom": {"type": "string", "enum": ["line", "word", "sentence", "block"], "default": "line", "description": "Match context zoom window for mode='grep_files'"},
-                "context": {"type": "integer", "description": "Optional window radius for mode='grep_files' (defaults: 0 line, 1 sentence, 10 word, 2 block)"},
-                "zip_entry": {"type": "string", "default": "", "description": "Optional entry path inside a .zip archive for read_file"},
-                "offset": {"type": "integer", "default": 0, "description": "0-based starting line offset for read_file"},
+            },
+        },
+    },
+    {
+        "name": "local_dev",
+        "description": "Local repo files ('list_files', 'read_file', 'grep_files', 'patch_file'), staging/ledger ('read_ledger', 'list_staged', 'apply_staged', 'drop_staged'), tests ('run_tests'), logs ('read_logs'), restarts ('restart_server'), and shortcuts ('setup_shortcuts').",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "setup_shortcuts"], "default": "list_files"},
+                "path": {"type": "string", "description": "File or folder inside allowed_folders"},
+                "items": {"type": "array", "items": {"type": "object"}, "description": "Batch read_file slices or shortcut items"},
+                "query": {"type": "string", "default": ""},
+                "glob": {"type": "string", "default": "*"},
+                "recursive": {"type": "boolean", "default": False},
+                "max_per_file": {"type": "integer", "default": 0},
+                "files_only": {"type": "boolean", "default": False},
+                "compact": {"type": "boolean", "default": False},
+                "zoom": {"type": "string", "enum": ["line", "word", "sentence", "block", "outline"], "default": "line"},
+                "context": {"type": "integer"},
+                "zip_entry": {"type": "string", "default": ""},
+                "offset": {"type": "integer", "default": 0},
+                "start_line": {"type": "integer", "default": 0},
+                "end_line": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 25},
+                "old_text": {"type": "string", "default": ""},
+                "new_text": {"type": "string", "default": ""},
+                "expected_sha256": {"type": "string", "default": ""},
+                "create_if_missing": {"type": "boolean", "default": False},
+                "edits": {"type": "array", "items": {"type": "object"}},
+                "patches": {"type": "array", "items": {"type": "object"}},
+                "reason": {"type": "string", "default": ""},
+                "agent_id": {"type": "string", "default": ""},
+                "staged_id": {"type": "string", "default": ""},
+                "stage": {"type": "boolean", "default": False},
+                "non_blocking": {"type": "boolean", "default": False},
+                "pattern": {"type": "string", "default": "test_*.py"},
+                "lines": {"type": "integer", "default": 100},
             },
         },
     },
@@ -1621,7 +1664,32 @@ def get_compact_tools():
     return core + grouped
 
 
+_SECRET_MASKED_TOOLS = frozenset("""list_recent get_recent_turns search_chats get_chat_by_url get_chat get_chats_bulk get_context_pack get_related continue_chat graph_context concept_evolution unfinished_ideas explain_retrieval find_serendipity_bridges compare_ai_council trace_concept_lineage past_self_critic cross_ai_insights idea_and_lineage fast_recall_draft pack_clipboard_context get_digest build_baton_handoff find_stalled_ideas get_morning_radar""".split())
+
+
+def _mask_secrets_deep(obj):
+    from .ingest import redact_secrets
+    if isinstance(obj, str):
+        return redact_secrets(obj) if len(obj) > 8 else obj
+    if isinstance(obj, list):
+        return [_mask_secrets_deep(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _mask_secrets_deep(v) for k, v in obj.items()}
+    return obj
+
+
 def _call_tool(name: str, args: dict):
+    """Defense in depth: mask secrets in chat-reading tool output, whatever was stored."""
+    out = _call_tool_raw(name, args)
+    if str(name) in _SECRET_MASKED_TOOLS:
+        try:
+            return _mask_secrets_deep(out)
+        except Exception:
+            return out
+    return out
+
+
+def _call_tool_raw(name: str, args: dict):
     args = args if isinstance(args, dict) else {}
     if name in _COMPACT_GROUPS:
         action = str(args.get("action") or "")
@@ -1661,6 +1729,21 @@ def _call_tool(name: str, args: dict):
             name = "build_baton_handoff"
         elif not args.get("chat_name") and (args.get("chat_id") or args.get("url")):
             args = dict(args, chat_name=args.get("chat_id") or args.get("url"))
+    elif name == "local_dev":
+        name = {
+            "list_files": "list_files",
+            "read_file": "read_file",
+            "grep_files": "grep_files",
+            "patch_file": "patch_local_file",
+            "run_tests": "run_local_tests",
+            "restart_server": "request_server_restart",
+            "read_logs": "read_console_logs",
+            "read_ledger": "read_edit_ledger",
+            "list_staged": "list_staged_edits",
+            "apply_staged": "apply_staged_edit",
+            "drop_staged": "drop_staged_edit",
+            "setup_shortcuts": "setup_app_shortcuts",
+        }.get(_mode, "list_files")
     elif name == "canvases":
         if _mode == "upload_zip":
             name = "upload_zip_artifact"
@@ -1761,6 +1844,27 @@ def _call_tool(name: str, args: dict):
                 skill_names=args.get("skill_names") if isinstance(args.get("skill_names"), list) else None,
                 overwrite=bool(args.get("overwrite", True)),
             )
+
+    if name == "request_server_restart":
+        from .self_dev import request_server_restart
+        return request_server_restart(reason=str(args.get("reason") or ""))
+
+    # Waiting-room gate for MCP calls: pass if running, short bounded wait if restarting, fail fast if stopped.
+    if name not in ("read_console_logs", "read_edit_ledger", "list_staged_edits", "apply_staged_edit", "drop_staged_edit"):
+        try:
+            from .self_dev import wait_for_server_ready
+            wr = wait_for_server_ready(max_wait_s=6.0, poll_interval_s=0.5)
+            if not wr.get("ok"):
+                return {
+                    "ok": False,
+                    "state": wr.get("state", "stopped"),
+                    "wait": bool(wr.get("wait", False)),
+                    "retry": bool(wr.get("retry", False)),
+                    "retry_after_s": int(wr.get("retry_after_s", 0)),
+                    "error": wr.get("error") or "Server unavailable",
+                }
+        except Exception:
+            pass
 
     con = connect()
     try:
@@ -3436,7 +3540,7 @@ def _call_tool(name: str, args: dict):
             }
             if req_path:
                 req_parts_lower = {p.lower() for p in Path(req_path).parts}
-                skip_dirs = {d for d in skip_dirs if d.lower() not in req_parts_lower}
+                skip_dirs = {d for d in skip_dirs if d.lower() not in req_parts_lower or d.lower() == ".git"}
             targets = []
             if req_path:
                 raw_p = Path(req_path).expanduser()
@@ -3474,7 +3578,7 @@ def _call_tool(name: str, args: dict):
                         return
                 elif len(matches) >= lim:
                     return
-                if fp.suffix.lower() not in text_exts:
+                if fp.suffix.lower() not in text_exts or _is_protected_path(fp):
                     return
                 if glob_pat != "*" and not fnmatch.fnmatch(fp.name.lower(), glob_pat.lower()):
                     return
@@ -3588,6 +3692,8 @@ def _call_tool(name: str, args: dict):
                         return {"error": "Path is outside configured allowed_folders", "allowed_folders": [str(r) for r in roots]}
                 if not cand.exists() or not cand.is_file():
                     return {"error": f"File not found: {cand}"}
+                if _is_protected_path(cand):
+                    return {"error": f"Access denied to protected file: {cand.name}"}
                 zip_entry = str(spec.get("zip_entry") or "").strip()
                 outline_only = bool(spec.get("outline", False)) or str(spec.get("zoom") or "").strip().lower() == "outline"
                 if outline_only and cand.suffix.lower() != ".zip":
@@ -3769,6 +3875,7 @@ def _call_tool(name: str, args: dict):
                 related_limit=int(args.get("related_limit") or 4),
                 token_budget=int(args.get("token_budget") or 3500),
                 workspace=args.get("workspace"),
+                engine=str(args.get("engine") or "paragon"),
             )
             try:
                 cid = (res.get("chat") or {}).get("id") or res.get("chat_id")
@@ -4050,7 +4157,7 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None, d
         from . import skills_library
         uri = str(params.get("uri") or "")
         slug = uri[len("skill://"):] if uri.startswith("skill://") else uri
-        res = skills_library.get_skill(slug, include_resources=False)
+        res = skills_library.get_skill(slug, include_resources=False, include_local_agents=False)
         if not res.get("ok"):
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": res.get("error", "Skill not found")}}
         return {
@@ -4254,7 +4361,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
         from . import skills_library
         uri = str(params.get("uri") or "")
         slug = uri[len("skill://"):] if uri.startswith("skill://") else uri
-        res = skills_library.get_skill(slug, include_resources=False)
+        res = skills_library.get_skill(slug, include_resources=False, include_local_agents=False)
         if not res.get("ok"):
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": res.get("error", "Skill not found")}}
         return {
@@ -4280,7 +4387,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
 
         try:
             if tname in ("list_canvases", "get_canvas"):
-                con = con_override if con_override is not None else connect(get_workspace_db_path(targs["workspace"]))
+                con = con_override if con_override is not None else connect(workspace=targs["workspace"])
                 try:
                     if tname == "list_canvases":
                         out = _readonly_list_canvases(
@@ -4300,7 +4407,57 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                     if con_override is None:
                         con.close()
             else:
+                # Strip any file-write output paths on read-only share keys
+                for _out_k in ("out_path", "output_path", "save_path"):
+                    targs.pop(_out_k, None)
+                if tname == "get_skill":
+                    targs["include_local_agents"] = False
+                ro_topics = [int(t) for t in ((key_rec or {}).get("topic_ids") or []) if str(t).isdigit()]
+                ro_ws = str((key_rec or {}).get("workspace") or "").strip()
+                if tname == "get_chat":
+                    mode_val = str(targs.get("mode") or "single").strip().lower()
+                    if mode_val not in {"", "single", "recent_turns", "turns"}:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32003,
+                                "message": f"Read-only share key does not permit get_chat mode '{mode_val}'",
+                            },
+                        }
+                    if ro_ws or ro_topics:
+                        chk_con = con_override if con_override is not None else connect(workspace=targs["workspace"])
+                        try:
+                            target_cid, _ = _resolve_chat_id(
+                                chk_con,
+                                chat_id=str(targs.get("chat_id") or targs.get("id") or ""),
+                                url=str(targs.get("url") or ""),
+                                chat_name=str(targs.get("chat_name") or targs.get("title") or ""),
+                            )
+                            if target_cid:
+                                crow = chk_con.execute(
+                                    "SELECT COALESCE(workspace, 'default'), topic_id FROM chats WHERE id = ?",
+                                    (target_cid,),
+                                ).fetchone()
+                                if crow:
+                                    if ro_ws and str(crow[0]) != ro_ws:
+                                        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Chat outside share key workspace"}}
+                                    if ro_topics and (crow[1] is None or int(crow[1]) not in ro_topics):
+                                        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Chat outside share key topic scope"}}
+                        finally:
+                            if con_override is None:
+                                chk_con.close()
+                if tname in ("search_chats", "list_recent") and len(ro_topics) == 1:
+                    targs["topic_id"] = ro_topics[0]
                 out = _call_tool(tname, targs)
+                if tname in ("search_chats", "list_recent") and ro_topics and isinstance(out, dict):
+                    allowed_tset = set(ro_topics)
+                    for lk in ("results", "chats", "items"):
+                        if isinstance(out.get(lk), list):
+                            out[lk] = [
+                                item for item in out[lk]
+                                if isinstance(item, dict) and item.get("topic_id") is not None and int(item["topic_id"]) in allowed_tset
+                            ]
             res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True

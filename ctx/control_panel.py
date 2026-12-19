@@ -303,6 +303,104 @@ def _check_canvas_activity_event(
     return False
 
 
+def _resolve_dev_runner_info(root_dir: Path) -> tuple[Path, int]:
+    """Return (dev_runner_dir, port) from config.json with safe defaults."""
+    import urllib.parse
+
+    dr_dir = root_dir.parent / "dev_runner_mcp"
+    dr_port = 8770
+    cfg_path = root_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                raw_dir = str(cfg.get("dev_runner_dir") or "").strip()
+                if raw_dir:
+                    dr_dir = Path(raw_dir)
+                raw_url = str(cfg.get("dev_runner_url") or "").strip()
+                if raw_url:
+                    parsed = urllib.parse.urlparse(raw_url)
+                    if parsed.port:
+                        dr_port = int(parsed.port)
+        except Exception:
+            pass
+    return dr_dir, dr_port
+
+
+def _is_tcp_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def start_dev_runner_process(root_dir: Path, log_cb: Callable[[str], None] | None = None) -> subprocess.Popen | None:
+    """Launch companion dev_runner_mcp as a detached independent process."""
+    dr_dir, _ = _resolve_dev_runner_info(root_dir)
+    if not dr_dir.is_dir():
+        if log_cb:
+            log_cb(f"[dev-runner] Folder not found: {dr_dir}")
+        return None
+    bat = dr_dir / "start_dev_runner.bat"
+    venv_py = dr_dir / ".venv" / "Scripts" / "python.exe"
+    server_py = dr_dir / "server.py"
+    if bat.is_file() and platform.system().lower() == "windows":
+        cmd = ["cmd.exe", "/c", str(bat)]
+    elif venv_py.is_file() and server_py.is_file():
+        cmd = [str(venv_py), str(server_py)]
+    elif server_py.is_file():
+        cmd = [sys.executable, str(server_py)]
+    else:
+        if log_cb:
+            log_cb(f"[dev-runner] No start_dev_runner.bat or server.py found in {dr_dir}")
+        return None
+
+    kwargs: dict[str, Any] = {
+        "cwd": str(dr_dir),
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+    }
+    if platform.system().lower() == "windows":
+        flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+        if log_cb:
+            log_cb(f"[dev-runner] Started independent process (PID {proc.pid}) from {dr_dir}")
+        return proc
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"[dev-runner] Failed to start: {exc}")
+        return None
+
+
+def stop_dev_runner_process(proc: subprocess.Popen | None, log_cb: Callable[[str], None] | None = None) -> bool:
+    """Stop the tracked dev_runner_mcp process without affecting Chat Context."""
+    if proc is None or proc.poll() is not None:
+        if log_cb:
+            log_cb("[dev-runner] No managed Dev Runner process is running.")
+        return False
+    pid = proc.pid
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.5)
+    except Exception:
+        terminate_pid(pid)
+    if log_cb:
+        log_cb(f"[dev-runner] Stopped process (PID {pid}).")
+    return True
+
+
 def open_app_popup(
     url: str,
     width: int = 1220,
@@ -793,6 +891,32 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
     make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
 
+    # Row 2b: Optional companion Dev Runner (:8770) independent process control
+    dr_dir_init, dr_port_init = _resolve_dev_runner_info(ctrl.root_dir)
+    dev_runner_state: dict[str, Any] = {"proc": None, "last_probe": 0.0, "port": dr_port_init, "dir": dr_dir_init}
+    row_dev = tk.Frame(top, bg=PANEL)
+    row_dev.pack(fill="x", padx=12, pady=(0, 8))
+    dr_dot = tk.Label(row_dev, text="●", bg=PANEL, fg=MUTED, font=("Segoe UI", 11))
+    dr_dot.pack(side="left")
+    dr_lbl = tk.Label(row_dev, text=f"Dev Runner (:{dr_port_init}): STOPPED", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
+    dr_lbl.pack(side="left", padx=(4, 8))
+
+    def _start_dev_runner() -> None:
+        if dev_runner_state["proc"] is not None and dev_runner_state["proc"].poll() is None:
+            log_q.put(f"[dev-runner] Already running (PID {dev_runner_state['proc'].pid}).")
+            return
+        dev_runner_state["proc"] = start_dev_runner_process(ctrl.root_dir, log_cb=log_q.put)
+        dev_runner_state["last_probe"] = 0.0
+
+    def _stop_dev_runner() -> None:
+        stopped = stop_dev_runner_process(dev_runner_state["proc"], log_cb=log_q.put)
+        if stopped:
+            dev_runner_state["proc"] = None
+        dev_runner_state["last_probe"] = 0.0
+
+    make_btn(row_dev, "Start Dev", lambda: run_bg(_start_dev_runner), bg="#14532d", fg="#bbf7d0").pack(side="left", padx=(0, 3))
+    make_btn(row_dev, "Stop Dev", lambda: run_bg(_stop_dev_runner), bg="#7f1d1d", fg="#fecaca").pack(side="left", padx=3)
+
     # Row 3: MCP Self-Dev & Git Checkpoint Safety
     from .self_dev import (
         git_checkpoint,
@@ -1175,7 +1299,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             st_json = latest_info.get("status")
             if st_json:
                 counts = st_json.get("counts") or {}
-                counts_lbl.configure(text=f"{counts.get('chats', 0)} chats · {counts.get('canvases', 0)} canvases")
+                idx_files = int(counts.get("indexed_files", 0) or 0)
+                if idx_files > 0:
+                    counts_lbl.configure(text=f"{counts.get('chats', 0)} chats · {counts.get('canvases', 0)} canvases · {idx_files} files")
+                else:
+                    counts_lbl.configure(text=f"{counts.get('chats', 0)} chats · {counts.get('canvases', 0)} canvases")
                 st_disk = st_json.get("storage") or {}
                 if st_disk:
                     disk_lbl.configure(text=f"Disk: {st_disk.get('total_human', '0 B')} ({st_disk.get('media_files', 0)} imgs)")
@@ -1224,6 +1352,19 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 else:
                     tunnel_lbl.configure(text=f"Tunnel: Offline (local :{port})", fg=MUTED)
                     state_cache["mcp_url"] = f"{ctrl.base_url}/mcp"
+
+        now_ts = time.time()
+        if (now_ts - dev_runner_state["last_probe"]) >= 3.0:
+            dev_runner_state["last_probe"] = now_ts
+            _, dr_port = _resolve_dev_runner_info(ctrl.root_dir)
+            dev_runner_state["port"] = dr_port
+            alive = _is_tcp_port_open(dr_port)
+            if alive:
+                dr_dot.configure(fg=GREEN)
+                dr_lbl.configure(text=f"Dev Runner (:{dr_port}): RUNNING", fg=GREEN)
+            else:
+                dr_dot.configure(fg=MUTED)
+                dr_lbl.configure(text=f"Dev Runner (:{dr_port}): STOPPED", fg=MUTED)
 
         root.after(200, ui_tick)
 

@@ -67,7 +67,7 @@ _SELECTION_ECHO_RE = re.compile(r"^\s*Selection\s+\d+\s*[:.\-]?\s*", re.IGNORECA
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 _CURRENT_ALIASES: frozenset[str] = frozenset({
-    "current", "this", "this chat", "active", "active tab", "active chat", "current chat", "current tab",
+    "", "here", "current", "this", "this chat", "active", "active tab", "active chat", "current chat", "current tab",
 })
 
 
@@ -127,13 +127,17 @@ def _truncate(text: str, max_chars: int = 220, suffix: str = "...") -> str:
 
 def _table_exists(con: sqlite3.Connection, name: str) -> bool:
     try:
-        row = con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (name,),
-        ).fetchone()
-        return row is not None
-    except sqlite3.Error:
-        return False
+        from .db import table_exists_any
+        return table_exists_any(con, name)
+    except Exception:
+        try:
+            row = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name=?",
+                (name,),
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
 
 
 def _table_columns(con: sqlite3.Connection, name: str) -> set[str]:
@@ -2255,8 +2259,8 @@ def build_bm25f_corpus_index(con: sqlite3.Connection) -> dict[str, Any]:
 
 
 _BM25F_CACHE_LOCK = threading.Lock()
-_BM25F_INDEX_CACHE: OrderedDict[tuple[str, int, int, str, int], dict[str, Any]] = OrderedDict()
-_BM25F_CACHE_MAX = 6
+_BM25F_INDEX_CACHE: OrderedDict[str, tuple[tuple[int, int, str, int], dict[str, Any]]] = OrderedDict()
+_BM25F_CACHE_MAX = 2
 
 
 def invalidate_bm25f_cache() -> None:
@@ -2282,16 +2286,16 @@ def _get_or_build_bm25f_index(con: sqlite3.Connection) -> dict[str, Any]:
     if _table_exists(con, "messages"):
         mr = con.execute("SELECT COUNT(*) FROM messages").fetchone()
         msg_cnt = int(mr[0] or 0) if mr else 0
-    cache_key = (db_file, data_ver, int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
+    ver_key = (data_ver, int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
     with _BM25F_CACHE_LOCK:
-        cached = _BM25F_INDEX_CACHE.get(cache_key)
-        if cached is not None:
-            _BM25F_INDEX_CACHE.move_to_end(cache_key)
-            return cached
+        entry = _BM25F_INDEX_CACHE.get(db_file)
+        if entry is not None and entry[0] == ver_key:
+            _BM25F_INDEX_CACHE.move_to_end(db_file)
+            return entry[1]
     idx = build_bm25f_corpus_index(con)
     with _BM25F_CACHE_LOCK:
-        _BM25F_INDEX_CACHE[cache_key] = idx
-        _BM25F_INDEX_CACHE.move_to_end(cache_key)
+        _BM25F_INDEX_CACHE[db_file] = (ver_key, idx)
+        _BM25F_INDEX_CACHE.move_to_end(db_file)
         while len(_BM25F_INDEX_CACHE) > _BM25F_CACHE_MAX:
             _BM25F_INDEX_CACHE.popitem(last=False)
     return idx
@@ -3277,16 +3281,16 @@ def _render_continuation_brief(
     title_clean = _soften_profanity(chat_meta["title"])
     lines.append(f"# Continuation Dossier: {title_clean}")
     lines.append(
-        f"- **Source**: `{chat_meta['source']}` | **Archetype**: `{archetype_name}` | "
-        f"**Stored Msgs**: {chat_meta.get('stored_msgs', 0)} | **Tags**: {', '.join(topic_tags)}"
+        f"- **Source**: `{chat_meta['source']}` | **Stored Msgs**: {chat_meta.get('stored_msgs', 0)}"
     )
-    if original_goal:
+    _conn_pill_re = re.compile(r"^\s*connecting\s+to\s+[A-Za-z0-9 _.-]{1,60}\s*$", re.I)
+    if original_goal and not _conn_pill_re.match(original_goal.strip()):
         lines.append(f"- **Original Goal**: {original_goal}")
-    if psochic_summary.get("user_turns_scored", 0) > 0:
-        lines.append(
-            f"- **Psochic Telemetry**: mean upsilon={psochic_summary['mean_upsilon']}, "
-            f"mean psi={psochic_summary['mean_psi']}"
-        )
+
+    def _clean_brief_text(s: str) -> str:
+        s = re.sub(r"(?:\s*>\s*){2,}", " ", s or "")
+        s = re.sub(r"^\s*>\s*", "", s)
+        return s.strip()
 
     def _append_section(header: str, items: list[str], max_section_chars: int) -> None:
         if not items:
@@ -3317,15 +3321,23 @@ def _render_continuation_brief(
     _append_section("## Linked Canvases", canvas_lines, int(max_chars * 0.10))
 
     rel_lines = [
-        f"{r['title']} (`{r['source']}`, score={r['score']}): {r['relation_reason']}"
+        f"{r['title']} (`{r['source']}`)"
         for r in related_sessions
     ]
     _append_section("## Related Sessions", rel_lines, int(max_chars * 0.12))
 
-    kf_lines = [f"[#{k['idx']} {k.get('plane', '')} L={k.get('L', 0)}] {k['text']}" for k in middle_keyframes]
+    kf_lines = [
+        f"[#{k['idx']}] {_clean_brief_text(k['text'])}"
+        for k in middle_keyframes
+        if k.get("text") and not _conn_pill_re.match(str(k["text"]).strip())
+    ]
     _append_section("## Middle Arc Keyframes", kf_lines, int(max_chars * 0.22))
 
-    turn_lines = [f"[#{t['idx']} {t['role']}] {t['text']}" for t in sampled_turns]
+    turn_lines = [
+        f"[#{t['idx']} {t['role']}] {_clean_brief_text(t['text'])}"
+        for t in sampled_turns
+        if t.get("text") and not _conn_pill_re.match(str(t["text"]).strip())
+    ]
     _append_section("## Sampled Turns", turn_lines, max(400, max_chars - sum(len(x) + 1 for x in lines)))
 
     brief = "\n".join(lines).strip()
@@ -3420,6 +3432,7 @@ def continue_chat(
     related_limit: int = 3,
     token_budget: int = 3500,
     workspace: str | None = None,
+    engine: str = "paragon",
 ) -> dict[str, Any]:
     """Attempt 10 — Unified Harvest Paragon continuation engine."""
     t0 = time.perf_counter()
@@ -3535,9 +3548,34 @@ def continue_chat(
         token_budget=token_budget,
     )
 
+    # Zero-LLM v5.7 chronological packet + signed semantic_ledger [STATE] strip
+    v57_packet = ""
+    v57_mode = "PASS_THROUGH"
+    v57_stats: dict[str, Any] = {}
+    semantic_state = ""
+    try:
+        from .continue_v57 import build_v57_packet, extract_semantic_state
+
+        v57_turns = [
+            (int(t.get("idx", i)), str(t.get("role") or "user"), str(t.get("text") or ""))
+            for i, t in enumerate(clean_turns)
+        ]
+        v57_packet, v57_mode, v57_stats = build_v57_packet(
+            str(chat_meta.get("title") or cid),
+            v57_turns,
+        )
+        semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
+    except Exception:
+        pass
+
+    engine_norm = (engine or "paragon").strip().lower()
+    out_brief = v57_packet if (engine_norm == "v57" and v57_packet) else brief
+    out_est_tokens = int(v57_stats.get("v57_tok", est_tokens)) if (engine_norm == "v57" and v57_packet) else est_tokens
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "found": True,
+        "engine": engine_norm,
         "chat": chat_meta,
         "alternate_matches": alternates,
         "archetype": profile.name,
@@ -3567,8 +3605,12 @@ def continue_chat(
             "related_memories": related_memories,
             "memory_notes": related_memories,
         },
-        "continuation_brief": brief,
-        "estimated_tokens": est_tokens,
+        "continuation_brief": out_brief,
+        "estimated_tokens": out_est_tokens,
+        "v57_packet": v57_packet,
+        "v57_mode": v57_mode,
+        "v57_stats": v57_stats,
+        "semantic_state": semantic_state,
         "token_budget": token_budget,
         "latency_ms": elapsed_ms,
     }
@@ -3587,6 +3629,7 @@ class ChatContinuationEngine:
         related_limit: int = 3,
         token_budget: int = 3500,
         workspace: str | None = None,
+        engine: str = "paragon",
     ) -> dict[str, Any]:
         return continue_chat(
             self.con,
@@ -3595,6 +3638,7 @@ class ChatContinuationEngine:
             related_limit=related_limit,
             token_budget=token_budget,
             workspace=workspace,
+            engine=engine,
         )
 
 

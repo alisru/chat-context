@@ -717,13 +717,22 @@ class ProductionSearchEngine:
         return None
 
     @staticmethod
-    def _db_data_version(con: sqlite3.Connection) -> Tuple[int, int]:
+    def _db_data_version(con: sqlite3.Connection) -> Tuple[int, int, int]:
         try:
             row = con.execute("PRAGMA data_version").fetchone()
             dv = int(row[0]) if row else 0
-            return (dv, int(getattr(con, "total_changes", 0)))
+            mtime_ns = 0
+            try:
+                dl = con.execute("PRAGMA database_list").fetchone()
+                db_file = str(dl[2] or "") if dl else ""
+                if db_file:
+                    import os as _os
+                    mtime_ns = _os.stat(db_file).st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            return (dv, int(getattr(con, "total_changes", 0)), mtime_ns)
         except sqlite3.Error:
-            return (0, 0)
+            return (0, 0, 0)
 
     @staticmethod
     def _build_phonetic_vocab(
@@ -2022,8 +2031,11 @@ class ProductionSearchEngine:
                                 bg_sample_scores = cand_dots[fin_mask & np.isfinite(cand_dots)].astype(np.float64)
                             else:
                                 abtt_i8 = np.clip(np.rint(abtt_mat * 127.0), -127, 127).astype(np.int8)
-                                q_i8 = np.clip(np.rint(q_abtt * 127.0), -127, 127).astype(np.int8)
-                                approx = abtt_i8.astype(np.float32) @ q_i8.astype(np.float32)
+                                q_i8 = np.clip(np.rint(q_abtt * 127.0), -127, 127).astype(np.float32)
+                                approx = np.empty(len(abtt_i8), dtype=np.float32)
+                                for _s in range(0, len(abtt_i8), 8192):
+                                    _e = min(_s + 8192, len(abtt_i8))
+                                    approx[_s:_e] = abtt_i8[_s:_e].astype(np.float32) @ q_i8
                                 if allowed_mask is not None:
                                     approx[~allowed_mask] = np.float32(-np.inf)
                                 k_over = min(self.int8_oversample, n_valid - 1)

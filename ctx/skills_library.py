@@ -628,7 +628,7 @@ def harvest_from_payload(
             parsed = _skill_md_from_card(ctitle, ccontent, allow_placeholder=True)
             if parsed:
                 slug, raw_name, _desc, full_md = parsed
-                if slug in {"delete-draft", "discard-draft", "edit-draft", "send-email", "cancel", "copy-code"}:
+                if slug in {"delete-draft", "discard-draft", "edit-draft", "send-email", "cancel", "copy-code", "run-command"}:
                     continue
                 dest_dir = lib_dir / slug
                 dest_md = dest_dir / "SKILL.md"

@@ -13,6 +13,8 @@ import re
 import sqlite3
 import threading
 import time
+from .db import resolve_canvas_content
+from .storage_codec import decompress_text, reconstruct_chunks
 from .text_hygiene import (
     clean_display_snippet,
     noise_score,
@@ -745,7 +747,8 @@ class FastRecallService:
                 c.n_msgs,
                 c.workspace,
                 ch.text,
-                bm25(chunks_fts) AS rank
+                bm25(chunks_fts) AS rank,
+                ch.id AS chunk_id
             FROM chunks_fts
             JOIN chunks ch ON ch.rowid = chunks_fts.rowid
             JOIN chats c ON c.id = chunks_fts.chat_id
@@ -784,6 +787,14 @@ class FastRecallService:
             except sqlite3.OperationalError:
                 return None
 
+        empty_cids = [int(row[9]) for row in rows if not decompress_text(row[7])]
+        recon_map: dict[int, str] = {}
+        if empty_cids:
+            try:
+                recon_map = reconstruct_chunks(active_con, empty_cids)
+            except Exception:
+                recon_map = {}
+
         best_by_chat: dict[str, ChatHit] = {}
         for row in rows:
             chat_id = str(row[0] or "")
@@ -793,7 +804,8 @@ class FastRecallService:
             if norm_exclude_url and normalize_url(url) == norm_exclude_url:
                 continue
 
-            full_text = str(row[7] or "")
+            dec_txt = decompress_text(row[7])
+            full_text = dec_txt if dec_txt else recon_map.get(int(row[9]), "")
             if noise_score(full_text) >= 0.45:
                 continue
 
@@ -1411,7 +1423,7 @@ class FastRecallService:
         try:
             row = active_con.execute(
                 """
-                SELECT substr(ch.text, 1, 2000)
+                SELECT ch.id, ch.text
                 FROM chunks_fts
                 JOIN chunks ch ON ch.rowid = chunks_fts.rowid
                 WHERE chunks_fts MATCH ?
@@ -1420,10 +1432,14 @@ class FastRecallService:
                 """,
                 (fts_q,),
             ).fetchone()
-            if row and row[0]:
-                snip, _ = _extract_assistant_focus(str(row[0]), [t.lower() for t in tokens], max_chars=max_chars)
-                if len(snip) >= 25:
-                    return _MARKUP_STRIP_RE.sub("", snip)
+            if row:
+                raw_t = decompress_text(row[1])
+                if not raw_t:
+                    raw_t = reconstruct_chunks(active_con, [int(row[0])]).get(int(row[0]), "")
+                if raw_t:
+                    snip, _ = _extract_assistant_focus(raw_t, [t.lower() for t in tokens], max_chars=max_chars)
+                    if len(snip) >= 25:
+                        return _MARKUP_STRIP_RE.sub("", snip)
         except sqlite3.OperationalError:
             pass
         return ""
@@ -1734,12 +1750,16 @@ class FastRecallService:
             excerpt = ""
             try:
                 c_row = active_con.execute(
-                    "SELECT substr(text, 1, 2000) FROM chunks WHERE chat_id = ? ORDER BY idx ASC LIMIT 1",
+                    "SELECT id, text FROM chunks WHERE chat_id = ? ORDER BY idx ASC LIMIT 1",
                     (cid,),
                 ).fetchone()
-                if c_row and c_row[0]:
-                    excerpt, _ = _extract_assistant_focus(str(c_row[0]), [q_low], max_chars=260)
-                    excerpt = _MARKUP_STRIP_RE.sub("", excerpt)
+                if c_row:
+                    raw_ct = decompress_text(c_row[1])
+                    if not raw_ct:
+                        raw_ct = reconstruct_chunks(active_con, [int(c_row[0])]).get(int(c_row[0]), "")
+                    if raw_ct:
+                        excerpt, _ = _extract_assistant_focus(raw_ct, [q_low], max_chars=260)
+                        excerpt = _MARKUP_STRIP_RE.sub("", excerpt)
             except sqlite3.OperationalError:
                 pass
             snip = _clean_snippet(excerpt, max_chars=165) if len(excerpt) >= 20 else f"{n_msgs} messages in {src}"
@@ -1939,6 +1959,16 @@ class FastRecallService:
         ws_ch = " AND COALESCE(c.workspace, 'default') = ?" if ws else ""
 
         def _ingest_chat_rows(rows: list[Any], score_bonus: float = 0.0) -> None:
+            empty_cids = []
+            for r in rows:
+                if len(r) > 9 and r[9] is not None and not decompress_text(r[7]):
+                    empty_cids.append(int(r[9]))
+            recon_m: dict[int, str] = {}
+            if empty_cids:
+                try:
+                    recon_m = reconstruct_chunks(active_con, empty_cids)
+                except Exception:
+                    recon_m = {}
             for r in rows:
                 cid = str(r[0] or "")
                 if not cid:
@@ -1951,7 +1981,10 @@ class FastRecallService:
                 started = str(r[4] or "")[:10]
                 updated = str(r[5] or "")[:10]
                 n_msgs = int(r[6] or 0)
-                chunk_text = str(r[7] or "")
+                dec_ct = decompress_text(r[7])
+                if not dec_ct and len(r) > 9 and r[9] is not None:
+                    dec_ct = recon_m.get(int(r[9]), "")
+                chunk_text = dec_ct[:3200]
                 bm25_val = float(r[8]) if len(r) > 8 and r[8] is not None else 0.0
                 excerpt, _ = _extract_assistant_focus(chunk_text, terms, max_chars=520)
                 excerpt = _MARKUP_STRIP_RE.sub("", excerpt).strip()
@@ -1980,8 +2013,9 @@ class FastRecallService:
             t_rows = active_con.execute(
                 f"""
                 SELECT c.id, c.title, c.source, c.url, c.started, c.updated, c.n_msgs,
-                       COALESCE((SELECT substr(ch.text, 1, 3000) FROM chunks ch WHERE ch.chat_id = c.id ORDER BY ch.idx ASC LIMIT 1), '') AS txt,
-                       0.0 AS rank
+                       COALESCE((SELECT ch.text FROM chunks ch WHERE ch.chat_id = c.id ORDER BY ch.idx ASC LIMIT 1), '') AS txt,
+                       0.0 AS rank,
+                       (SELECT ch.id FROM chunks ch WHERE ch.chat_id = c.id ORDER BY ch.idx ASC LIMIT 1) AS chunk_id
                 FROM chats c
                 WHERE LOWER(COALESCE(c.title, '')) LIKE ?{ws_ch}
                 ORDER BY c.updated DESC
@@ -2005,7 +2039,7 @@ class FastRecallService:
                 f_rows = active_con.execute(
                     f"""
                     SELECT chunks_fts.chat_id, c.title, c.source, c.url, c.started, c.updated, c.n_msgs,
-                           substr(ch.text, 1, 3200), bm25(chunks_fts) AS rank
+                           ch.text, bm25(chunks_fts) AS rank, ch.id AS chunk_id
                     FROM chunks_fts
                     JOIN chunks ch ON ch.rowid = chunks_fts.rowid
                     JOIN chats c ON c.id = chunks_fts.chat_id

@@ -402,11 +402,15 @@ def _rows_to_dicts(cursor: sqlite3.Cursor, rows: Sequence[Any]) -> list[dict[str
 
 
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
-    row = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
+    try:
+        from .db import table_exists_any
+        return table_exists_any(con, table_name)
+    except Exception:
+        row = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
 
 
 def _table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
@@ -1142,7 +1146,8 @@ class CrossSessionReflector:
         scored: list[tuple[float, dict[str, Any]]] = []
 
         for r in rows:
-            blob = f"{r['title']} {r['content']} {r['tags']}"
+            r_content = decompress_text(r["content"])
+            blob = f"{r['title']} {r_content} {r['tags']}"
             overlap = kw_set & set(_keywords(blob, max_terms=24))
             if not overlap:
                 continue
@@ -1150,11 +1155,11 @@ class CrossSessionReflector:
             if target.updated and str(r["updated"] or "") > target.updated:
                 sc += 0.8
             if sc >= 1.2:
-                scored.append((sc, r))
+                scored.append((sc, r, r_content))
 
         scored.sort(key=lambda x: (x[0], str(x[1]["updated"] or "")), reverse=True)
         out: list[dict[str, Any]] = []
-        for _, r in scored[:limit]:
+        for _, r, r_content in scored[:limit]:
             out.append(
                 {
                     "id": r["id"],
@@ -1163,7 +1168,7 @@ class CrossSessionReflector:
                     "pinned": bool(r["pinned"]),
                     "updated": str(r["updated"] or ""),
                     "newer_than_chat": bool(target.updated and str(r["updated"] or "") > target.updated),
-                    "content": _truncate(str(r["content"]), 240),
+                    "content": _truncate(r_content, 240),
                 }
             )
         return out

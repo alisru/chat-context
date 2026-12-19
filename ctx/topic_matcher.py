@@ -1433,11 +1433,22 @@ def find_related_chats_sqlite(
 
     msg_map: Dict[str, List[str]] = defaultdict(list)
     chunk_emb_map: Dict[str, List[np.ndarray]] = defaultdict(list)
+    has_ce = False
     try:
-        cand_chunk_rows = con.execute(
-            f"SELECT id, chat_id, idx, text, emb FROM chunks WHERE chat_id IN ({ph}) AND idx < 4 ORDER BY chat_id, idx ASC",
-            tuple(cand_id_list),
-        ).fetchall()
+        has_ce = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone() is not None
+    except Exception:
+        has_ce = False
+    try:
+        if has_ce:
+            cand_chunk_rows = con.execute(
+                f"SELECT c.id, c.chat_id, c.idx, c.text, COALESCE(ce.emb, c.emb) FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id WHERE c.chat_id IN ({ph}) AND c.idx < 4 ORDER BY c.chat_id, c.idx ASC",
+                tuple(cand_id_list),
+            ).fetchall()
+        else:
+            cand_chunk_rows = con.execute(
+                f"SELECT id, chat_id, idx, text, emb FROM chunks WHERE chat_id IN ({ph}) AND idx < 4 ORDER BY chat_id, idx ASC",
+                tuple(cand_id_list),
+            ).fetchall()
     except Exception:
         cand_chunk_rows = []
     empty_cand_cids: List[int] = []
@@ -1461,10 +1472,13 @@ def find_related_chats_sqlite(
     q_embs: List[np.ndarray] = []
     if cid:
         try:
-            for r in con.execute(
-                "SELECT emb FROM chunks WHERE chat_id=? AND emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384) ORDER BY idx ASC LIMIT 6",
-                (cid,),
-            ).fetchall():
+            q_sql = (
+                "SELECT COALESCE(ce.emb, c.emb) AS e FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                "WHERE c.chat_id=? AND COALESCE(ce.emb, c.emb) IS NOT NULL AND length(COALESCE(ce.emb, c.emb)) IN (388, 386, 1536, 768, 384) ORDER BY c.idx ASC LIMIT 6"
+                if has_ce
+                else "SELECT emb FROM chunks WHERE chat_id=? AND emb IS NOT NULL AND length(emb) IN (388, 386, 1536, 768, 384) ORDER BY idx ASC LIMIT 6"
+            )
+            for r in con.execute(q_sql, (cid,)).fetchall():
                 dec = _decode_emb_blob(r[0])
                 if dec is not None:
                     q_embs.append(dec)

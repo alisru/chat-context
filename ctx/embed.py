@@ -5,11 +5,13 @@ import hashlib
 import inspect
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import numpy as np
 
 from .storage_codec import (
+    compress_text,
     decode_emb_batch,
     decode_emb_blob,
     decompress_text,
@@ -28,12 +30,29 @@ _reranker = None
 _reranker_unavailable = False
 _model_lock = threading.RLock()
 _unload_timer = None
+_active_inferences = 0
+
+
+def _trim_working_set() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetProcessWorkingSetSize(
+                ctypes.windll.kernel32.GetCurrentProcess(),
+                ctypes.c_size_t(-1),
+                ctypes.c_size_t(-1),
+            )
+        except Exception:
+            pass
 
 
 def unload_model():
     """Release the ONNX embedding & reranker models from RAM when idle."""
     global _model, _reranker, _unload_timer
     with _model_lock:
+        if _active_inferences > 0:
+            _schedule_unload()
+            return
         if _unload_timer is not None:
             _unload_timer.cancel()
             _unload_timer = None
@@ -46,6 +65,7 @@ def unload_model():
             freed = True
         if freed:
             gc.collect()
+            _trim_working_set()
 
 
 def _schedule_unload():
@@ -162,7 +182,23 @@ def reranker():
         if _reranker is None:
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
-                _reranker = _init_fastembed_local_first(TextCrossEncoder, RERANKER_MODEL_NAME, threads=2)
+                try:
+                    _reranker = _init_fastembed_local_first(
+                        TextCrossEncoder,
+                        RERANKER_MODEL_NAME,
+                        threads=2,
+                        providers=[
+                            (
+                                "CPUExecutionProvider",
+                                {
+                                    "arena_extend_strategy": "kSameAsRequested",
+                                    "enable_cpu_mem_arena": False,
+                                },
+                            )
+                        ],
+                    )
+                except Exception:
+                    _reranker = _init_fastembed_local_first(TextCrossEncoder, RERANKER_MODEL_NAME, threads=2)
             except Exception as e:
                 print(f"[embed] Cross-encoder reranker unavailable ({e}); using RRF scores.")
                 _reranker_unavailable = True
@@ -173,11 +209,14 @@ def reranker():
 
 def rerank_texts(query: str, documents: list[str]) -> list[float] | None:
     """Return cross-encoder relevance scores aligned to `documents`, or None on fallback."""
+    global _active_inferences
     if not query or not documents:
         return None
-    rr = reranker()
-    if rr is None:
-        return None
+    with _model_lock:
+        rr = reranker()
+        if rr is None:
+            return None
+        _active_inferences += 1
     try:
         scores = list(rr.rerank(query, documents))
         return [float(s) for s in scores]
@@ -185,20 +224,25 @@ def rerank_texts(query: str, documents: list[str]) -> list[float] | None:
         print(f"[embed] Rerank failed ({e}); falling back to RRF.")
         return None
     finally:
+        with _model_lock:
+            _active_inferences = max(0, _active_inferences - 1)
         _schedule_unload()
 
 
 def embed_texts(texts):
+    global _active_inferences
     texts_list = list(texts) if texts is not None else []
     if not texts_list:
         return np.zeros((0, 384), dtype=np.float32)
+    with _model_lock:
+        emb_model = model()
+        _active_inferences += 1
     try:
         # Bucket by string length so short chunks are not padded to 512 tokens,
         # and run bounded ONNX micro-batches (batch_size=8) in slices of 32.
         n = len(texts_list)
         order = sorted(range(n), key=lambda i: len(texts_list[i]))
         out = np.empty((n, 384), dtype=np.float32)
-        emb_model = model()
         for s in range(0, n, 32):
             _schedule_unload()
             sub_idx = order[s : s + 32]
@@ -215,6 +259,8 @@ def embed_texts(texts):
             out[sub_idx] = vecs / np.clip(norms, 1e-9, None)
         return out
     finally:
+        with _model_lock:
+            _active_inferences = max(0, _active_inferences - 1)
         _schedule_unload()
 
 
@@ -444,7 +490,7 @@ def insert_chat_chunks(
         else:
             cur = con.execute(
                 "INSERT INTO chunks(chat_id, idx, text, emb) VALUES(?,?,?,?)",
-                (chat_id, i, c, chunk_emb),
+                (chat_id, i, compress_text(c), chunk_emb),
             )
         new_id = cur.lastrowid
         if has_ce:
@@ -472,7 +518,6 @@ def embed_pending(con, progress=None, on_batch=None):
         nonlocal embedded_count, since_notify, pending_items, pending_chunks_total
         if not pending_items:
             return
-        _ensure_chunk_emb_cache(con)
         slices = []
         sha_to_text: dict[bytes, str] = {}
         for cid, chs, sp in pending_items:
@@ -482,12 +527,17 @@ def embed_pending(con, progress=None, on_batch=None):
                     sha_to_text[sh] = c
             slices.append((cid, chs, sp, c_shas))
 
-        cached_blobs = lookup_chunk_embeddings_cache(con, list(sha_to_text.keys()))
+        has_cache_tbl = (
+            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_emb_cache'").fetchone()
+            is not None
+        )
+        cached_blobs = lookup_chunk_embeddings_cache(con, list(sha_to_text.keys())) if has_cache_tbl else {}
         missing_shas = [sh for sh in sha_to_text if sh not in cached_blobs]
         if missing_shas:
             for b in range(0, len(missing_shas), 64):
                 b_shas = missing_shas[b : b + 64]
                 b_vecs = embed_texts([sha_to_text[sh] for sh in b_shas])
+                _ensure_chunk_emb_cache(con)
                 now_ts = time.time()
                 cache_rows: list[tuple[bytes, bytes, float]] = []
                 for k_i, sh in enumerate(b_shas):
@@ -569,6 +619,10 @@ def embed_pending(con, progress=None, on_batch=None):
     if since_notify > 0 and on_batch is not None:
         on_batch()
     if embedded_count > 0:
+        try:
+            con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
         gc.collect()
     return embedded_count
 

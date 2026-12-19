@@ -99,8 +99,8 @@ class TestV280ParableAndBulk(unittest.TestCase):
     def test_sql_role_filter_before_limit_and_exclude_subagents(self):
         core_list = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
         full_list = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, full=True)["result"]["tools"]
-        self.assertEqual(len(core_list), 12)
-        self.assertEqual(len(full_list), 63)
+        self.assertEqual(len(core_list), 13)
+        self.assertEqual(len(full_list), 64)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

@@ -408,15 +408,23 @@ def _reconstruct_from_messages(
     return title_prefix + "\n\n".join(parts)
 
 
-_CHUNKS_SPANS_CACHE: dict[tuple[int, int], bool] = {}
+_CHUNKS_SPANS_CACHE: dict[tuple[str, int], bool] = {}
 
 
 def _chunks_has_spans(con) -> bool:
     try:
+        db_row = con.execute("PRAGMA database_list").fetchone()
+        db_file = str(db_row[2] or "") if db_row else ""
+    except Exception:
+        db_file = ""
+    if not db_file:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)")}
+        return {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
+    try:
         schema_ver = int(con.execute("PRAGMA schema_version").fetchone()[0])
     except Exception:
         schema_ver = -1
-    cache_key = (id(con), schema_ver)
+    cache_key = (db_file, schema_ver)
     cached = _CHUNKS_SPANS_CACHE.get(cache_key)
     if cached is not None:
         return cached

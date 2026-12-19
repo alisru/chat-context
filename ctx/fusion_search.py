@@ -855,28 +855,37 @@ class FourArmFusionEngine:
             if tokens:
                 like_sql = " OR ".join("LOWER(n.label) LIKE ?" for _ in tokens)
                 t_params: list[Any] = [f"%{t}%" for t in tokens]
-                if workspace is not None:
-                    q_seed_t = (
-                        f"SELECT n.id FROM kg_nodes n "
-                        f"LEFT JOIN chats ch ON n.node_type = 'chat' AND ch.id = n.ref_id "
-                        f"LEFT JOIN canvases cv ON n.node_type = 'canvas' AND cv.id = n.ref_id "
-                        f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
-                        f"WHERE ({like_sql}) "
-                        f"AND ("
-                        f"  (n.node_type = 'chat' AND ch.id IS NOT NULL AND COALESCE(ch.workspace, 'default') = ?) "
-                        f"  OR (n.node_type = 'canvas' AND cv.id IS NOT NULL AND COALESCE(cv.workspace, 'default') = ?) "
-                        f"  OR (n.node_type IN ('note', 'memory_note', 'memory') AND mn.id IS NOT NULL AND COALESCE(mn.workspace, 'default') = ?) "
-                        f"  OR n.node_type NOT IN ('chat', 'canvas', 'note', 'memory_note', 'memory')"
-                        f") LIMIT 50"
-                    )
-                    t_params.extend([workspace, workspace, workspace])
-                    tok_rows = self.conn.execute(q_seed_t, t_params).fetchall()
-                else:
-                    tok_rows = self.conn.execute(
-                        f"SELECT n.id FROM kg_nodes n WHERE {like_sql} LIMIT 50", t_params
-                    ).fetchall()
-                for (nid,) in tok_rows:
-                    seed_node_ids.add(int(nid))
+        try:
+            from .db import table_exists_any
+            has_cv_tbl = table_exists_any(self.conn, "canvases")
+        except Exception:
+            has_cv_tbl = False
+        cv_join = "LEFT JOIN canvases cv ON n.node_type = 'canvas' AND cv.id = n.ref_id " if has_cv_tbl else ""
+        cv_ws_expr = "cv.workspace" if has_cv_tbl else "NULL"
+        cv_ws_check = "(n.node_type = 'canvas' AND cv.id IS NOT NULL AND COALESCE(cv.workspace, 'default') = ?)" if has_cv_tbl else "(n.node_type = 'canvas' AND 1 = 0)"
+        try:
+            if workspace is not None:
+                q_seed_t = (
+                    f"SELECT n.id FROM kg_nodes n "
+                    f"LEFT JOIN chats ch ON n.node_type = 'chat' AND ch.id = n.ref_id "
+                    f"{cv_join}"
+                    f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
+                    f"WHERE ({like_sql}) "
+                    f"AND ("
+                    f"  (n.node_type = 'chat' AND ch.id IS NOT NULL AND COALESCE(ch.workspace, 'default') = ?) "
+                    f"  OR {cv_ws_check} "
+                    f"  OR (n.node_type IN ('note', 'memory_note', 'memory') AND mn.id IS NOT NULL AND COALESCE(mn.workspace, 'default') = ?) "
+                    f"  OR n.node_type NOT IN ('chat', 'canvas', 'note', 'memory_note', 'memory')"
+                    f") LIMIT 50"
+                )
+                t_params.extend([workspace, workspace, workspace] if has_cv_tbl else [workspace, workspace])
+                tok_rows = self.conn.execute(q_seed_t, t_params).fetchall()
+            else:
+                tok_rows = self.conn.execute(
+                    f"SELECT n.id FROM kg_nodes n WHERE {like_sql} LIMIT 50", t_params
+                ).fetchall()
+            for (nid,) in tok_rows:
+                seed_node_ids.add(int(nid))
             if not seed_node_ids:
                 return []
             s_list = list(seed_node_ids)[:900]
@@ -887,11 +896,11 @@ class FourArmFusionEngine:
                 edge_sql = (
                     f"SELECT e.rel_type, COALESCE(e.base_weight, 1.0), COALESCE(e.hebbian_weight, 0.0), "
                     f"n.id, n.node_type, n.ref_id, n.label, COALESCE(n.access_count, 0), n.last_accessed, "
-                    f"COALESCE(ch.workspace, cv.workspace, mn.workspace, pch.workspace) AS item_ws "
+                    f"COALESCE(ch.workspace, {cv_ws_expr}, mn.workspace, pch.workspace) AS item_ws "
                     f"FROM kg_edges e "
                     f"JOIN kg_nodes n ON n.id = CASE WHEN e.src_id IN ({ph}) THEN e.dst_id ELSE e.src_id END "
                     f"LEFT JOIN chats ch ON n.node_type = 'chat' AND ch.id = n.ref_id "
-                    f"LEFT JOIN canvases cv ON n.node_type = 'canvas' AND cv.id = n.ref_id "
+                    f"{cv_join}"
                     f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
                     f"LEFT JOIN chats pch ON pch.id = e.provenance_chat_id "
                     f"WHERE (e.src_id IN ({ph}) OR e.dst_id IN ({ph})) "
@@ -903,13 +912,13 @@ class FourArmFusionEngine:
                     edge_sql += (
                         "AND ("
                         "  (n.node_type = 'chat' AND ch.id IS NOT NULL AND COALESCE(ch.workspace, 'default') = ?) "
-                        "  OR (n.node_type = 'canvas' AND cv.id IS NOT NULL AND COALESCE(cv.workspace, 'default') = ?) "
+                        f"  OR {cv_ws_check} "
                         "  OR (n.node_type IN ('note', 'memory_note', 'memory') AND mn.id IS NOT NULL AND COALESCE(mn.workspace, 'default') = ?) "
                         "  OR (n.node_type NOT IN ('chat', 'canvas', 'note', 'memory_note', 'memory') "
                         "      AND pch.id IS NOT NULL AND COALESCE(pch.workspace, 'default') = ?)"
                         ") "
                     )
-                    edge_params.extend([workspace, workspace, workspace, workspace])
+                    edge_params.extend([workspace, workspace, workspace, workspace] if has_cv_tbl else [workspace, workspace, workspace])
                 edge_rows.extend(self.conn.execute(edge_sql, edge_params).fetchall())
         except sqlite3.OperationalError:
             return []

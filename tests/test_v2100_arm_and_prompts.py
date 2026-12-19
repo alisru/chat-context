@@ -221,10 +221,11 @@ class TestV2100ArmAndPromptExport(unittest.TestCase):
         finally:
             con.close()
 
-        # Verify version bumps to 2.10.0
-        self.assertEqual(server.app.version, "2.10.0")
+        # Verify version stays in sync across VERSION, app, and extension manifest
+        expected_v = Path("VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(server.app.version, expected_v)
         manifest_v = json.loads(Path("extension/chrome_extension/manifest.json").read_text(encoding="utf-8"))["version"]
-        self.assertEqual(manifest_v, "2.10.0")
+        self.assertEqual(manifest_v, expected_v)
 
     def test_trello_semantic_gluon_projects_subprojects_and_dependencies(self):
         # 1. Add project-wide anti-desire (is_not) on root project "Chat Context"

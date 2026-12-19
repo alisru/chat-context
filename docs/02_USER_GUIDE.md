@@ -65,7 +65,7 @@ python -m ctx.setup_mcp
   }
 }
 ```
-Append `"--full"` to `args` if you want all 56 individual tools exposed flat instead of the default 12-tool compact core (`~2,724` tokens).
+Append `"--full"` to `args` if you want all 64 individual tools exposed flat instead of the default 13-tool compact core (`~2,724` tokens).
 
 **Remote HTTPS MCP (for Gemini web or cloud-hosted MCP clients)**:
 ```bash

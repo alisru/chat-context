@@ -276,6 +276,32 @@ def _exec_ddl_statements(con: sqlite3.Connection, sql_script: str) -> None:
         con.execute(buf.strip())
 
 
+def find_table_schema(con: sqlite3.Connection, name: str) -> str | None:
+    """Return the SQLite schema ('main', 'canvases_db', 'temp', ...) containing table/view `name`, or None."""
+    try:
+        db_rows = con.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        db_rows = [(0, "main", "")]
+    for row in db_rows:
+        schema = str(row[1])
+        master = "sqlite_temp_master" if schema == "temp" else f'"{schema}".sqlite_master'
+        try:
+            hit = con.execute(
+                f"SELECT 1 FROM {master} WHERE type IN ('table', 'view') AND name = ?",
+                (name,),
+            ).fetchone()
+            if hit is not None:
+                return schema
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def table_exists_any(con: sqlite3.Connection, name: str) -> bool:
+    """Return True if table/view `name` exists in main, temp, or any ATTACHed database."""
+    return find_table_schema(con, name) is not None
+
+
 def _fts_indexed_count(con: sqlite3.Connection, fts_table: str) -> int:
     """Return actual number of indexed documents in an external-content FTS5 table.
 
@@ -284,13 +310,10 @@ def _fts_indexed_count(con: sqlite3.Connection, fts_table: str) -> int:
     be inspected instead.
     """
     docsize = f"{fts_table}_docsize"
-    has_docsize = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (docsize,),
-    ).fetchone()
-    if has_docsize:
-        return int(con.execute(f"SELECT count(*) FROM {docsize}").fetchone()[0])
-    return int(con.execute(f"SELECT count(*) FROM {fts_table}").fetchone()[0])
+    ds_schema = find_table_schema(con, docsize)
+    if ds_schema:
+        return int(con.execute(f'SELECT count(*) FROM "{ds_schema}"."{docsize}"').fetchone()[0])
+    return int(con.execute(f'SELECT count(*) FROM "{fts_table}"').fetchone()[0])
 
 
 def _rebuild_chunks_fts(con: sqlite3.Connection) -> None:
@@ -869,7 +892,7 @@ def is_separate_canvases_db() -> bool:
     cfg_file = ROOT / "config.json"
     if cfg_file.exists():
         try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict) and "separate_canvases_db" in cfg:
                 return bool(cfg["separate_canvases_db"])
         except Exception:
@@ -894,18 +917,80 @@ def init_canvases_db(db_path: Path | None = None):
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=30000")
         _exec_ddl_statements(con, CANVASES_STANDALONE_SCHEMA)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(canvases)").fetchall()}
+        for col, col_def in (
+            ("summary", "TEXT DEFAULT ''"),
+            ("tags_json", "TEXT DEFAULT '{}'"),
+            ("project_name", "TEXT DEFAULT ''"),
+            ("first_seen", "TEXT DEFAULT ''"),
+            ("summarized_at", "TEXT DEFAULT ''"),
+        ):
+            if col not in cols:
+                con.execute(f"ALTER TABLE canvases ADD COLUMN {col} {col_def}")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_project ON canvases(project_name, updated DESC)")
+        try:
+            migrate_fts_tokenizers(con)
+        except Exception:
+            pass
         con.commit()
     finally:
         con.close()
 
 
+_BINARY_CANVAS_EXTS = frozenset({
+    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".sqlite", ".sqlite3", ".db", ".wal", ".shm",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".ico",
+    ".pdf", ".bin", ".exe", ".dll", ".pyd", ".pyc", ".pyo", ".npy", ".npz",
+})
+_SENSITIVE_CANVAS_FILENAMES = frozenset({
+    "api_token.txt", "sessions.json", "share_keys.json",
+    "self_dev_config.json", "config.json", ".env",
+})
+
+
+def _is_safe_canvas_disk_path(p: Path) -> bool:
+    if p.suffix.lower() in _BINARY_CANVAS_EXTS:
+        return False
+    if p.name.lower() in _SENSITIVE_CANVAS_FILENAMES:
+        return False
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return False
+    if resolved.name.lower() in _SENSITIVE_CANVAS_FILENAMES:
+        return False
+    safe_roots: list[Path] = [
+        CANVASES_DIR,
+        ROOT / "data" / "canvases",
+        ROOT / "data" / "apps",
+        ROOT / "data" / "uploads",
+        ROOT / "data" / "mcp_uploads",
+        ROOT / "data" / "working_cache",
+        DB_PATH.parent / "canvases",
+        DB_PATH.parent / "apps",
+    ]
+    try:
+        from .config import get_allowed_folders
+        safe_roots.extend(get_allowed_folders())
+    except Exception:
+        pass
+    for base in safe_roots:
+        try:
+            if resolved.is_relative_to(base.resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
-    """Load full canvas text from `file_path` on disk when available; fall back to stored DB content."""
+    """Load full canvas text from `file_path` on disk when safe and text-based; fall back to stored DB content."""
     fp = str(file_path or "").strip()
     if fp:
         try:
             p = Path(fp)
-            if p.is_file():
+            if p.is_file() and _is_safe_canvas_disk_path(p):
                 return p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
@@ -913,11 +998,12 @@ def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
 
 
 def make_canvas_db_content(file_path: str | None, full_content: str) -> str:
-    """Return compact ~400-char preview for DB when `file_path` exists on disk, else full content."""
+    """Return compact ~400-char preview for DB when `file_path` exists on disk as a safe text file, else full content."""
     fp = str(file_path or "").strip()
     if fp:
         try:
-            if Path(fp).is_file():
+            p = Path(fp)
+            if p.is_file() and _is_safe_canvas_disk_path(p):
                 return (full_content or "")[:CANVAS_POINTER_PREVIEW_CHARS]
         except OSError:
             pass
@@ -938,7 +1024,7 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
         con.execute("PRAGMA temp_store = MEMORY")
         con.execute("PRAGMA cache_size = -16384")
         con.execute("PRAGMA mmap_size = 0")
-        if db_path is None and is_separate_canvases_db():
+        if db_path is None and (not workspace or workspace == "default") and is_separate_canvases_db():
             cv_db = get_canvases_db_path()
             if cv_db.resolve() != target_db.resolve():
                 if not cv_db.exists():
@@ -957,13 +1043,17 @@ def connect_canvases(init: bool = False):
     if init or not target_db.exists():
         init_canvases_db(target_db)
     con = sqlite3.connect(target_db, timeout=60, check_same_thread=False)
-    con.row_factory = DecompressingRow
-    con.execute("PRAGMA journal_mode = WAL")
-    con.execute("PRAGMA busy_timeout = 60000")
-    con.execute("PRAGMA synchronous = NORMAL")
-    con.execute("PRAGMA cache_size = -16384")
-    con.execute("PRAGMA mmap_size = 0")
-    return con
+    try:
+        con.row_factory = DecompressingRow
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA busy_timeout = 60000")
+        con.execute("PRAGMA synchronous = NORMAL")
+        con.execute("PRAGMA cache_size = -16384")
+        con.execute("PRAGMA mmap_size = 0")
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict[str, Any]:
@@ -1082,7 +1172,7 @@ def get_scribe_db_path() -> Path:
     cfg_file = ROOT / "config.json"
     if cfg_file.exists():
         try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict) and str(cfg.get("scribe_db_path") or "").strip():
                 return Path(str(cfg["scribe_db_path"]).strip()).expanduser()
         except Exception:

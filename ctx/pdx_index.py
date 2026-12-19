@@ -568,11 +568,22 @@ class IncrementalPDXIndex:
         out: Dict[int, Any] = {}
         ids_list = [int(x) for x in cand_ids]
         batch = 900
+        has_ce = False
+        try:
+            has_ce = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone() is not None
+        except Exception:
+            has_ce = False
         for i in range(0, len(ids_list), batch):
             sl = ids_list[i : i + batch]
             ph = ",".join("?" for _ in sl)
             try:
-                rows = con.execute(f"SELECT id, emb FROM chunks WHERE id IN ({ph})", tuple(sl)).fetchall()
+                if has_ce:
+                    rows = con.execute(
+                        f"SELECT c.id, COALESCE(ce.emb, c.emb) FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id WHERE c.id IN ({ph})",
+                        tuple(sl),
+                    ).fetchall()
+                else:
+                    rows = con.execute(f"SELECT id, emb FROM chunks WHERE id IN ({ph})", tuple(sl)).fetchall()
                 for rid, emb in rows:
                     if emb is not None:
                         out[int(rid)] = emb

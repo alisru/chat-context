@@ -78,6 +78,8 @@ _SECRET_TOKEN_RE = re.compile(
     r"|(?i:\b(?:access_?token|api_?key|secret_?key|aws_secret_access_key|token|secret)[ \t]*[:=][ \t]*['\"]?)[A-Za-z0-9._~+/=-]{16,}"
     r"|(?i:\b(?:username|user)[ \t]*(?:&|and|/)[ \t]*password[ \t]*[:=][ \t]*)[^\r\n]+"
     r"|(?i:\b(?:password|passwd|pwd|pass)[ \t]*[:=][ \t]*)(?:\"[^\"\r\n]{1,120}\"|'[^'\r\n]{1,120}'|[^\s\"'`,;)]{4,})"
+    r"|(?i:\b(?:password|passwd|passphrase)[ \t]+(?:is|was)[ \t]*:?[ \t]*)(?:\"[^\"\r\n]{1,120}\"|'[^'\r\n]{1,120}'|[^\s\"'`,;)]{4,})"
+    r"|(?i:\b(?:log-?in|credentials?|creds)\b[^\r\n]{0,30}?(?:\bis\b|\bare\b|[:=])[ \t]*)[^\s/]{2,64}[ \t]*/[ \t]*\S{4,}"
     r"|(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"
 )
 
@@ -109,12 +111,31 @@ def _strip_private_blocks(text: str) -> str:
     return "".join(out)
 
 
+_PW_VALUE_STOPWORDS = frozenset(
+    "click tap enter type required invalid incorrect wrong reset change changed field hash hashed "
+    "policy must should will here below above link strength protected expired none null empty "
+    "blank unknown stored saved sent set too not your the this that and or".split()
+)
+_PW_TAIL_SPLIT_RE = re.compile(r"[ \t]*(?:[:=]|\bis\b|\bwas\b)[ \t]*", re.I)
+
+
+def _secret_sub(m):
+    """Mask a secret match, but leave UI prose like 'Reset password: click ...' alone."""
+    s = m.group(0)
+    if re.match(r"(?i)(?:password|passwd|pwd|pass|passphrase)\b", s):
+        tail = _PW_TAIL_SPLIT_RE.split(s, maxsplit=1)[-1].strip("\"' \t")
+        first = tail.split(None, 1)[0].lower().rstrip(".,!?") if tail else ""
+        if first in _PW_VALUE_STOPWORDS:
+            return s
+    return "[REDACTED_SECRET]"
+
+
 def redact_secrets(text: str) -> str:
     """Strip nested/unclosed <private> blocks and mask API/JWT/PEM/URL secrets before indexing."""
     if not text:
         return ""
     t = _strip_private_blocks(text)
-    return _SECRET_TOKEN_RE.sub("[REDACTED_SECRET]", t)
+    return _SECRET_TOKEN_RE.sub(_secret_sub, t)
 
 
 def sanitize_scraped_turn(role: str, text: str) -> str:
@@ -566,7 +587,10 @@ def merge_messages(existing_msgs: list, incoming_msgs: list) -> list:
         return list(existing_msgs)
 
     def _norm(t: str) -> str:
-        return re.sub(r"\s+", " ", (t or "").strip())
+        s = (t or "").strip()
+        s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u2032", "'")
+        s = s.replace("\u201c", '"').replace("\u201d", '"').replace("\u2033", '"')
+        return re.sub(r"\s+", " ", s)
 
     merged = list(existing_msgs)
 
@@ -1246,7 +1270,20 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                     {"title": ct, "content": "", "created_at": now_iso}
                     for ct, _rp in changed_canvases
                 ]
-                index_chat_graph(con, chat_id, graph_chunks, graph_canvases)
+                for _attempt, _delay in enumerate((0.15, 0.35, 0.75, None)):
+                    try:
+                        index_chat_graph(con, chat_id, graph_chunks, graph_canvases)
+                        break
+                    except sqlite3.OperationalError as _oe:
+                        if _delay is not None and any(k in str(_oe).lower() for k in ("locked", "busy")):
+                            if con.in_transaction:
+                                try:
+                                    con.rollback()
+                                except Exception:
+                                    pass
+                            time.sleep(_delay)
+                            continue
+                        raise
             except Exception as ge:
                 print(f"[graph] Non-fatal graph indexing notice for {chat_id}: {ge}")
         if changed_canvases:

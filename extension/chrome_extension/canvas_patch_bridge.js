@@ -111,14 +111,61 @@
       const titleEl = panel.querySelector(
         ".title-wrapper .title, [data-test-id='immersive-title'], [data-test-id='canvas-title'], h1"
       );
-      if (!titleEl) return true;
+      if (!titleEl) return false;
 
-      const activeTitle = (titleEl.textContent || "").trim().toLowerCase();
-      const target = expectedTitle.trim().toLowerCase();
-      return activeTitle === target || activeTitle.includes(target) || target.includes(activeTitle);
+      const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const activeTitle = norm(titleEl.textContent);
+      const target = norm(expectedTitle);
+      if (!activeTitle || !target) return false;
+      return activeTitle === target;
     }
 
-    injectIntoMonaco(monacoEl, newContent) {
+    _requestMainMonacoSet(newContent, timeoutMs = 1500) {
+      return new Promise((resolve) => {
+        const CHANNEL = "CHAT_CONTEXT_GEMINI_MAIN_V1";
+        const reqId = `cc_set_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        let done = false;
+        const finish = (ok, reason) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          window.removeEventListener("message", onMsg);
+          resolve({ ok: !!ok, reason: reason || "" });
+        };
+        const onMsg = (ev) => {
+          if (
+            ev.source !== window ||
+            ev.origin !== window.location.origin ||
+            !ev.data ||
+            ev.data.__cc_channel !== CHANNEL ||
+            ev.data.dir !== "main->iso" ||
+            ev.data.type !== "CC_SET_MONACO_RESULT" ||
+            ev.data.payload?.reqId !== reqId
+          ) {
+            return;
+          }
+          finish(ev.data.payload.ok, ev.data.payload.reason);
+        };
+        const timer = setTimeout(() => finish(false, "main_hook_timeout"), timeoutMs);
+        window.addEventListener("message", onMsg);
+        try {
+          window.postMessage(
+            {
+              __cc_channel: CHANNEL,
+              dir: "iso->main",
+              type: "CC_SET_MONACO",
+              payload: { content: newContent },
+              reqId,
+            },
+            window.location.origin
+          );
+        } catch (err) {
+          finish(false, String(err));
+        }
+      });
+    }
+
+    async injectIntoMonaco(monacoEl, newContent) {
       try {
         if (window.monaco && window.monaco.editor) {
           const models = window.monaco.editor.getModels();
@@ -133,33 +180,10 @@
           }
         }
 
-        const inputArea = monacoEl.querySelector("textarea.inputarea");
-        if (!inputArea) return false;
-        inputArea.focus();
-
-        const isMac = /MAC|IPAD|IPHONE/i.test(navigator.platform || navigator.userAgent);
-        inputArea.dispatchEvent(
-          new KeyboardEvent("keydown", {
-            key: "a",
-            code: "KeyA",
-            keyCode: 65,
-            which: 65,
-            ctrlKey: !isMac,
-            metaKey: isMac,
-            bubbles: true,
-            cancelable: true,
-          })
-        );
-
-        const dataTransfer = new DataTransfer();
-        dataTransfer.setData("text/plain", newContent);
-        const pasteEvent = new ClipboardEvent("paste", {
-          clipboardData: dataTransfer,
-          bubbles: true,
-          cancelable: true,
-        });
-        inputArea.dispatchEvent(pasteEvent);
-        return true;
+        const res = await this._requestMainMonacoSet(newContent);
+        if (res.ok) return true;
+        console.warn("[CanvasPatchBridge] MAIN-world Monaco patch unavailable:", res.reason);
+        return false;
       } catch (err) {
         console.error("[CanvasPatchBridge] Monaco injection failed:", err);
         return false;
@@ -222,7 +246,7 @@
       let success = false;
       try {
         if (editor.type === "monaco") {
-          success = this.injectIntoMonaco(editor.element, content);
+          success = await this.injectIntoMonaco(editor.element, content);
         } else if (editor.type === "codemirror" || editor.type === "prosemirror") {
           success = this.injectIntoContentEditable(editor.element, content);
         } else if (editor.type === "textarea") {

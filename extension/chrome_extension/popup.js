@@ -1,4 +1,4 @@
-/* Chat Context Sync — Toolbar Popup Controller (v2.4.0, MV3 CSP-safe) */
+/* Chat Context Sync — Toolbar Popup Controller (v2.11.7, MV3 CSP-safe) */
 (() => {
   'use strict';
 

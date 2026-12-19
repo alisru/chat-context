@@ -111,51 +111,57 @@ class TestExportImporters(unittest.TestCase):
     def test_single_chatgpt_zip_import(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ctx_gpt_") as td:
             con = _make_db(td)
-            zp = Path(td) / "chatgpt_export.zip"
-            with zipfile.ZipFile(zp, "w") as zf:
-                zf.writestr("conversations.json", json.dumps(_sample_chatgpt_export()))
+            try:
+                zp = Path(td) / "chatgpt_export.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("conversations.json", json.dumps(_sample_chatgpt_export()))
 
-            res = import_chatgpt_export(zp, con=con)
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["imported"], 1)
+                res = import_chatgpt_export(zp, con=con)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["imported"], 1)
 
-            row = con.execute("SELECT id, source, title, url FROM chats WHERE id='chatgpt-gpt-conv-001'").fetchone()
-            self.assertIsNotNone(row)
-            self.assertEqual(row["source"], "chatgpt")
-            self.assertEqual(row["title"], "ChatGPT Architecture Thread")
-            self.assertEqual(row["url"], "https://chatgpt.com/c/gpt-conv-001")
+                row = con.execute("SELECT id, source, title, url FROM chats WHERE id='chatgpt-gpt-conv-001'").fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["source"], "chatgpt")
+                self.assertEqual(row["title"], "ChatGPT Architecture Thread")
+                self.assertEqual(row["url"], "https://chatgpt.com/c/gpt-conv-001")
 
-            msgs = con.execute("SELECT role, text FROM messages WHERE chat_id='chatgpt-gpt-conv-001' ORDER BY idx").fetchall()
-            self.assertEqual(len(msgs), 2)
-            self.assertEqual(msgs[0]["role"], "user")
-            self.assertEqual(msgs[1]["role"], "assistant")
+                msgs = con.execute("SELECT role, text FROM messages WHERE chat_id='chatgpt-gpt-conv-001' ORDER BY idx").fetchall()
+                self.assertEqual(len(msgs), 2)
+                self.assertEqual(msgs[0]["role"], "user")
+                self.assertEqual(msgs[1]["role"], "assistant")
+            finally:
+                con.close()
 
     def test_mixed_single_folder_auto_ingests_all_three_platforms(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ctx_mixed_") as td:
             con = _make_db(td)
-            root = Path(td)
-            # 1. ChatGPT ZIP
-            with zipfile.ZipFile(root / "openai_export.zip", "w") as zf:
-                zf.writestr("conversations.json", json.dumps(_sample_chatgpt_export()))
-            # 2. Claude ZIP
-            with zipfile.ZipFile(root / "claude_data.zip", "w") as zf:
-                zf.writestr("conversations.json", json.dumps(_sample_claude_export()))
-            # 3. Google Takeout ZIP (nested path!)
-            with zipfile.ZipFile(root / "takeout_gemini.zip", "w") as zf:
-                zf.writestr("Takeout/My Activity/Gemini Apps/MyActivity.json", json.dumps(_sample_takeout_json()))
+            try:
+                root = Path(td)
+                # 1. ChatGPT ZIP
+                with zipfile.ZipFile(root / "openai_export.zip", "w") as zf:
+                    zf.writestr("conversations.json", json.dumps(_sample_chatgpt_export()))
+                # 2. Claude ZIP
+                with zipfile.ZipFile(root / "claude_data.zip", "w") as zf:
+                    zf.writestr("conversations.json", json.dumps(_sample_claude_export()))
+                # 3. Google Takeout ZIP (nested path!)
+                with zipfile.ZipFile(root / "takeout_gemini.zip", "w") as zf:
+                    zf.writestr("Takeout/My Activity/Gemini Apps/MyActivity.json", json.dumps(_sample_takeout_json()))
 
-            res = import_archive_path(root, con=con)
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["is_folder"])
-            self.assertEqual(res["files_scanned"], 3)
-            self.assertGreaterEqual(res["imported_chats"], 3)
-            self.assertGreaterEqual(res["canvases_found"], 1)
-            self.assertIn("chatgpt_export", res["by_format"])
-            self.assertIn("claude_export", res["by_format"])
-            self.assertIn("google_takeout", res["by_format"])
+                res = import_archive_path(root, con=con)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["is_folder"])
+                self.assertEqual(res["files_scanned"], 3)
+                self.assertGreaterEqual(res["imported_chats"], 3)
+                self.assertGreaterEqual(res["canvases_found"], 1)
+                self.assertIn("chatgpt_export", res["by_format"])
+                self.assertIn("claude_export", res["by_format"])
+                self.assertIn("google_takeout", res["by_format"])
 
-            sources = {r[0] for r in con.execute("SELECT DISTINCT source FROM chats").fetchall()}
-            self.assertTrue({"chatgpt", "claude", "gemini"}.issubset(sources))
+                sources = {r[0] for r in con.execute("SELECT DISTINCT source FROM chats").fetchall()}
+                self.assertTrue({"chatgpt", "claude", "gemini"}.issubset(sources))
+            finally:
+                con.close()
 
 
 
