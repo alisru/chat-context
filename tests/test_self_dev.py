@@ -56,7 +56,7 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
             root_dir=self.repo,
         )
 
-        # Patch hello.py -> should auto-init git, commit pre-MCP checkpoint, and apply edit
+        # Patch hello.py -> should auto-init git, record checkpoint ref, and apply edit
         res = patch_local_file(
             path="hello.py",
             old_text="return 'hello'",
@@ -66,17 +66,22 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         )
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["checkpoint"]["ok"])
-        self.assertTrue(res["checkpoint"]["committed"])
-        cp_hash = res["checkpoint"]["commit_hash"]
-        self.assertTrue(cp_hash)
+        self.assertTrue(res["checkpoint"]["checkpointed"])
+        self.assertFalse(res["checkpoint"]["committed"])
+        cp_ref = res["checkpoint"]["checkpoint_ref"]
+        cp_oid = res["checkpoint"]["checkpoint_oid"]
+        self.assertTrue(cp_ref.startswith("refs/chat-context/checkpoints/"))
+        self.assertTrue(cp_oid)
         self.assertIn("return 'updated'", (self.repo / "hello.py").read_text(encoding="utf-8"))
 
-        # Verify git log contains checkpoint and .gitignore excludes data/
+        # Verify checkpoint ref exists off branch log and .gitignore excludes data/
+        refs_out = subprocess.check_output(["git", "for-each-ref", "refs/chat-context/checkpoints"], cwd=str(self.repo), text=True)
+        self.assertIn(cp_ref, refs_out)
         log = subprocess.check_output(["git", "log", "--oneline", "-n", "3"], cwd=str(self.repo), text=True)
-        self.assertIn("chore(checkpoint): pre-MCP edit hello.py", log)
+        self.assertNotIn("chore(checkpoint): pre-MCP edit hello.py", log)
 
-        # Rollback restores original pre-MCP file cleanly
-        rb = git_rollback_to(self.repo, cp_hash)
+        # Rollback restores original pre-MCP file cleanly using full checkpoint OID
+        rb = git_rollback_to(self.repo, cp_oid)
         self.assertTrue(rb["ok"], rb)
         self.assertIn("return 'hello'", (self.repo / "hello.py").read_text(encoding="utf-8"))
 
