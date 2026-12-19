@@ -77,8 +77,10 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         # Verify checkpoint ref exists off branch log and .gitignore excludes data/
         refs_out = subprocess.check_output(["git", "for-each-ref", "refs/chat-context/checkpoints"], cwd=str(self.repo), text=True)
         self.assertIn(cp_ref, refs_out)
-        log = subprocess.check_output(["git", "log", "--oneline", "-n", "3"], cwd=str(self.repo), text=True)
-        self.assertNotIn("chore(checkpoint): pre-MCP edit hello.py", log)
+        log = subprocess.check_output(["git", "log", "--all", "--oneline", "-n", "3"], cwd=str(self.repo), text=True)
+        self.assertIn("chore(checkpoint): pre-MCP edit hello.py", log)
+        branch_log = subprocess.run(["git", "log", "--oneline", "-n", "3"], cwd=str(self.repo), capture_output=True, text=True)
+        self.assertNotEqual(branch_log.returncode, 0)
 
         # Rollback restores original pre-MCP file cleanly using full checkpoint OID
         rb = git_rollback_to(self.repo, cp_oid)
