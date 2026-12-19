@@ -49,7 +49,12 @@
   .chat .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .chat small { color:var(--dim); }
   section { padding:16px 24px; }
-  .msg { margin:0 0 14px; padding:10px 14px; border-radius:8px; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; }
+  .msg { margin:0 0 14px; padding:10px 14px; border-radius:8px; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; content-visibility:auto; contain-intrinsic-size:auto 120px; }
+  .canvas-card { content-visibility:auto; contain-intrinsic-size:auto 140px; }
+  .chunk-pager { display:flex; align-items:center; justify-content:center; gap:8px; flex-wrap:wrap; margin:8px 0 14px; padding:8px 12px; background:#151b24; border:1px solid #2b3545; border-radius:8px; font-size:12px; color:var(--dim); }
+  .chunk-pager button { font-size:12px; padding:4px 10px; border-radius:6px; cursor:pointer; border:1px solid #38bdf8; background:#1e3a5f; color:#bae6fd; }
+  .chunk-pager button:hover { background:#2563eb; color:#fff; }
+  .chunk-pager button.sec { border-color:#475569; background:#1f2937; color:#cbd5e1; }
   .msg.user { background:#1e2733; }
   .msg .r { color:var(--dim); font-size:12px; margin-bottom:4px; }
   .msg-md { white-space:normal; line-height:1.55; color:var(--text); }
@@ -1415,12 +1420,68 @@ async function renderChat(c, signal) {
   m.append(h, actions, meta, detailsPanel);
 
 
+  m.dataset.totalMsgs = String(msgsList.length);
+  m.dataset.totalCanvases = String((c.canvases || []).length);
+
+  const CHAT_MSG_CHUNK = 60;
+  const CHAT_CANVAS_CHUNK = 20;
   const referencedCanvases = new Set();
-  const msgElements = msgsList.map(x => {
+  const buildMsgEl = (x) => {
     const d = el('div', 'msg ' + (x.role || 'assistant'));
     d.append(el('div', 'r', x.role || ''), renderMessageContent(x.text || '', c.canvases, referencedCanvases));
     return d;
-  });
+  };
+  let msgStart = Math.max(0, msgsList.length - CHAT_MSG_CHUNK);
+  const msgElements = msgsList.slice(msgStart).map(buildMsgEl);
+  let expandCanvasesTo = null;
+  const mountChunkedMessages = (target) => {
+    if (msgStart <= 0) {
+      msgElements.forEach(d => target.append(d));
+      return;
+    }
+    const pager = el('div', 'chunk-pager');
+    const firstMsgAnchor = msgElements[0] || null;
+    const renderPagerButtons = () => {
+      pager.replaceChildren();
+      if (msgStart <= 0) {
+        pager.remove();
+        return;
+      }
+      const step = Math.min(CHAT_MSG_CHUNK, msgStart);
+      const loadBtn = el('button', null, `Load ${step} earlier messages (${msgStart} remaining)`);
+      loadBtn.onclick = () => {
+        const prevH = target === m ? m.scrollHeight : 0;
+        const newStart = Math.max(0, msgStart - CHAT_MSG_CHUNK);
+        const frag = document.createDocumentFragment();
+        for (let i = newStart; i < msgStart; i++) {
+          frag.append(buildMsgEl(msgsList[i]));
+        }
+        msgStart = newStart;
+        pager.after(frag);
+        if (target === m) m.scrollTop += (m.scrollHeight - prevH);
+        renderPagerButtons();
+      };
+      const allBtn = el('button', 'sec', `Show all (${msgStart})`);
+      allBtn.onclick = () => {
+        const prevH = target === m ? m.scrollHeight : 0;
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < msgStart; i++) {
+          frag.append(buildMsgEl(msgsList[i]));
+        }
+        msgStart = 0;
+        pager.after(frag);
+        if (target === m) m.scrollTop += (m.scrollHeight - prevH);
+        renderPagerButtons();
+      };
+      pager.append(el('span', null, `Showing ${msgsList.length - msgStart} of ${msgsList.length} messages`), loadBtn, allBtn);
+    };
+    target.append(pager);
+    const initFrag = document.createDocumentFragment();
+    msgElements.forEach(d => initFrag.append(d));
+    target.append(initFrag);
+    renderPagerButtons();
+    void firstMsgAnchor;
+  };
 
   // Render Served Files / ZIPs if present
   if (Array.isArray(c.served_files) && c.served_files.length > 0) {
@@ -1479,7 +1540,11 @@ async function renderChat(c, signal) {
       pill.title = isInline ? 'Jump to inline canvas in chat' : 'View canvas';
       pill.onclick = () => {
         const targetId = getCanvasDomId(cv);
-        const targetEl = document.getElementById(targetId);
+        let targetEl = document.getElementById(targetId);
+        if (!targetEl && typeof expandCanvasesTo === 'function') {
+          expandCanvasesTo(targetId);
+          targetEl = document.getElementById(targetId);
+        }
         if (targetEl) {
           targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
           targetEl.style.boxShadow = '0 0 0 2px #38bdf8';
@@ -1491,12 +1556,47 @@ async function renderChat(c, signal) {
     topHeader.append(pills);
     cvBox.append(topHeader);
 
-    // Fallback: if any canvas was not referenced inline, show its full card here
+    // Fallback: if any canvas was not referenced inline, show cards progressively for long chats
     const unreferenced = c.canvases.filter(cv => !referencedCanvases.has(cv.id || cv.title));
     if (unreferenced.length > 0) {
       const fallbackContainer = el('div');
       fallbackContainer.style.marginTop = '10px';
-      unreferenced.forEach(cv => fallbackContainer.append(renderCanvasCard(cv)));
+      let shownCanvases = 0;
+      const cvPager = el('div', 'chunk-pager');
+      const appendCanvasBatch = (endIdx) => {
+        const limit = Math.min(unreferenced.length, endIdx);
+        const frag = document.createDocumentFragment();
+        for (let i = shownCanvases; i < limit; i++) {
+          frag.append(renderCanvasCard(unreferenced[i]));
+        }
+        shownCanvases = limit;
+        if (cvPager.parentNode === fallbackContainer) {
+          fallbackContainer.insertBefore(frag, cvPager);
+        } else {
+          fallbackContainer.append(frag);
+        }
+        renderCvPager();
+      };
+      const renderCvPager = () => {
+        const rem = unreferenced.length - shownCanvases;
+        if (rem <= 0) {
+          cvPager.remove();
+          return;
+        }
+        cvPager.replaceChildren();
+        const step = Math.min(CHAT_CANVAS_CHUNK, rem);
+        const moreBtn = el('button', null, `Show ${step} more canvases (${rem} remaining)`);
+        moreBtn.onclick = () => appendCanvasBatch(shownCanvases + CHAT_CANVAS_CHUNK);
+        const allBtn = el('button', 'sec', `Show all (${rem})`);
+        allBtn.onclick = () => appendCanvasBatch(unreferenced.length);
+        cvPager.append(el('span', null, `Showing ${shownCanvases} of ${unreferenced.length} canvases`), moreBtn, allBtn);
+        if (!cvPager.parentNode) fallbackContainer.append(cvPager);
+      };
+      expandCanvasesTo = (targetId) => {
+        const idx = unreferenced.findIndex(cv => getCanvasDomId(cv) === targetId);
+        if (idx >= shownCanvases) appendCanvasBatch(idx + 1);
+      };
+      appendCanvasBatch(CHAT_CANVAS_CHUNK);
       cvBox.append(fallbackContainer);
     }
 
@@ -1552,7 +1652,7 @@ async function renderChat(c, signal) {
     };
     const bSrc = mkTabBtn(`📚 Sources (${nlmSources.length})`, true);
     const bStd = mkTabBtn(`🎬 Studio Media (${nlmStudio.length})`, false);
-    const bChat = mkTabBtn(`💬 Notebook Chat (${msgElements.length})`, false);
+    const bChat = mkTabBtn(`💬 Notebook Chat (${msgsList.length})`, false);
     const bSug = mkTabBtn(`✨ Suggested Sources`, false);
     tabBtnsWrap.append(bSrc, bStd, bChat, bSug);
 
@@ -1579,7 +1679,7 @@ async function renderChat(c, signal) {
     panelStd.style.cssText = 'padding:12px;display:none';
     const panelChat = el('div');
     panelChat.style.cssText = 'padding:12px;display:none';
-    msgElements.forEach(d => panelChat.append(d));
+    mountChunkedMessages(panelChat);
 
     // Sources panel
     const srcSearch = el('input');
@@ -1901,7 +2001,7 @@ async function renderChat(c, signal) {
     nlmBox.append(panelSrc, panelStd, panelChat, panelSug);
     m.append(nlmBox);
   } else {
-    msgElements.forEach(d => m.append(d));
+    mountChunkedMessages(m);
   }
   m.scrollTop = 0;
   let rel = [];
@@ -2533,8 +2633,8 @@ async function poll() {
             if (c && c.id === current && $('#main').dataset.activeChatId === current) {
               const mCount = Array.isArray(c.messages) ? c.messages.length : 0;
               const cvCount = (c.canvases || []).length;
-              const existingMsgs = $('#main').querySelectorAll('.msg').length;
-              const existingCvs = $('#main').querySelectorAll('.canvas-card').length;
+              const existingMsgs = $('#main').dataset.totalMsgs !== undefined ? Number($('#main').dataset.totalMsgs) : $('#main').querySelectorAll('.msg').length;
+              const existingCvs = $('#main').dataset.totalCanvases !== undefined ? Number($('#main').dataset.totalCanvases) : $('#main').querySelectorAll('.canvas-card').length;
               if (mCount !== existingMsgs || cvCount !== existingCvs) {
                 await renderChat(c);
               }
