@@ -90,25 +90,26 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
     def test_server_state_waiting_room_tracking(self):
         from ctx.self_dev import read_server_state, write_server_state
 
-        missing = read_server_state(self.root)
+        base = Path(self._tmp.name)
+        missing = read_server_state(base)
         self.assertEqual(missing["state"], "unknown")
         self.assertFalse(missing["wait"])
 
-        restarting = write_server_state("restarting", reason="hotfix", restart_seq=41, port=8767, root_dir=self.root)
+        restarting = write_server_state("restarting", reason="hotfix", restart_seq=41, port=8767, root_dir=base)
         self.assertEqual(restarting["state"], "restarting")
-        rs = read_server_state(self.root)
+        rs = read_server_state(base)
         self.assertTrue(rs["wait"])
         self.assertTrue(rs["retry"])
         self.assertIn("wait and retry", rs["message"].lower())
 
-        write_server_state("stopped", reason="manual stop", port=8767, root_dir=self.root)
-        st = read_server_state(self.root)
+        write_server_state("stopped", reason="manual stop", port=8767, root_dir=base)
+        st = read_server_state(base)
         self.assertFalse(st["wait"])
         self.assertFalse(st["retry"])
         self.assertIn("do not wait", st["message"].lower())
 
-        write_server_state("running", reason="booted", port=8767, root_dir=self.root)
-        run = read_server_state(self.root)
+        write_server_state("running", reason="booted", port=8767, root_dir=base)
+        run = read_server_state(base)
         self.assertEqual(run["state"], "running")
         self.assertFalse(run["wait"])
         self.assertTrue(run["retry"])
