@@ -60,3 +60,5 @@ Minimizes MCP round trips and context bloat by scouting with compact outlines an
 - Never make unverified benchmark claims in public comparison tables; stick to honest feature parity and trade-offs.
 
 - Local `.lnk` shortcuts and `desktop.ini` are gitignored; regenerate them via `canvases(mode="setup_shortcuts")` or `.venv\Scripts\python.exe -m ctx.self_dev --setup-shortcuts`.
+
+See more
