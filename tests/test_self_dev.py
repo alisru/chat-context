@@ -87,6 +87,32 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertTrue(rb["ok"], rb)
         self.assertIn("return 'hello'", (self.repo / "hello.py").read_text(encoding="utf-8"))
 
+    def test_server_state_waiting_room_tracking(self):
+        from ctx.self_dev import read_server_state, write_server_state
+
+        missing = read_server_state(self.root)
+        self.assertEqual(missing["state"], "unknown")
+        self.assertFalse(missing["wait"])
+
+        restarting = write_server_state("restarting", reason="hotfix", restart_seq=41, port=8767, root_dir=self.root)
+        self.assertEqual(restarting["state"], "restarting")
+        rs = read_server_state(self.root)
+        self.assertTrue(rs["wait"])
+        self.assertTrue(rs["retry"])
+        self.assertIn("wait and retry", rs["message"].lower())
+
+        write_server_state("stopped", reason="manual stop", port=8767, root_dir=self.root)
+        st = read_server_state(self.root)
+        self.assertFalse(st["wait"])
+        self.assertFalse(st["retry"])
+        self.assertIn("do not wait", st["message"].lower())
+
+        write_server_state("running", reason="booted", port=8767, root_dir=self.root)
+        run = read_server_state(self.root)
+        self.assertEqual(run["state"], "running")
+        self.assertFalse(run["wait"])
+        self.assertTrue(run["retry"])
+
     def test_syntax_error_auto_rollback_and_path_guard(self):
         from ctx.self_dev import patch_local_file, save_self_dev_config
 

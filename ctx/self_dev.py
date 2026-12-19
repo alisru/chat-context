@@ -1466,6 +1466,81 @@ def patch_local_files_batch(
     }
 
 
+def write_server_state(
+    state: str,
+    *,
+    reason: str = "",
+    restart_seq: int = 0,
+    port: int | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically write data/server_state.json for MCP waiting-room / client state checks."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    norm_state = str(state or "stopped").strip().lower()
+    if norm_state not in ("running", "restarting", "stopped"):
+        norm_state = "stopped"
+    payload = {
+        "state": norm_state,
+        "wait": norm_state == "restarting",
+        "retry": norm_state == "restarting",
+        "retry_after_s": 3 if norm_state == "restarting" else 0,
+        "restart_seq": int(restart_seq or 0),
+        "reason": (reason or "").strip()[:240],
+        "port": int(port) if port is not None else int(os.environ.get("CHAT_CONTEXT_PORT") or 8767),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    }
+    state_path = repo / "data" / "server_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(state_path, json.dumps(payload, indent=2, ensure_ascii=False))
+    return payload
+
+
+def read_server_state(root_dir: Path | None = None) -> dict[str, Any]:
+    """Read data/server_state.json and report waiting-room guidance ('running', 'restarting', 'stopped')."""
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    state_path = repo / "data" / "server_state.json"
+    if not state_path.is_file():
+        return {
+            "ok": True,
+            "state": "unknown",
+            "wait": False,
+            "retry": False,
+            "retry_after_s": 0,
+            "message": "Server state file not present yet",
+        }
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid server_state.json payload")
+    except Exception as exc:
+        return {"ok": False, "state": "unknown", "wait": False, "retry": False, "error": str(exc)}
+    st = str(raw.get("state") or "unknown").strip().lower()
+    if st == "restarting":
+        msg = "Server is restarting; wait and retry"
+        wait = True
+        retry = True
+    elif st == "stopped":
+        msg = "Server is stopped; do not wait"
+        wait = False
+        retry = False
+    elif st == "running":
+        msg = "Server is running"
+        wait = False
+        retry = True
+    else:
+        msg = "Server state unknown"
+        wait = False
+        retry = False
+    return {
+        "ok": True,
+        **raw,
+        "state": st,
+        "wait": wait,
+        "retry": retry,
+        "message": msg,
+    }
+
+
 def run_local_tests(
     *,
     pattern: str = "test_*.py",

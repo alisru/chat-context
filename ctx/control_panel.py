@@ -487,6 +487,11 @@ class ProcessController:
             self.server_proc = proc
             t = threading.Thread(target=self._pump_output, args=(proc, "server"), daemon=True)
             t.start()
+        try:
+            from .self_dev import write_server_state
+            write_server_state("running", reason="server started", port=self.port, root_dir=self.root_dir)
+        except Exception:
+            pass
         if want_tunnel and not detect_live_ngrok_url():
             threading.Thread(target=self.start_ngrok, daemon=True).start()
         return True
@@ -519,10 +524,27 @@ class ProcessController:
                 self._log("Server stopped." if not is_port_open(self.port) else f"Warning: port {self.port} still busy.")
             else:
                 self._log("Server is already stopped.")
+            try:
+                from .self_dev import write_server_state
+                write_server_state("stopped", reason="server stopped", port=self.port, root_dir=self.root_dir)
+            except Exception:
+                pass
             return True
 
     def restart_server(self) -> bool:
         self._log("Restarting Chat Context server...")
+        try:
+            from .self_dev import write_server_state
+            sig = read_restart_signal(self.root_dir) or {}
+            write_server_state(
+                "restarting",
+                reason=str(sig.get("reason") or "restart requested"),
+                restart_seq=int(sig.get("seq") or 0),
+                port=self.port,
+                root_dir=self.root_dir,
+            )
+        except Exception:
+            pass
         self.stop_server()
         time.sleep(0.35)
         return self.start_server()
