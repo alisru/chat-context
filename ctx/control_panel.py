@@ -269,6 +269,40 @@ def run_pywebview_window(
     return 0
 
 
+def _canvas_event_key(evt: dict[str, Any] | None) -> tuple[Any, ...] | None:
+    """Build a restart-safe identity tuple for a canvas activity event."""
+    if not isinstance(evt, dict):
+        return None
+    cid = str(evt.get("canvas_id") or "").strip()
+    if not cid:
+        return None
+    return (
+        int(evt.get("seq") or 0),
+        str(evt.get("updated_at") or ""),
+        cid,
+        str(evt.get("content_hash") or ""),
+    )
+
+
+def _check_canvas_activity_event(
+    evt: dict[str, Any] | None,
+    state_cache: dict[str, Any],
+) -> bool:
+    """Return True if evt represents a new canvas edit after bootstrap (survives server seq resets)."""
+    evt_key = _canvas_event_key(evt)
+    if not state_cache.get("activity_bootstrapped"):
+        state_cache["activity_bootstrapped"] = True
+        state_cache["last_event_key"] = evt_key
+        if evt_key is not None:
+            state_cache["last_seq"] = evt_key[0]
+        return False
+    if evt_key is not None and evt_key != state_cache.get("last_event_key"):
+        state_cache["last_event_key"] = evt_key
+        state_cache["last_seq"] = evt_key[0]
+        return True
+    return False
+
+
 def open_app_popup(
     url: str,
     width: int = 1220,
@@ -663,6 +697,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         "canvases": [],
         "selected_canvas_id": "",
         "last_seq": 0,
+        "last_event_key": None,
+        "activity_bootstrapped": False,
         "mcp_url": f"http://127.0.0.1:{port}/mcp",
     }
 
@@ -1134,23 +1170,24 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     state_cache["canvases"] = recent
 
                 evt = st_json.get("active_event")
-                if evt and evt.get("seq", 0) > state_cache["last_seq"]:
-                    first = state_cache["last_seq"] == 0
-                    state_cache["last_seq"] = evt["seq"]
-                    if not first:
-                        cid = evt.get("canvas_id", "")
-                        title = evt.get("title", cid)
-                        action = evt.get("action", "updated")
-                        log_q.put(f"[mcp] Canvas {action}: {title} ({cid})")
-                        state_cache["selected_canvas_id"] = cid
-                        state_cache["canvases"] = recent
-                        open_viewers = set(st_json.get("open_viewers") or [])
-                        auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
-                        if auto_pop and cid:
-                            if cid in open_viewers:
-                                log_q.put(f"[mcp] Viewer already open for {cid} — live-reloading in place (no duplicate window).")
-                            else:
-                                open_app_popup(f"{ctrl.base_url}/app/{cid}")
+                if _check_canvas_activity_event(evt, state_cache):
+                    cid = evt.get("canvas_id", "")
+                    title = evt.get("title", cid)
+                    action = evt.get("action", "updated")
+                    log_q.put(f"[mcp] Canvas {action}: {title} ({cid})")
+                    state_cache["selected_canvas_id"] = cid
+                    state_cache["canvases"] = recent
+                    open_viewers = set(st_json.get("open_viewers") or [])
+                    auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
+                    if auto_pop and cid:
+                        if cid in open_viewers:
+                            log_q.put(f"[mcp] Viewer already open for {cid} — live-reloading in place (no duplicate window).")
+                        else:
+                            try:
+                                open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)
+                                log_q.put(f"[popup] Auto-opened canvas window: {title} ({cid})")
+                            except Exception as pop_err:
+                                log_q.put(f"[popup] Failed to auto-open {cid}: {pop_err}")
             else:
                 if st in ("running", "external", "starting"):
                     # Keep last good counts/disk on transient status timeout while PID is still live
