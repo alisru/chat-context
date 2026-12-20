@@ -909,32 +909,76 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     ]
     mcp_choice_var = tk.StringVar(value=mcp_url_labels_default[0])
 
-    def copy_mcp_url() -> None:
+    def _copy_mcp_option(label: str, tier_key: str) -> None:
         choices = _build_mcp_url_map()
-        selected = mcp_choice_var.get()
-        url = choices.get(selected) or next(iter(choices.values()), state_cache["mcp_url"])
+        url = choices.get(label) or next(iter(choices.values()), state_cache["mcp_url"])
         root.clipboard_clear()
         root.clipboard_append(url)
-        log_q.put(f"[ui] Copied {selected}: {url}")
+        mcp_choice_var.set(label)
+        mcp_menu_btn.configure(text=f"Copied {tier_key}! ✓")
+        log_q.put(f"[ui] Copied {label}: {url}")
+        root.after(1500, lambda: mcp_menu_btn.configure(text="Copy MCP URL ▾"))
+
+    def _open_mcp_menu() -> None:
+        mcp_menu = tk.Menu(
+            root,
+            tearoff=0,
+            bg="#111827",
+            fg="#e5edf7",
+            activebackground="#1e3a5f",
+            activeforeground="#ffffff",
+            bd=1,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        items = [
+            ("⚡ Full Admin (/mcp)", "Full Admin (/mcp)", "/mcp"),
+            ("💬 Chats Only (/mcp/chats)", "Chats Only (/mcp/chats)", "/mcp/chats"),
+            ("📄 Canvases (/mcp/canvases)", "Canvases (/mcp/canvases)", "/mcp/canvases"),
+            ("📁 Files (/mcp/files)", "Files (/mcp/files)", "/mcp/files"),
+            ("🔀 Git (/mcp/git)", "Git (/mcp/git)", "/mcp/git"),
+            (None, None, None),
+            ("🔒 Read-Only (/mcp/readonly)", "Read-Only (/mcp/readonly)", "/mcp/readonly"),
+            ("🛠️ Dev Runner (/mcp/dev)", "Dev Runner (/mcp/dev)", "/mcp/dev"),
+        ]
+        for text_lbl, key_lbl, short_lbl in items:
+            if text_lbl is None:
+                mcp_menu.add_separator()
+                continue
+            mcp_menu.add_command(
+                label=text_lbl,
+                command=lambda k=key_lbl, s=short_lbl: _copy_mcp_option(k, s),
+            )
+        try:
+            x = mcp_menu_btn.winfo_rootx()
+            y = mcp_menu_btn.winfo_rooty() + mcp_menu_btn.winfo_height() + 2
+            mcp_menu.tk_popup(x, y)
+        finally:
+            mcp_menu.grab_release()
 
     def copy_dev_runner_url() -> None:
-        choices = _build_mcp_url_map()
-        url = choices["Dev Runner (/mcp/dev)"]
-        root.clipboard_clear()
-        root.clipboard_append(url)
-        log_q.put(f"[ui] Copied Dev Runner (/mcp/dev): {url}")
+        _copy_mcp_option("Dev Runner (/mcp/dev)", "/mcp/dev")
 
     row2_btns = tk.Frame(top, bg=PANEL)
     row2_btns.pack(fill="x", padx=12, pady=(0, 8))
-    mcp_combo = ttk.Combobox(
+    mcp_menu_btn = tk.Button(
         row2_btns,
-        textvariable=mcp_choice_var,
-        values=mcp_url_labels_default,
-        state="readonly",
-        width=22,
+        text="Copy MCP URL ▾",
+        command=_open_mcp_menu,
+        bg=PANEL2,
+        fg=FG,
+        activebackground=CYAN,
+        activeforeground="#06101a",
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=BORDER,
+        padx=10,
+        pady=5,
+        font=("Segoe UI", 9, "bold"),
+        cursor="hand2",
     )
-    mcp_combo.pack(side="left", padx=(0, 4))
-    make_btn(row2_btns, "Copy MCP URL", copy_mcp_url).pack(side="left", padx=(0, 3))
+    mcp_menu_btn.pack(side="left", padx=(0, 4))
     make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
     make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
 
@@ -1401,7 +1445,33 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
                     if auto_pop and cid:
                         if cid in open_viewers:
-                            log_q.put(f"[mcp] Viewer already open for {cid} — live-reloading in place (no duplicate window).")
+                            log_q.put(f"[mcp] Viewer already open for {cid} — bringing window to focus.")
+                            try:
+                                if platform.system().lower() == "windows":
+                                    import ctypes
+                                    user32 = ctypes.windll.user32
+                                    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+                                    target_title = (title or cid).lower()
+
+                                    def _enum_cb(hwnd, _lparam):
+                                        if not user32.IsWindowVisible(hwnd):
+                                            return True
+                                        length = user32.GetWindowTextLengthW(hwnd)
+                                        if length <= 0:
+                                            return True
+                                        buf = ctypes.create_unicode_buffer(length + 1)
+                                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                                        wtitle = buf.value.lower()
+                                        if target_title and target_title in wtitle:
+                                            # Restore if minimized (SW_RESTORE = 9) and bring to foreground
+                                            user32.ShowWindow(hwnd, 9)
+                                            user32.SetForegroundWindow(hwnd)
+                                            return False
+                                        return True
+
+                                    user32.EnumWindows(EnumWindowsProc(_enum_cb), 0)
+                            except Exception as focus_err:
+                                log_q.put(f"[popup] Focus failed for {cid}: {focus_err}")
                         else:
                             try:
                                 p_pop = open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)

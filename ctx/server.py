@@ -523,22 +523,17 @@ def index():
     return FileResponse(UI / "index.html", headers={"Cache-Control": "no-store"})
 
 
-@app.get("/timeline")
-def timeline_page():
-    tl_file = UI / "timeline.html"
-    if not tl_file.exists():
-        raise HTTPException(status_code=404, detail="timeline.html not found")
-    return FileResponse(tl_file)
+@app.get("/api/plugins")
+def api_plugins():
+    from .plugins import get_loaded_plugins_info
+    return get_loaded_plugins_info()
 
 
-@app.get("/api/vft-timeline")
-def api_vft_timeline(force_refresh: bool = False):
-    from .timeline import build_vft_timeline
-    con = connect()
-    try:
-        return build_vft_timeline(con, force_refresh=bool(force_refresh))
-    finally:
-        con.close()
+try:
+    from .plugins import load_local_plugins as _load_local_plugins
+    _load_local_plugins(app, connect)
+except Exception as _plug_exc:
+    logger.warning("Local plugin loader skipped: %s", _plug_exc)
 
 
 
@@ -745,6 +740,12 @@ def _mcp_extract_error_text(resp: object) -> str:
 
 def _ts_prefix() -> str:
     return datetime.datetime.now().strftime("[%H:%M:%S]")
+
+
+@app.delete("/mcp")
+def mcp_delete_session():
+    """Acknowledge MCP Streamable HTTP session termination cleanly."""
+    return Response(status_code=204)
 
 
 @app.post("/mcp")
@@ -1060,37 +1061,57 @@ def _normalize_public_url(raw: str) -> str:
     return s
 
 
-def _resolve_public_base_url(request: Request) -> tuple[str, bool, str]:
-    """Detect the active public tunnel URL (forwarded host -> live ngrok API -> data/ngrok_url.txt / data/tunnel_url.txt -> config -> localhost).
-    Returns (base_url, is_public_tunnel, source_label).
-    """
-    # 1. Request already came through a reverse proxy / tunnel
-    xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    if xf_host and not xf_host.startswith(("127.0.0.1", "localhost", "[::1]")):
-        xf_proto = (request.headers.get("x-forwarded-proto") or "https").split(",")[0].strip()
-        return f"{xf_proto}://{xf_host}".rstrip("/"), True, "forwarded_header"
+_NGROK_API_CACHE: tuple[float, str] = (0.0, "")
 
-    req_host = (request.url.hostname or "").lower()
-    if req_host and req_host not in ("127.0.0.1", "localhost", "::1", "testserver"):
-        return str(request.base_url).rstrip("/"), True, "request_host"
 
-    # 2. Live ngrok local inspector API (http://127.0.0.1:4040/api/tunnels)
+def _probe_ngrok_live_url() -> str:
+    global _NGROK_API_CACHE
+    now = time.monotonic()
+    if (now - _NGROK_API_CACHE[0]) < 10.0:
+        return _NGROK_API_CACHE[1]
+    found = ""
     try:
         import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.35) as resp:
+        with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.25) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 tunnels = data.get("tunnels") or []
                 for t in tunnels:
                     pub = str(t.get("public_url") or "").strip()
                     if pub.startswith("https://"):
-                        return pub.rstrip("/"), True, "ngrok_live_api"
-                for t in tunnels:
-                    pub = str(t.get("public_url") or "").strip()
-                    if pub:
-                        return pub.rstrip("/"), True, "ngrok_live_api"
+                        found = pub.rstrip("/")
+                        break
+                if not found:
+                    for t in tunnels:
+                        pub = str(t.get("public_url") or "").strip()
+                        if pub:
+                            found = pub.rstrip("/")
+                            break
     except Exception:
         pass
+    _NGROK_API_CACHE = (now, found)
+    return found
+
+
+def _resolve_public_base_url(request: Optional[Request] = None) -> tuple[str, bool, str]:
+    """Detect the active public tunnel URL (forwarded host -> live ngrok API -> data/ngrok_url.txt / data/tunnel_url.txt -> config -> localhost).
+    Returns (base_url, is_public_tunnel, source_label).
+    """
+    if request is not None:
+        # 1. Request already came through a reverse proxy / tunnel
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if xf_host and not xf_host.startswith(("127.0.0.1", "localhost", "[::1]")):
+            xf_proto = (request.headers.get("x-forwarded-proto") or "https").split(",")[0].strip()
+            return f"{xf_proto}://{xf_host}".rstrip("/"), True, "forwarded_header"
+
+        req_host = (request.url.hostname or "").lower()
+        if req_host and req_host not in ("127.0.0.1", "localhost", "::1", "testserver"):
+            return str(request.base_url).rstrip("/"), True, "request_host"
+
+    # 2. Live ngrok local inspector API (cached 10s so offline ngrok never stalls requests)
+    live_ngrok = _probe_ngrok_live_url()
+    if live_ngrok:
+        return live_ngrok, True, "ngrok_live_api"
 
     # 3. Saved tunnel domain files (data/tunnel_url.txt, data/ngrok_url.txt)
     data_dir = DB_PATH.parent
@@ -5891,6 +5912,15 @@ def _apply_inline_ctx_commands(con: sqlite3.Connection, payload: dict, chat_id: 
     msgs = payload.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return []
+    # Fast-path: skip DDL/write lock completely when no user message contains "ctx:"
+    has_candidate = any(
+        isinstance(m, dict)
+        and str(m.get("role") or "").strip().lower() in ("user", "human", "me", "")
+        and "ctx:" in str(m.get("text") or m.get("content") or "").lower()
+        for m in msgs
+    )
+    if not has_candidate:
+        return []
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS parsed_inline_commands (
@@ -6037,6 +6067,11 @@ def _writer_loop():
 
 def _start_worker():
     init_db()
+    try:
+        from .ram_telemetry import start_ram_sampler
+        start_ram_sampler(interval_s=60.0)
+    except Exception:
+        pass
     threading.Thread(target=_worker, daemon=True).start()
     threading.Thread(target=_writer_loop, daemon=True).start()
     try:
@@ -6078,6 +6113,12 @@ def _start_worker():
 @app.get("/api/status")
 def status():
     return STATUS
+
+
+@app.get("/api/help")
+def api_help(topic: str = "all"):
+    from .help_guide import get_help
+    return get_help(topic)
 
 
 @app.post("/api/ingest/chat")
@@ -6444,6 +6485,87 @@ def api_sync_hydrate_gdrive_stubs(con=Depends(get_con)):
     if res.get("hydrated", 0) > 0:
         _bump_rev()
     return res
+
+
+@app.get("/api/drive-bridge/remotes")
+def api_drive_bridge_remotes():
+    from .drive_bridge import list_bridge_remotes
+    return list_bridge_remotes()
+
+
+@app.post("/api/drive-bridge/setup-folders")
+def api_drive_bridge_setup_folders(body: dict = Body(default={})):
+    from .drive_bridge import DEFAULT_BRIDGE_FOLDER, setup_bridge_folders
+    data = body if isinstance(body, dict) else {}
+    return setup_bridge_folders(
+        remote=str(data.get("remote") or ""),
+        folder_name=str(data.get("folder_name") or DEFAULT_BRIDGE_FOLDER),
+        root_folder_id=str(data.get("root_folder_id") or ""),
+        set_default=bool(data.get("set_default", False)),
+    )
+
+
+@app.get("/api/drive-bridge/files")
+def api_drive_bridge_files(remote: str = "", bucket: str = "inbox"):
+    from .drive_bridge import list_bridge_files
+    return list_bridge_files(remote=remote, bucket=bucket)
+
+
+@app.post("/api/drive-bridge/push")
+def api_drive_bridge_push(body: dict = Body(default={})):
+    from .drive_bridge import push_to_drive
+    data = body if isinstance(body, dict) else {}
+    return push_to_drive(
+        local_path=str(data.get("local_path") or ""),
+        remote=str(data.get("remote") or ""),
+        bucket=str(data.get("bucket") or "outbox"),
+        zip_folder=bool(data.get("zip_folder", False)),
+        filename=str(data.get("filename") or ""),
+        root_dir=ROOT,
+    )
+
+
+@app.post("/api/drive-bridge/pull")
+def api_drive_bridge_pull(body: dict = Body(default={}), con=Depends(get_con)):
+    from .drive_bridge import pull_from_drive
+    data = body if isinstance(body, dict) else {}
+    res = pull_from_drive(
+        remote=str(data.get("remote") or ""),
+        filename=str(data.get("filename") or ""),
+        bucket=str(data.get("bucket") or "inbox"),
+        project_name=str(data.get("project_name") or ""),
+        register_zip=bool(data.get("register_zip", True)),
+        con=con,
+        root_dir=ROOT,
+    )
+    if res.get("ok") and res.get("registered_zip"):
+        _bump_rev()
+    return res
+
+
+@app.post("/api/drive-bridge/transfer")
+def api_drive_bridge_transfer(body: dict = Body(default={})):
+    from .drive_bridge import transfer_between_drives
+    data = body if isinstance(body, dict) else {}
+    return transfer_between_drives(
+        from_remote=str(data.get("from_remote") or ""),
+        to_remote=str(data.get("to_remote") or ""),
+        filename=str(data.get("filename") or ""),
+        from_bucket=str(data.get("from_bucket") or "outbox"),
+        to_bucket=str(data.get("to_bucket") or "inbox"),
+        root_dir=ROOT,
+    )
+
+
+@app.post("/api/drive-bridge/delete")
+def api_drive_bridge_delete(body: dict = Body(default={})):
+    from .drive_bridge import delete_bridge_file
+    data = body if isinstance(body, dict) else {}
+    return delete_bridge_file(
+        remote=str(data.get("remote") or ""),
+        filename=str(data.get("filename") or ""),
+        bucket=str(data.get("bucket") or "outbox"),
+    )
 
 
 @app.get("/api/sync/git-repos")
@@ -7038,7 +7160,21 @@ def api_doctor(request: Request, fix: bool = False, auto_fix: bool = False, dry_
         _reject_cross_origin_mutating_get(request)
     from .env_doctor import EnvironmentDoctor
     doc = EnvironmentDoctor(DB_PATH, ROOT)
-    return doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose()
+    res = doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose()
+    if isinstance(res, dict):
+        try:
+            from .ram_telemetry import get_ram_summary
+            res["ram"] = get_ram_summary()
+        except Exception:
+            pass
+    return res
+
+
+@app.get("/api/ram")
+def api_ram():
+    """Return live process RAM usage, peaks, and recent telemetry events."""
+    from .ram_telemetry import get_ram_summary
+    return get_ram_summary()
 
 
 @app.get("/api/serendipity")

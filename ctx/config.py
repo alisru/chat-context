@@ -22,6 +22,7 @@ _CONFIG_LOCK = threading.Lock()
 DEFAULT_CONFIG: Dict[str, Any] = {
     "allowed_folders": [],
     "separate_canvases_db": False,
+    "enable_local_plugins": False,
     "search_backend": "fractal_v7_pdx74_simd",  # "fractal_v7_pdx74_simd" | "fractal_v7_iongates" | "fractal_int8" | "fractal_pdx74" | "legacy"
     "git_sync": {
         "enabled": False,
@@ -48,6 +49,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "folder_name": "AI_Chats",
         "root_folder_id": "",
         "export_dir": "exports/chats"
+    },
+    "drive_bridge": {
+        "enabled": False,
+        "default_remote": "",
+        "max_file_mb": 200,
+        "allowed_extensions": [".zip", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".pdf"],
+        "remotes": {}
     }
 }
 
@@ -126,6 +134,10 @@ def get_chat_git_config() -> Dict[str, Any]:
 
 def get_chat_gdrive_config() -> Dict[str, Any]:
     return _get_section("chat_gdrive_sync")
+
+
+def get_drive_bridge_config() -> Dict[str, Any]:
+    return _get_section("drive_bridge")
 
 
 def get_allowed_folders() -> list[Path]:

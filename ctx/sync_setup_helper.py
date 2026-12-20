@@ -233,6 +233,7 @@ def get_sync_tools_status() -> dict[str, Any]:
         "platform": platform.system().lower(),
         "tools": tools,
         "rclone_remotes": remotes,
+        "rclone_remote_accounts": get_rclone_drive_accounts(rclone_bin) if (rclone_bin and remotes) else {},
         "gdrive_token_expired": gd_expired,
         "gdrive_auth_error": gd_err,
         "gdrive_picker": {
@@ -468,6 +469,77 @@ def disconnect_gdrive_remote(remote_name: str) -> dict[str, Any]:
         cfg["gdrive_sync"] = gd_cfg
         save_config(cfg)
     return {"ok": True, "removed": remote}
+
+
+_DRIVE_ACCOUNTS_CACHE: dict[str, Any] = {"ts": 0.0, "data": {}}
+_DRIVE_ACCOUNTS_TTL_S = 120.0
+
+
+def trim_gmail_label(email: str) -> str:
+    """Trim @gmail.com / @googlemail.com suffix for compact display while keeping other domains intact."""
+    raw = (email or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.endswith("@gmail.com"):
+        return raw[:-10]
+    if low.endswith("@googlemail.com"):
+        return raw[:-15]
+    return raw
+
+
+def _fetch_drive_about_user(access_token: str) -> dict[str, str]:
+    import json as _json
+    url = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+            user = data.get("user") if isinstance(data, dict) else {}
+            if not isinstance(user, dict):
+                return {}
+            email = str(user.get("emailAddress") or "").strip()
+            name = str(user.get("displayName") or "").strip()
+            return {
+                "email": email,
+                "label": trim_gmail_label(email),
+                "display_name": name,
+            }
+    except Exception:
+        return {}
+
+
+def get_rclone_drive_accounts(rclone_bin: str | None = None, force_refresh: bool = False) -> dict[str, dict[str, str]]:
+    """Return {remote_name: {email, label, display_name}} for all authenticated rclone Google Drive remotes."""
+    import concurrent.futures
+    import time as _time
+
+    now = _time.monotonic()
+    if not force_refresh and _DRIVE_ACCOUNTS_CACHE["data"] and (now - _DRIVE_ACCOUNTS_CACHE["ts"]) < _DRIVE_ACCOUNTS_TTL_S:
+        return dict(_DRIVE_ACCOUNTS_CACHE["data"])
+
+    bin_path = rclone_bin or resolve_tool("rclone")
+    if not bin_path:
+        return {}
+    tokens = _get_rclone_drive_tokens(bin_path)
+    if not tokens:
+        return {}
+
+    out: dict[str, dict[str, str]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(tokens))) as pool:
+        futs = {pool.submit(_fetch_drive_about_user, tok): rem for rem, tok in tokens}
+        for fut in concurrent.futures.as_completed(futs):
+            rem = futs[fut]
+            try:
+                info = fut.result() or {}
+            except Exception:
+                info = {}
+            if info:
+                out[rem] = info
+    if out:
+        _DRIVE_ACCOUNTS_CACHE["ts"] = now
+        _DRIVE_ACCOUNTS_CACHE["data"] = dict(out)
+    return out
 
 
 def _get_rclone_drive_tokens(rclone_bin: str) -> list[tuple[str, str]]:
@@ -820,7 +892,7 @@ def browse_remote_git(repo_url: str, branch: str = "", path: str = "") -> dict[s
     dirs: list[dict[str, str]] = []
     api_ok = False
 
-    # Fast path for GitHub repos: Contents API (instant even on huge repos like VFT-Docs)
+    # Fast path for GitHub repos: Contents API (instant even on huge repos)
     slug = _parse_github_slug(clean_url)
     if slug:
         import json as _json

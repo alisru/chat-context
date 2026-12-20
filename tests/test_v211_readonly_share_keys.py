@@ -62,14 +62,14 @@ class TestReadOnlyShareKeys(unittest.TestCase):
         r_no_key = self.client.get("/mcp/readonly")
         self.assertEqual(r_no_key.status_code, 401)
 
-        # 2. /mcp/readonly tools/list ONLY advertises list_canvases + get_canvas
+        # 2. /mcp/readonly tools/list ONLY advertises list_canvases + get_canvas + help
         r_list = self.client.post(
             f"/mcp/readonly?token={tok}",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         self.assertEqual(r_list.status_code, 200, r_list.text)
         tool_names = [t["name"] for t in r_list.json()["result"]["tools"]]
-        self.assertEqual(sorted(tool_names), ["get_canvas", "list_canvases"])
+        self.assertEqual(sorted(tool_names), ["get_canvas", "help", "list_canvases"])
 
         # 3. Direct handle_readonly_jsonrpc with our test DB enforces canvas allowlist + strips file_path
         res_list = handle_readonly_jsonrpc(

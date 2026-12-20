@@ -66,6 +66,11 @@ def unload_model():
         if freed:
             gc.collect()
             _trim_working_set()
+            try:
+                from .ram_telemetry import log_ram_event
+                log_ram_event("onnx_unload")
+            except Exception:
+                pass
 
 
 def _schedule_unload():
@@ -169,6 +174,11 @@ def model():
                 )
             except Exception:
                 _model = _init_fastembed_local_first(TextEmbedding, MODEL_NAME, threads=2)
+            try:
+                from .ram_telemetry import log_ram_event
+                log_ram_event("onnx_load", extra={"model": MODEL_NAME})
+            except Exception:
+                pass
         _schedule_unload()
         return _model
 

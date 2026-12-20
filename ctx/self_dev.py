@@ -616,6 +616,8 @@ def _run_git(repo_dir: Path, args: list[str], timeout: float = 20.0) -> subproce
         "cwd": str(repo_dir),
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": timeout,
     }
     if os.name == "nt":
@@ -1867,6 +1869,12 @@ def read_restart_signal(root_dir: Path | None = None) -> dict[str, Any] | None:
 _ZIP_EXCLUDE_DIRS = {
     ".git", ".venv", "venv", "data", "__pycache__", "node_modules", "versions",
     ".pytest_cache", ".mypy_cache", "canvases", "canvases - Copy", "drafts", "inbox",
+    "dev_archive", "plugins",
+}
+_ZIP_EXCLUDE_REL_PATHS = {
+    "ctx/timeline.py",
+    "ui/timeline.html",
+    "mcp_skill_pack/skills/chat-context-vft-research/SKILL.md",
 }
 _ZIP_EXCLUDE_EXTS = {".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".log", ".zip"}
 
@@ -1907,6 +1915,8 @@ def package_version_zip(
                 if fp.suffix.lower() in _ZIP_EXCLUDE_EXTS:
                     continue
                 rel = fp.relative_to(repo).as_posix()
+                if rel in _ZIP_EXCLUDE_REL_PATHS or "chat-context-vft-research" in rel:
+                    continue
                 zf.write(fp, arcname=f"chat_context_v{safe_ver}/{rel}")
                 file_count += 1
     tmp_path.replace(zip_path)

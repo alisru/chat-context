@@ -246,6 +246,7 @@
         <button class="rt-btn" data-mcp-tier="git" title="Chats + Canvases + local files + Git">🔀 Git (/mcp/git)</button>
         <div style="height:1px;background:#263042;margin:2px 0;"></div>
         <button class="rt-btn" data-mcp-tier="readonly" title="Read-only MCP endpoint">🔒 Read-Only (/mcp/readonly)</button>
+        <button class="rt-btn" data-mcp-tier="dev" title="Admin-only reverse proxy to companion dev_runner_mcp">🛠️ Dev Runner (/mcp/dev)</button>
       </div>
     </div>
     <button class="rt-btn" id="rt-tunnel-toggle-btn" title="Start or Stop ngrok MCP Tunnel">Start Tunnel</button>
@@ -273,7 +274,7 @@
     <button type="button" class="rail-btn" id="btn-projects-board" data-nav="projects" title="Kanban Board, Open Loops Queue &amp; Orphan Canvases">
       <span class="rail-ico">📋</span><span>Projects</span>
     </button>
-    <button type="button" class="rail-btn" data-nav="analytics" title="Thought Seismograph, VFT Timeline, Doctor &amp; Multi-AI Compare">
+    <button type="button" class="rail-btn" data-nav="analytics" title="Thought Seismograph, Doctor &amp; Multi-AI Compare">
       <span class="rail-ico">📊</span><span>Analytics</span>
     </button>
     <button type="button" class="rail-btn" data-nav="scribe" title="Auto-Scribe Web &amp; Forum Drafts">
@@ -316,6 +317,7 @@
         <select id="ws-filter" title="Filter by Workspace" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 8px;border-radius:6px;font-size:12px;">
           <option value="">All Workspaces</option>
         </select>
+        <button id="btn-help-guide" type="button" title="Open Chat Context Quick Guide">? Guide</button>
         <span id="status" class="dim" style="align-self:center"></span>
       </header>
       <main>
@@ -446,22 +448,18 @@
       </div>
     </div>
 
-    <!-- 4. ANALYTICS (Seismograph + Rescued VFT Timeline + Doctor + Multi-AI Compare) -->
+    <!-- 4. ANALYTICS (Seismograph + Doctor + Multi-AI Compare + Optional Local Plugin Tabs) -->
     <div class="shell-view" id="view-analytics">
       <div class="sv-bar">
         <strong>📊 Analytics &amp; Diagnostics</strong>
         <div class="sv-tabs" id="an-subtabs">
           <button type="button" class="sv-tab active" data-sub="seismo">Seismograph</button>
-          <button type="button" class="sv-tab" data-sub="timeline">VFT Timeline</button>
           <button type="button" class="sv-tab" data-sub="doctor">Doctor &amp; Health</button>
           <button type="button" class="sv-tab" data-sub="council">Multi-AI Compare</button>
         </div>
       </div>
       <div class="sv-pane active" id="an-pane-seismo" style="overflow:hidden;">
         <iframe id="an-seismo-frame" class="sv-iframe" data-src="/api/seismograph/html?days=90"></iframe>
-      </div>
-      <div class="sv-pane" id="an-pane-timeline" style="overflow:hidden;">
-        <iframe id="an-timeline-frame" class="sv-iframe" data-src="/timeline"></iframe>
       </div>
       <div class="sv-pane" id="an-pane-doctor">
         <div style="display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);">
@@ -3386,7 +3384,7 @@ load().then(() => {
         <div style="font-weight:600;margin-bottom:4px;">🔑 Read-Only Public Share Keys (MCP &amp; API)</div>
         <div style="color:#94a3b8;font-size:12px;margin-bottom:8px;">Create scoped, strictly <b>read-only</b> keys to share your canvases via MCP (<code>/mcp/readonly?token=...</code>), Public REST API (<code>/api/public/canvases</code>), or Web Viewer (<code>/public</code>). Guests can never edit, upload, or access unscoped data.</div>
         <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
-          <input id="inp-share-label" placeholder="Key label (e.g. VFT Canvases for Alex)" style="flex:1;min-width:160px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
+          <input id="inp-share-label" placeholder="Key label (e.g. Project Canvases for Alex)" style="flex:1;min-width:160px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
           <input id="inp-share-expires" type="number" min="0" placeholder="Expires (days, blank=never)" style="width:155px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
         </div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px;font-size:12px;color:#cbd5e1;">
@@ -3639,8 +3637,11 @@ load().then(() => {
           null
         )
       );
+      const remoteAccounts = d.rclone_remote_accounts || {};
       remotes.forEach((rem) => {
         const isPrimary = rem === gdRemote;
+        const acct = remoteAccounts[rem] || {};
+        const acctLabel = (acct.label || '').trim();
         const wrap = document.createElement('div');
         wrap.style.cssText = 'display:flex;gap:4px;align-items:center;';
         const reconBtn = document.createElement('button');
@@ -3676,8 +3677,8 @@ load().then(() => {
         };
         wrap.append(reconBtn, delBtn);
         connBox.append(mkTargetRow(
-          `Drive: ${rem}`,
-          isPrimary ? `Primary sync remote (→ ${gdFolder})` : 'Extra Drive account (for stub hydration)',
+          `Drive: ${rem}${acctLabel ? ` (${acctLabel})` : ''}`,
+          isPrimary ? `Primary sync remote (→ ${gdFolder})` : 'Linked Drive account',
           isPrimary ? 'Primary' : 'Linked',
           isPrimary ? '#064e3b' : '#1e293b',
           isPrimary ? '#6ee7b7' : '#93c5fd',
@@ -6031,9 +6032,9 @@ if (_skillsBtn) {
       const targetSub = sub || 'seismo';
       setSubTab('#an-subtabs', 'an-pane', targetSub);
       if (targetSub === 'seismo') ensureLazyIframe('an-seismo-frame');
-      else if (targetSub === 'timeline') ensureLazyIframe('an-timeline-frame');
       else if (targetSub === 'doctor') runShellDoctor(false);
       else if (targetSub === 'council') runShellCouncil();
+      else ensureLazyIframe(`an-plugin-frame-${targetSub}`);
     } else if (activeNav === 'scribe') {
       loadShellScribe();
     } else if (activeNav === 'system') {
@@ -6071,6 +6072,52 @@ if (_skillsBtn) {
   document.querySelectorAll('#proj-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('projects', b.dataset.sub)));
   document.querySelectorAll('#an-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('analytics', b.dataset.sub)));
   document.querySelectorAll('#sys-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('system', b.dataset.sub)));
+
+  async function loadLocalPluginTabs() {
+    try {
+      const r = await api('/api/plugins', { cache: 'no-store' });
+      if (!r.ok) return;
+      const data = await r.json();
+      const tabs = Array.isArray(data && data.tabs) ? data.tabs : [];
+      const tabBar = document.getElementById('an-subtabs');
+      const viewEl = document.getElementById('view-analytics');
+      if (!tabBar || !viewEl || !tabs.length) return;
+      const addedLabels = [];
+      for (const t of tabs) {
+        if (!t || t.nav !== 'analytics') continue;
+        const sub = String(t.sub || t.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        const label = String(t.label || '').trim();
+        const src = String(t.src || '').trim();
+        if (!sub || !label || !src.startsWith('/') || src.startsWith('//')) continue;
+        if (document.getElementById(`an-pane-${sub}`)) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sv-tab';
+        btn.dataset.sub = sub;
+        btn.textContent = label;
+        btn.addEventListener('click', () => switchAppView('analytics', sub));
+        const doctorBtn = tabBar.querySelector('[data-sub="doctor"]');
+        if (doctorBtn) tabBar.insertBefore(btn, doctorBtn);
+        else tabBar.appendChild(btn);
+        const pane = document.createElement('div');
+        pane.className = 'sv-pane';
+        pane.id = `an-pane-${sub}`;
+        pane.style.overflow = 'hidden';
+        const ifr = document.createElement('iframe');
+        ifr.id = `an-plugin-frame-${sub}`;
+        ifr.className = 'sv-iframe';
+        ifr.dataset.src = src;
+        pane.appendChild(ifr);
+        viewEl.appendChild(pane);
+        addedLabels.push(label);
+      }
+      if (addedLabels.length) {
+        const railBtn = document.querySelector('.rail-btn[data-nav="analytics"]');
+        if (railBtn) railBtn.title = `Thought Seismograph, ${addedLabels.join(', ')}, Doctor & Multi-AI Compare`;
+      }
+    } catch (_) {}
+  }
+  loadLocalPluginTabs();
 
   // Route Export My Prompts menu item cleanly to System -> Exports & Prompts
   document.getElementById('btn-export-my-prompts')?.addEventListener('click', () => {
@@ -6616,6 +6663,117 @@ if (_skillsBtn) {
   document.getElementById('sys-exp-nlm')?.addEventListener('click', () => document.getElementById('btn-export-notebooklm')?.click());
   document.getElementById('sys-exp-gdrive')?.addEventListener('click', () => document.getElementById('btn-sync-gdrive')?.click());
   document.getElementById('sys-exp-git')?.addEventListener('click', () => document.getElementById('btn-sync-git')?.click());
+
+  // ? Guide drawer (single source: GET /api/help)
+  (function initHelpGuideDrawer() {
+    const btn = document.getElementById('btn-help-guide');
+    if (!btn) return;
+    const style = document.createElement('style');
+    style.textContent = `
+      .help-drawer-backdrop { position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9990; display:none; }
+      .help-drawer-backdrop.open { display:block; }
+      .help-drawer { position:fixed; top:0; right:0; width:min(460px, 94vw); height:100vh; background:var(--panel, #181a20); color:var(--text, #eef0f6); border-left:1px solid var(--line, #2c303a); z-index:9991; display:flex; flex-direction:column; transform:translateX(100%); transition:transform 0.18s ease; box-shadow:-8px 0 28px rgba(0,0,0,0.4); }
+      .help-drawer.open { transform:translateX(0); }
+      .help-drawer-head { display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--line, #2c303a); }
+      .help-drawer-tabs { display:flex; flex-wrap:wrap; gap:6px; padding:10px 14px; border-bottom:1px solid var(--line, #2c303a); }
+      .help-drawer-tab { background:var(--bg, #111318); color:var(--text, #eef0f6); border:1px solid var(--line, #2c303a); border-radius:6px; padding:4px 9px; font-size:12px; cursor:pointer; }
+      .help-drawer-tab.on { border-color:#6ea8fe; color:#6ea8fe; }
+      .help-drawer-body { flex:1; overflow:auto; padding:14px; line-height:1.5; font-size:13px; white-space:pre-wrap; }
+    `;
+    document.head.appendChild(style);
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'help-drawer-backdrop';
+    const drawer = document.createElement('aside');
+    drawer.id = 'help-guide-drawer';
+    drawer.className = 'help-drawer';
+    drawer.setAttribute('aria-label', 'Chat Context Guide');
+
+    const head = document.createElement('div');
+    head.className = 'help-drawer-head';
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = 'Chat Context Guide';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Close';
+    head.append(titleEl, closeBtn);
+
+    const tabs = document.createElement('div');
+    tabs.className = 'help-drawer-tabs';
+    const body = document.createElement('div');
+    body.className = 'help-drawer-body';
+    body.textContent = 'Loading guide...';
+
+    drawer.append(head, tabs, body);
+    document.body.append(backdrop, drawer);
+
+    let guideCache = null;
+    let activeTopic = 'overview';
+
+    function renderTopic(topicId) {
+      if (!guideCache || !guideCache.sections) return;
+      activeTopic = topicId;
+      const entry = guideCache.sections[topicId];
+      Array.from(tabs.children).forEach(b => b.classList.toggle('on', b.dataset.topic === topicId));
+      body.textContent = '';
+      if (!entry) {
+        body.textContent = 'Topic not found.';
+        return;
+      }
+      const h = document.createElement('h3');
+      h.style.margin = '0 0 6px';
+      h.textContent = entry.title || topicId;
+      const sum = document.createElement('div');
+      sum.style.opacity = '0.8';
+      sum.style.marginBottom = '10px';
+      sum.textContent = entry.summary || '';
+      const md = document.createElement('div');
+      md.style.whiteSpace = 'pre-wrap';
+      md.textContent = entry.markdown || '';
+      body.append(h, sum, md);
+    }
+
+    async function loadGuide() {
+      if (guideCache) return;
+      body.textContent = 'Loading guide...';
+      try {
+        const res = await api('/api/help?topic=all');
+        const data = await res.json();
+        if (!data || !data.ok || !data.sections) throw new Error('Invalid help payload');
+        guideCache = data;
+        tabs.textContent = '';
+        (data.available_topics || Object.keys(data.sections)).forEach(tid => {
+          const tb = document.createElement('button');
+          tb.type = 'button';
+          tb.className = 'help-drawer-tab';
+          tb.dataset.topic = tid;
+          tb.textContent = (data.sections[tid] && data.sections[tid].title) || tid;
+          tb.addEventListener('click', () => renderTopic(tid));
+          tabs.appendChild(tb);
+        });
+        renderTopic(activeTopic);
+      } catch (_) {
+        body.textContent = 'Could not load guide from /api/help. Verify the Chat Context server is running and try again.';
+      }
+    }
+
+    function openDrawer() {
+      backdrop.classList.add('open');
+      drawer.classList.add('open');
+      loadGuide();
+    }
+    function closeDrawer() {
+      backdrop.classList.remove('open');
+      drawer.classList.remove('open');
+    }
+
+    btn.addEventListener('click', openDrawer);
+    closeBtn.addEventListener('click', closeDrawer);
+    backdrop.addEventListener('click', closeDrawer);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && drawer.classList.contains('open')) closeDrawer();
+    });
+  })();
 })();
 </script>
 

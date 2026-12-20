@@ -30,7 +30,7 @@ except Exception:
 
 DEFAULT_STORAGE_SETTINGS: dict[str, Any] = {
     "store_canvases": True,
-    "store_user_images": True,
+    "store_user_images": False,
     "store_ai_images": True,
     "store_zip_uploads": True,
     "store_auto_scribe": False,
@@ -269,17 +269,12 @@ def save_media_asset(
     cfg = load_storage_settings(root_dir)
 
     role_norm = (role or "unknown").strip().lower()
-    if role_norm in ("user", "human"):
-        role_norm = "user"
-        if not cfg.get("store_user_images", True):
-            return {"ok": True, "skipped": True, "reason": "store_user_images is disabled"}
-    elif role_norm in ("assistant", "model", "ai"):
+    if role_norm in ("assistant", "model", "ai"):
         role_norm = "assistant"
         if not cfg.get("store_ai_images", True):
             return {"ok": True, "skipped": True, "reason": "store_ai_images is disabled"}
     else:
-        if not cfg.get("store_user_images", True) and not cfg.get("store_ai_images", True):
-            return {"ok": True, "skipped": True, "reason": "image storage is disabled"}
+        return {"ok": True, "skipped": True, "reason": "only ai-generated images are stored"}
 
     if not raw_bytes:
         return {"ok": False, "error": "Empty image payload"}
@@ -316,51 +311,71 @@ def save_media_asset(
     media_dir = get_media_dir(root_dir)
     fname = f"{sha[:16]}{ext}"
     file_path = media_dir / fname
-    if not file_path.exists():
-        file_path.write_bytes(final_bytes)
-
-    w, h = _probe_dimensions(final_bytes)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rel_path = f"media/{fname}"
+    w, h = _probe_dimensions(final_bytes)
+    now = datetime.now(timezone.utc).isoformat()
+    import time as _time
+    import sqlite3 as _sqlite3
 
-    con.execute(
-        """
-        INSERT INTO media_assets
-            (id, chat_id, role, source_url, mime_type, original_mime, ext, width, height, byte_size, sha256, rel_path, alt_text, workspace, created)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            chat_id = CASE WHEN media_assets.chat_id = '' THEN excluded.chat_id ELSE media_assets.chat_id END,
-            alt_text = CASE WHEN media_assets.alt_text = '' THEN excluded.alt_text ELSE media_assets.alt_text END
-        """,
-        (
-            media_id,
-            chat_id or "",
-            role_norm,
-            (source_url or "")[:1000],
-            final_mime,
-            orig_mime,
-            ext,
-            w,
-            h,
-            len(final_bytes),
-            sha,
-            rel_path,
-            (alt_text or "")[:500],
-            workspace or "default",
-            now,
-        ),
-    )
-    if chat_id:
+    def _exec_media_writes() -> None:
+        if not file_path.exists():
+            file_path.write_bytes(final_bytes)
         con.execute(
             """
-            INSERT INTO media_chat_links (media_id, chat_id, role, alt_text, created)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(media_id, chat_id) DO UPDATE SET
-                alt_text = CASE WHEN media_chat_links.alt_text = '' THEN excluded.alt_text ELSE media_chat_links.alt_text END
+            INSERT INTO media_assets
+                (id, chat_id, role, source_url, mime_type, original_mime, ext, width, height, byte_size, sha256, rel_path, alt_text, workspace, created)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                chat_id = CASE WHEN media_assets.chat_id = '' THEN excluded.chat_id ELSE media_assets.chat_id END,
+                alt_text = CASE WHEN media_assets.alt_text = '' THEN excluded.alt_text ELSE media_assets.alt_text END
             """,
-            (media_id, chat_id, role_norm, (alt_text or "")[:500], now),
+            (
+                media_id,
+                chat_id or "",
+                role_norm,
+                (source_url or "")[:1000],
+                final_mime,
+                orig_mime,
+                ext,
+                w,
+                h,
+                len(final_bytes),
+                sha,
+                rel_path,
+                (alt_text or "")[:500],
+                workspace or "default",
+                now,
+            ),
         )
-    con.commit()
+        if chat_id:
+            con.execute(
+                """
+                INSERT INTO media_chat_links (media_id, chat_id, role, alt_text, created)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(media_id, chat_id) DO UPDATE SET
+                    alt_text = CASE WHEN media_chat_links.alt_text = '' THEN excluded.alt_text ELSE media_chat_links.alt_text END
+                """,
+                (media_id, chat_id, role_norm, (alt_text or "")[:500], now),
+            )
+        con.commit()
+
+    last_err: Exception | None = None
+    for attempt in range(6):
+        try:
+            _exec_media_writes()
+            last_err = None
+            break
+        except _sqlite3.OperationalError as exc:
+            last_err = exc
+            if "locked" not in str(exc).lower() or attempt == 5:
+                raise
+            try:
+                con.rollback()
+            except Exception:
+                pass
+            _time.sleep(0.08 * (2 ** attempt))
+    if last_err is not None:
+        raise last_err
     return {
         "ok": True,
         "id": media_id,

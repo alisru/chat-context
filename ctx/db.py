@@ -998,6 +998,11 @@ def _is_safe_canvas_disk_path(p: Path) -> bool:
     return False
 
 
+_CANVAS_FILE_CACHE: dict[str, tuple[int, int, str]] = {}
+_CANVAS_FILE_CACHE_MAX = 8
+_CANVAS_FILE_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+
 def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
     """Load full canvas text from `file_path` on disk when safe and text-based; fall back to stored DB content."""
     fp = str(file_path or "").strip()
@@ -1005,7 +1010,17 @@ def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
         try:
             p = Path(fp)
             if p.is_file() and _is_safe_canvas_disk_path(p):
-                return p.read_text(encoding="utf-8", errors="replace")
+                st = p.stat()
+                key = str(p.resolve())
+                cached = _CANVAS_FILE_CACHE.get(key)
+                if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return cached[2]
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                if st.st_size <= _CANVAS_FILE_CACHE_MAX_BYTES:
+                    if len(_CANVAS_FILE_CACHE) >= _CANVAS_FILE_CACHE_MAX:
+                        _CANVAS_FILE_CACHE.pop(next(iter(_CANVAS_FILE_CACHE)), None)
+                    _CANVAS_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, txt)
+                return txt
         except OSError:
             pass
     return decompress_text(stored_content or "")

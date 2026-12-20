@@ -792,7 +792,7 @@ python setup_sync.py --status</pre>
       },
       {
         q: "Do I need Docker, Postgres, or an OpenAI embedding API key?",
-        a: "None of them. Chat Context runs on Python 3.10+ with just 5 lightweight packages (FastAPI, Uvicorn, FastEmbed, NumPy, BeautifulSoup4) + embedded SQLite WAL, sits at ~50–80 MB idle RAM (auto-unloading ONNX models after 15 min), and runs local hybrid FTS5 + semantic vector search with zero paid API keys."
+        a: "None of them. Chat Context runs on Python 3.10+ with just 5 lightweight packages (FastAPI, Uvicorn, FastEmbed, NumPy, BeautifulSoup4) + embedded SQLite WAL, sits at ~200–320 MB idle working set (~62 MB cold start, auto-unloading ONNX models after 30s idle; spikes ~0.9–1.2 GB during active embedding), and runs local hybrid FTS5 + semantic vector search with zero paid API keys."
       },
       {
         q: "What is the difference between Core Default (12 tools) and Full Mode (63 tools)?",

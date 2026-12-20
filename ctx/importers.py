@@ -749,8 +749,6 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 continue
             if dl == "chat_context" and not in_chat_context_root:
                 continue
-            if dl == "_vft md" and dp.name.lower() == "site":
-                continue
             pruned.append(d)
         dirnames[:] = pruned
         for fn in sorted(filenames):

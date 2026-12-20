@@ -36,10 +36,26 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _cv_schema(con) -> str:
+    """Return 'canvases_db' when separate canvases DB is attached, else 'main'."""
+    try:
+        for _seq, name, _fp in con.execute("PRAGMA database_list").fetchall():
+            if name == "canvases_db":
+                return "canvases_db"
+    except Exception:
+        pass
+    return "main"
+
+
+def _patch_events_table(con) -> str:
+    return f'"{_cv_schema(con)}".canvas_patch_events'
+
+
 def ensure_patch_events_table(con) -> None:
+    tbl = _patch_events_table(con)
     con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS canvas_patch_events (
+        f"""
+        CREATE TABLE IF NOT EXISTS {tbl} (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             canvas_id TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -366,9 +382,10 @@ def patch_canvas_node(
     event_seq = None
     if push_live:
         ensure_patch_events_table(con)
+        pe_tbl = _patch_events_table(con)
         cur = con.execute(
-            """
-            INSERT INTO canvas_patch_events (canvas_id, title, content, node_id, mode, sha256, created_at)
+            f"""
+            INSERT INTO {pe_tbl} (canvas_id, title, content, node_id, mode, sha256, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (row["id"], row["title"], assembled, target_id, mode_clean, doc_hash, now),
@@ -376,7 +393,7 @@ def patch_canvas_node(
         event_seq = cur.lastrowid
         # Keep only the latest 100 patch events to avoid table bloat
         con.execute(
-            "DELETE FROM canvas_patch_events WHERE seq NOT IN (SELECT seq FROM canvas_patch_events ORDER BY seq DESC LIMIT 100)"
+            f"DELETE FROM {pe_tbl} WHERE seq NOT IN (SELECT seq FROM {pe_tbl} ORDER BY seq DESC LIMIT 100)"
         )
 
     con.commit()
@@ -398,11 +415,12 @@ def patch_canvas_node(
 
 def list_pending_canvas_patches(con, since_seq: int = 0, limit: int = 20) -> dict[str, Any]:
     ensure_patch_events_table(con)
+    pe_tbl = _patch_events_table(con)
     lim = max(1, min(int(limit or 20), 50))
     rows = con.execute(
-        """
+        f"""
         SELECT seq, canvas_id, title, content, node_id, mode, sha256, created_at
-        FROM canvas_patch_events
+        FROM {pe_tbl}
         WHERE seq > ?
         ORDER BY seq ASC
         LIMIT ?

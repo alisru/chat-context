@@ -139,7 +139,7 @@ def normalize_scopes(scopes: Optional[list[str]]) -> list[str]:
 
 def allowed_mcp_tools_for_key(key_rec: dict[str, Any]) -> tuple[str, ...]:
     scopes = normalize_scopes(key_rec.get("scopes"))
-    out: list[str] = []
+    out: list[str] = ["help"]
     for sc in scopes:
         for tool_name in SCOPE_TO_READONLY_MCP_TOOLS.get(sc, ()):
             if tool_name not in out:

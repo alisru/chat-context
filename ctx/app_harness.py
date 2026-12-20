@@ -58,10 +58,44 @@ def get_open_viewer_ids(max_age_s: float = 9.0) -> list[str]:
         return [cid for cid, ts in _OPEN_VIEWER_PINGS.items() if (now - ts) <= max_age_s]
 
 
+_VERSIONS_SCHEMA_READY: set[tuple[str, str]] = set()
+_HARNESS_CHAT_READY: set[str] = set()
+
+
+def _main_db_file(con) -> str:
+    try:
+        for _seq, name, fp in con.execute("PRAGMA database_list").fetchall():
+            if name == "main":
+                return str(fp or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _cv_schema(con) -> str:
+    """Return 'canvases_db' when separate canvases DB is attached, else 'main'."""
+    try:
+        for _seq, name, _fp in con.execute("PRAGMA database_list").fetchall():
+            if name == "canvases_db":
+                return "canvases_db"
+    except Exception:
+        pass
+    return "main"
+
+
+def _cv_versions_table(con) -> str:
+    return f'"{_cv_schema(con)}".canvas_versions'
+
+
 def ensure_canvas_versions_schema(con) -> None:
+    schema = _cv_schema(con)
+    db_file = _main_db_file(con)
+    cache_key = (db_file, schema)
+    if db_file and cache_key in _VERSIONS_SCHEMA_READY:
+        return
     con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS canvas_versions (
+        f"""
+        CREATE TABLE IF NOT EXISTS "{schema}".canvas_versions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             canvas_id TEXT NOT NULL,
             version_num INTEGER NOT NULL,
@@ -73,15 +107,27 @@ def ensure_canvas_versions_schema(con) -> None:
         )
         """
     )
-    con.execute("CREATE INDEX IF NOT EXISTS idx_cv_canvas ON canvas_versions(canvas_id, version_num DESC)")
+    con.execute(f'CREATE INDEX IF NOT EXISTS "{schema}".idx_cv_canvas ON canvas_versions(canvas_id, version_num DESC)')
     con.commit()
+    if db_file:
+        _VERSIONS_SCHEMA_READY.add(cache_key)
 
 
-def record_canvas_version(con, *, canvas_id: str, title: str, content: str, note: str = "") -> int:
+def record_canvas_version(
+    con,
+    *,
+    canvas_id: str,
+    title: str,
+    content: str,
+    note: str = "",
+    content_hash: str = "",
+    commit: bool = True,
+) -> int:
     ensure_canvas_versions_schema(con)
-    chash = compute_content_hash(content)
+    tbl = _cv_versions_table(con)
+    chash = content_hash or compute_content_hash(content)
     last = con.execute(
-        "SELECT version_num, content_hash FROM canvas_versions WHERE canvas_id = ? ORDER BY version_num DESC LIMIT 1",
+        f"SELECT version_num, content_hash FROM {tbl} WHERE canvas_id = ? ORDER BY version_num DESC LIMIT 1",
         (canvas_id,),
     ).fetchone()
     if last and last["content_hash"] == chash:
@@ -89,22 +135,24 @@ def record_canvas_version(con, *, canvas_id: str, title: str, content: str, note
     next_v = (int(last["version_num"]) + 1) if last else 1
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     con.execute(
-        """
-        INSERT INTO canvas_versions (canvas_id, version_num, title, content, content_hash, note, created)
+        f"""
+        INSERT INTO {tbl} (canvas_id, version_num, title, content, content_hash, note, created)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (canvas_id, next_v, title or canvas_id, content, chash, (note or "")[:200], now),
     )
-    con.commit()
+    if commit:
+        con.commit()
     return next_v
 
 
 def list_canvas_versions(con, canvas_id: str, limit: int = 50) -> list[dict[str, Any]]:
     ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
     rows = con.execute(
-        """
+        f"""
         SELECT version_num, title, content_hash, note, created, LENGTH(content) AS char_count
-        FROM canvas_versions
+        FROM {tbl}
         WHERE canvas_id = ?
         ORDER BY version_num DESC
         LIMIT ?
@@ -116,8 +164,9 @@ def list_canvas_versions(con, canvas_id: str, limit: int = 50) -> list[dict[str,
 
 def restore_canvas_version(con, canvas_id: str, version_num: int) -> dict[str, Any]:
     ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
     row = con.execute(
-        "SELECT * FROM canvas_versions WHERE canvas_id = ? AND version_num = ?",
+        f"SELECT * FROM {tbl} WHERE canvas_id = ? AND version_num = ?",
         (canvas_id, int(version_num)),
     ).fetchone()
     if not row:
@@ -152,6 +201,155 @@ def restore_canvas_version(con, canvas_id: str, version_num: int) -> dict[str, A
 
 
 
+_FOCUS_LOCK = threading.Lock()
+_LAST_FOCUS_TS = 0.0
+
+
+def _norm_win_title(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def _focus_canvas_window_win32(title_hint: str = "") -> bool:
+    """Best-effort native Windows foreground focus for the Chat Context canvas viewer window."""
+    import sys
+    global _LAST_FOCUS_TS
+    if sys.platform != "win32":
+        return False
+
+    now = time.monotonic()
+    with _FOCUS_LOCK:
+        if (now - _LAST_FOCUS_TS) < 0.6:
+            return False
+        _LAST_FOCUS_TS = now
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+        user32.keybd_event.restype = None
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        hint_norm = _norm_win_title(title_hint)
+        exclude = ("google gemini", "console control panel", "visual studio code", "powershell", "cmd exe")
+        candidates: list[tuple[int, int, str]] = []
+
+        @EnumWindowsProc
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            raw = buf.value or ""
+            norm = _norm_win_title(raw)
+            if any(bad in norm for bad in exclude):
+                return True
+            score = 0
+            if "chat context harness" in norm:
+                score += 100
+            if hint_norm and hint_norm in norm:
+                score += 80
+            if "live showcase" in norm:
+                score += 40
+            if "chat context control panel" in norm:
+                score += 20
+            if score > 0:
+                candidates.append((score, int(hwnd or 0), raw))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if not candidates:
+            print(f"[focus] no matching canvas window for hint={title_hint!r}", flush=True)
+            return False
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        score, hwnd_val, win_title = candidates[0]
+        hwnd = wintypes.HWND(hwnd_val)
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        cur_tid = kernel32.GetCurrentThreadId()
+
+        attached_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(fg_tid, cur_tid, True))
+        attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and user32.AttachThreadInput(tgt_tid, cur_tid, True))
+        ok_top = False
+        ok_notop = False
+        ok_fg = False
+        try:
+            ctypes.set_last_error(0)
+            HWND_TOPMOST = wintypes.HWND(-1)
+            HWND_NOTOPMOST = wintypes.HWND(-2)
+            SWP_FLAGS = 0x0002 | 0x0001 | 0x0040  # SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            ok_top = bool(user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS))
+            ok_notop = bool(user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_FLAGS))
+            user32.BringWindowToTop(hwnd)
+            ok_fg = bool(user32.SetForegroundWindow(hwnd))
+            if not ok_fg or int(user32.GetForegroundWindow() or 0) != hwnd_val:
+                # Fallback: brief Alt press/release relaxes Windows foreground lock
+                VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
+                user32.keybd_event(VK_MENU, 0, 0, 0)
+                ok_fg = bool(user32.SetForegroundWindow(hwnd))
+                user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        finally:
+            if attached_tgt:
+                user32.AttachThreadInput(tgt_tid, cur_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+        after_fg_val = int(user32.GetForegroundWindow() or 0)
+        print(
+            f"[focus] score={score} hwnd={hwnd_val:#x} title={win_title!r} "
+            f"top={ok_top} notop={ok_notop} fg={ok_fg} active_after={after_fg_val:#x} "
+            f"err={ctypes.get_last_error()} candidates={len(candidates)}",
+            flush=True,
+        )
+        return after_fg_val == hwnd_val
+    except Exception as exc:
+        print(f"[focus] error hint={title_hint!r}: {exc}", flush=True)
+        return False
+
+
 def record_canvas_activity(
     *,
     canvas_id: str,
@@ -175,7 +373,12 @@ def record_canvas_activity(
             "app_path": f"/app/{canvas_id}",
         }
         _ACTIVITY_LOG.appendleft(evt)
-        return dict(evt)
+    threading.Thread(
+        target=_focus_canvas_window_win32,
+        args=(title or canvas_id,),
+        daemon=True,
+    ).start()
+    return dict(evt)
 
 
 def get_canvas_activity(limit: int = 20) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -239,6 +442,18 @@ def _ensure_host_chat(con, chat_id: str, workspace: str = "default") -> str:
         row = con.execute("SELECT id FROM chats WHERE id = ?", (cid,)).fetchone()
         if row:
             return cid
+    # When canvases live in separate canvases.sqlite, standalone canvases don't need to write to chats.sqlite
+    if _cv_schema(con) == "canvases_db":
+        return HARNESS_CHAT_ID
+    db_file = _main_db_file(con)
+    if db_file and db_file in _HARNESS_CHAT_READY:
+        return HARNESS_CHAT_ID
+    # Pure read check first so save_canvas never acquires a write lock on chats.sqlite when already seeded
+    existing = con.execute("SELECT id FROM chats WHERE id = ?", (HARNESS_CHAT_ID,)).fetchone()
+    if existing:
+        if db_file:
+            _HARNESS_CHAT_READY.add(db_file)
+        return HARNESS_CHAT_ID
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     con.execute(
         """
@@ -247,6 +462,9 @@ def _ensure_host_chat(con, chat_id: str, workspace: str = "default") -> str:
         """,
         (HARNESS_CHAT_ID, now, now, workspace or "default"),
     )
+    con.commit()
+    if db_file:
+        _HARNESS_CHAT_READY.add(db_file)
     return HARNESS_CHAT_ID
 
 
@@ -320,34 +538,53 @@ def save_hosted_canvas(
 
         stage = "db_commit"
         t0 = time.perf_counter()
+        ensure_canvas_versions_schema(con)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        con.execute(
-            """
-            INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
-            VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                content = excluded.content,
-                type = excluded.type,
-                workspace = excluded.workspace,
-                updated = excluded.updated
-            """,
-            (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
-        )
-        con.commit()
-        timings["db_commit"] = (time.perf_counter() - t0) * 1000.0
-
-        stage = "record_version"
-        t0 = time.perf_counter()
         chash = compute_content_hash(text)
-        vnum = record_canvas_version(
-            con,
-            canvas_id=cid,
-            title=title_clean,
-            content=text,
-            note="created" if created else "saved",
-        )
-        timings["version"] = (time.perf_counter() - t0) * 1000.0
+        import sqlite3 as _sqlite3
+
+        last_err: Exception | None = None
+        vnum = 1
+        for attempt in range(6):
+            try:
+                con.execute(
+                    """
+                    INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
+                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        content = excluded.content,
+                        type = excluded.type,
+                        workspace = excluded.workspace,
+                        updated = excluded.updated
+                    """,
+                    (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
+                )
+                vnum = record_canvas_version(
+                    con,
+                    canvas_id=cid,
+                    title=title_clean,
+                    content=text,
+                    note="created" if created else "saved",
+                    content_hash=chash,
+                    commit=False,
+                )
+                con.commit()
+                last_err = None
+                break
+            except _sqlite3.OperationalError as exc:
+                last_err = exc
+                if "locked" not in str(exc).lower() or attempt == 5:
+                    raise
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+                time.sleep(0.08 * (2 ** attempt))
+        if last_err is not None:
+            raise last_err
+        timings["db_commit"] = (time.perf_counter() - t0) * 1000.0
+        timings["version"] = 0.0
 
         stage = "record_activity"
         t0 = time.perf_counter()
@@ -370,6 +607,10 @@ def save_hosted_canvas(
             parts = " ".join(f"{k}={v:.1f}ms" for k, v in timings.items())
             print(f"[canvas:save] slow id={cid} total={total_ms:.1f}ms {parts}", flush=True)
     except Exception as exc:
+        try:
+            con.rollback()
+        except Exception:
+            pass
         total_ms = (time.perf_counter() - t_start) * 1000.0
         print(
             f"[canvas:save:err] stage={stage} id={cid or '(new)'} total={total_ms:.1f}ms err={type(exc).__name__}: {exc}",
@@ -1839,7 +2080,6 @@ function renderActivity(events) {
 }
 
 async function pollStatus() {
-  if (document.hidden) return;
   try {
     const res = await fetch("/api/control-panel/status", { cache: "no-store" });
     if (!res.ok) return;
@@ -1866,7 +2106,14 @@ async function pollStatus() {
       if (!firstLoad || !activeCanvasId) {
         if (document.getElementById("auto-follow").checked) {
           openCanvasInStage(evt.canvas_id, !firstLoad);
-          if (!firstLoad) toast(`Canvas ${evt.action}: ${evt.title}`);
+          if (!firstLoad) {
+            toast(`Canvas ${evt.action}: ${evt.title}`);
+            try { window.focus(); } catch {}
+            const stageEl = document.getElementById("stage") || document.querySelector("iframe");
+            if (stageEl && typeof stageEl.focus === "function") {
+              try { stageEl.focus(); } catch {}
+            }
+          }
         }
         if (!firstLoad && document.getElementById("auto-popup").checked) {
           popoutCanvas(evt.canvas_id);

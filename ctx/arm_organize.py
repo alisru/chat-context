@@ -1,4 +1,4 @@
-"""ARM-harvested organization, VFT tagging, delta summarization, safe ZIP upload, and message-level prompt matching."""
+"""ARM-harvested organization, general tagging, delta summarization, safe ZIP upload, and message-level prompt matching."""
 from __future__ import annotations
 
 import base64
@@ -13,45 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# ─── VFT 16-Category Taxonomy (harvested from ARM, typo fixed) ───────────────
-
-VFT_TAG_CATEGORIES: dict[str, list[str]] = {
-    "Logic": ["Logic", "Mathematics", "Computation", "Maths", "Order", "Structured Order", "Algorithms", "Systems", "Calculus", "Algebra", "Geometry", "Statistics", "Programming", "Proofs", "Axioms", "Deduction", "Framework", "Hierarchy"],
-    "Spirituality": ["Spirituality", "Mysticism", "Transcendence", "Faith", "Esotericism", "Metaphysical", "Occult", "Meditation", "Divinity", "Enlightenment", "Sacred", "Etheric", "Awakening", "Karma"],
-    "Religion": ["Religion", "Theology", "Doctrine", "Charity", "Dogma", "Scripture", "Ritual", "Church", "Temple", "Creed", "Orthodoxy", "Worship", "Priesthood", "Canon", "Denomination"],
-    "Cognition": ["Cognition", "Reason", "Intellect", "Intelligence", "Hope", "Thought", "Awareness", "Perception", "Sentience", "Rationality", "Neurology", "Neuroscience", "Idea", "Mental", "Focus"],
-    "Physics": ["Physics", "Mechanics", "Matter", "Objectivity", "Thermodynamics", "Quantum", "Relativity", "Optics", "Gravity", "Energy", "Kinetics", "Particle", "Forces", "Dynamics", "Astrophysics", "Material"],
-    "Metaphysics": ["Metaphysics", "Ontology", "Cosmology", "Imagination", "Existentialism", "Phenomenon", "Abstract", "Aether", "Reality-Theory", "Void", "First-Principles", "Archetypes"],
-    "Ethics": ["Ethics", "Morality", "Values", "Emotional-physics", "Temperance", "Philosophy", "Virtue", "Deontology", "Utilitarianism", "Axiology", "Righteousness", "Code", "Integrity", "Moral-Compass", "Dilemma"],
-    "Knowledge": ["Knowledge", "Epistemology", "Education", "Learning", "Prudence", "Information", "Data", "Wisdom", "Scholarship", "Academia", "Pedagogy", "Instruction", "Curriculum", "Study", "Literacy"],
-    "Society": ["Community", "Civic", "Public", "Society", "Social", "Populace", "Tribe", "Village", "Group", "Collective", "Fellowship", "Network", "Neighborhood", "Cohort", "Population"],
-    "Sociology": ["Sociology", "Culture", "Anthropology", "Empathy", "Demographics", "Ethnography", "Social-Structures", "Customs", "Traditions", "Human-Ecology", "Interpersonal", "Norms", "Kinship"],
-    "Conscience": ["Conscience", "Judgment", "Principles", "Internal Judgment", "Justice", "Guilt", "Inner-Voice", "Fairness", "Law", "Jurisprudence", "Equity", "Conviction", "Rectitude", "Accountability"],
-    "The World": ["Nature", "Ecology", "Environment", "The World", "Fortitude", "Biology", "Zoology", "Botany", "Biosphere", "Earth", "Ecosystem", "Natural-World", "Flora", "Fauna", "Wilderness", "Geology", "Climate"],
-    "Psychology": ["Psychology", "Mind", "Behavior", "Understanding", "Psychiatry", "Therapy", "Psychoanalysis", "Emotion", "Trauma", "Personality", "Subconscious", "Mental-Health", "Affect", "Neuroscience"],
-    "Communication": ["Communication", "Expression", "Linguistics", "Language", "Connection", "Discourse", "Dialogue", "Semantics", "Syntax", "Rhetoric", "Media", "Transmission", "Interaction", "Speech", "Writing", "Symbology"],
-    "History": ["History", "Chronology", "Record", "Context", "Antiquity", "Archives", "Heritage", "Past", "Timeline", "Archaeology", "Paleontology", "Genealogy", "Epoch", "Era", "Annals", "Historiography"],
-    "Reality": ["Reality", "Existence", "Actuality", "Truth", "Fact", "Objective-Truth", "Present", "Universe", "Cosmos", "Material-World", "Being", "Verity", "Tangibility", "Substantive"],
-}
-
-VFT_CATEGORY_DEFINITIONS: dict[str, str] = {
-    "Logic": "Generalizes the pure intersection of concept and order; foundational logic, absolute rules, algorithms, and deductive systems.",
-    "Spirituality": "Generalizes the localization of faith and belief in the abstract; internal search for unseen meaning, mysticism, and transcendence.",
-    "Religion": "Generalizes the structural application of faith; applied structure of moral order, theology, rituals, and institutional belief systems.",
-    "Cognition": "Generalizes the purpose and nature of sentience; mechanisms of thought, rationality, intellect, and integrated conviction.",
-    "Physics": "Generalizes the tangible mechanics of objects; objective fact, matter, energy, thermodynamics, and observable universal laws.",
-    "Metaphysics": "Generalizes the spatial and operational abstraction of existence; ontology, first principles, cosmology, and theoretical possibility.",
-    "Ethics": "Generalizes the applied temperament of morality; benefit dynamics, emotional mastery, values, deontology, and behavioral codes.",
-    "Knowledge": "Generalizes the purpose of applied prudence; subjective modeling, epistemology, education, empirical data, and scholarly wisdom.",
-    "Society": "Generalizes the objective manifestation of community; collective structures, civic organization, populaces, and cooperative networks.",
-    "Sociology": "Generalizes the spatial mapping of empathy and culture; demographics, human ecology, traditions, and social group dynamics.",
-    "Conscience": "Generalizes the applied mechanics of justice; internal and systemic judgment, equity, jurisprudence, and personal accountability.",
-    "The World": "Generalizes the purpose and locus of natural fortitude; observable physical environment, biosphere, ecology, and natural reality.",
-    "Psychology": "Generalizes the objective study of understanding; empirical and therapeutic approach to mind, behavior, trauma, and emotion.",
-    "Communication": "Generalizes the localized connection of expression; shared meaning, interactive transmission of ideas, language, and media.",
-    "History": "Generalizes the applied context of the past; chronological record of action, antiquity, timelines, heritage, and historiography.",
-    "Reality": "Generalizes the ultimate purpose of truth; integrated alignment of absolute existence, fact, objective presence, and cosmos.",
-}
+# ─── General Tag Taxonomy (custom presets can be supplied by local plugins) ──
 
 GENERAL_TAG_CATEGORIES: dict[str, list[str]] = {
     "Engineering": ["Architecture", "Backend", "Frontend", "Database", "DevOps", "Testing", "Performance", "Security", "API", "MCP"],
@@ -77,8 +39,29 @@ def _slug(s: str, max_len: int = 48) -> str:
     return (cleaned or "item")[:max_len]
 
 
+_ORGANIZE_COLS_READY: set[tuple[str, str]] = set()
+
+
+def _db_schema_cache_key(con: sqlite3.Connection) -> tuple[str, str]:
+    main_file = ""
+    cv_file = ""
+    try:
+        for _seq, name, file_path in con.execute("PRAGMA database_list").fetchall():
+            if name == "main":
+                main_file = str(file_path or "")
+            elif name == "canvases_db":
+                cv_file = str(file_path or "")
+    except sqlite3.Error:
+        pass
+    return (main_file, cv_file)
+
+
 def ensure_organize_columns(con: sqlite3.Connection) -> None:
-    """Idempotently add ARM-harvested summary/tag/project columns to chats and canvases."""
+    """Idempotently add ARM-harvested summary/tag/project columns to chats and canvases (cached per DB)."""
+    key = _db_schema_cache_key(con)
+    if key[0] and key in _ORGANIZE_COLS_READY:
+        return
+    mutated = False
     chat_cols = {r[1] for r in con.execute("PRAGMA table_info(chats)")}
     for col, col_def in [
         ("summary", "TEXT DEFAULT ''"),
@@ -89,12 +72,21 @@ def ensure_organize_columns(con: sqlite3.Connection) -> None:
     ]:
         if col not in chat_cols:
             con.execute(f"ALTER TABLE chats ADD COLUMN {col} {col_def}")
+            mutated = True
 
-    con.execute("CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_name, updated DESC)")
+    if mutated or not key[0]:
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_name, updated DESC)")
+    else:
+        idx_row = con.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chats_project'").fetchone()
+        if idx_row is None:
+            con.execute("CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_name, updated DESC)")
+            mutated = True
+
     from .db import find_table_schema
     cv_schema = find_table_schema(con, "canvases")
     if cv_schema:
         canvas_cols = {r[1] for r in con.execute(f'PRAGMA "{cv_schema}".table_info(canvases)')}
+        cv_mutated = False
         for col, col_def in [
             ("summary", "TEXT DEFAULT ''"),
             ("tags_json", "TEXT DEFAULT '{}'"),
@@ -104,8 +96,21 @@ def ensure_organize_columns(con: sqlite3.Connection) -> None:
         ]:
             if col not in canvas_cols:
                 con.execute(f'ALTER TABLE "{cv_schema}".canvases ADD COLUMN {col} {col_def}')
-        con.execute(f'CREATE INDEX IF NOT EXISTS "{cv_schema}".idx_canvases_project ON canvases(project_name, updated DESC)')
-    con.commit()
+                cv_mutated = True
+                mutated = True
+        if cv_mutated or not key[0]:
+            con.execute(f'CREATE INDEX IF NOT EXISTS "{cv_schema}".idx_canvases_project ON canvases(project_name, updated DESC)')
+        else:
+            c_idx = con.execute(
+                f'SELECT 1 FROM "{cv_schema}".sqlite_master WHERE type=\'index\' AND name=\'idx_canvases_project\''
+            ).fetchone()
+            if c_idx is None:
+                con.execute(f'CREATE INDEX IF NOT EXISTS "{cv_schema}".idx_canvases_project ON canvases(project_name, updated DESC)')
+                mutated = True
+    if mutated:
+        con.commit()
+    if key[0]:
+        _ORGANIZE_COLS_READY.add(key)
 
 
 def _taxonomy_path(root_dir: Path) -> Path:
@@ -113,14 +118,23 @@ def _taxonomy_path(root_dir: Path) -> Path:
 
 
 def get_taxonomy(root_dir: Path, preset: str = "general") -> dict[str, Any]:
-    """Return active tag taxonomy (VFT or general) merged with any learned custom sub-tags."""
+    """Return active tag taxonomy (general, or local plugin preset when enabled) merged with custom sub-tags."""
     p_low = (preset or "general").strip().lower()
-    if p_low != "vft":
+    note = ""
+    if p_low == "general" or p_low == "custom":
         base_cats = {k: list(v) for k, v in GENERAL_TAG_CATEGORIES.items()}
         defs = {k: f"General category: {k}" for k in base_cats}
     else:
-        base_cats = {k: list(v) for k, v in VFT_TAG_CATEGORIES.items()}
-        defs = dict(VFT_CATEGORY_DEFINITIONS)
+        from .plugins import get_plugin_taxonomy
+        plug_tax = get_plugin_taxonomy(p_low)
+        if plug_tax is not None:
+            base_cats = {k: list(v) for k, v in plug_tax[0].items()}
+            defs = dict(plug_tax[1])
+        else:
+            base_cats = {k: list(v) for k, v in GENERAL_TAG_CATEGORIES.items()}
+            defs = {k: f"General category: {k}" for k in base_cats}
+            note = f"Preset '{p_low}' requires an enabled local plugin; returning 'general'."
+            p_low = "general"
 
     tpath = _taxonomy_path(root_dir)
     if tpath.exists():
@@ -138,7 +152,7 @@ def get_taxonomy(root_dir: Path, preset: str = "general") -> dict[str, Any]:
         except Exception:
             pass
 
-    return {
+    out = {
         "preset": p_low,
         "categories": base_cats,
         "definitions": defs,
@@ -152,6 +166,9 @@ def get_taxonomy(root_dir: Path, preset: str = "general") -> dict[str, Any]:
             },
         },
     }
+    if note:
+        out["note"] = note
+    return out
 
 
 def _record_custom_subtags(root_dir: Path, tags_obj: dict[str, list[str]]) -> None:
@@ -170,7 +187,7 @@ def _record_custom_subtags(root_dir: Path, tags_obj: dict[str, list[str]]) -> No
     for cat, subs in tags_obj.items():
         if not isinstance(subs, list):
             continue
-        known = set(VFT_TAG_CATEGORIES.get(cat, [])) | set(GENERAL_TAG_CATEGORIES.get(cat, [])) | set(custom.get(cat, []))
+        known = set(GENERAL_TAG_CATEGORIES.get(cat, [])) | set(custom.get(cat, []))
         for s in subs:
             s_str = str(s).strip()
             if s_str and s_str not in known:

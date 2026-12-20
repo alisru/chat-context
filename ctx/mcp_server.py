@@ -1275,9 +1275,26 @@ TOOLS.extend([
             },
         },
     },
+    {
+        "name": "help",
+        "description": "Single-source concise guide for Chat Context MCP tools, scoped endpoints, safe editing, search/reading, desktop UI, and /mcp/dev.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "enum": ["overview", "editing", "reading", "ui", "dev_runner", "all"],
+                    "default": "overview",
+                    "description": "Help topic to read, or 'all' for the full index and sections.",
+                },
+            },
+        },
+    },
 ])
 
 _COMPACT_CORE_NAMES = {
+    "help",
     "search_chats",
     "get_chat", "get_chats_bulk", "export_prompts_doc",
     "get_recent_turns",
@@ -1457,7 +1474,7 @@ CORE_TOOLS = [
                 "topics": {"type": "array", "items": {"type": "object"}},
                 "tag": {"type": "string"},
                 "sort_by": {"type": "string", "enum": ["updated", "first_seen", "title", "type", "project"], "default": "updated"},
-                "preset": {"type": "string", "enum": ["general", "vft"], "default": "general"},
+                "preset": {"type": "string", "default": "general"},
                 "items": {"type": "array", "items": {"type": "object"}},
                 "query": {"type": "string", "default": ""},
                 "chat_id": {"type": "string", "default": ""},
@@ -1641,6 +1658,52 @@ CORE_TOOLS = [
                 "limit": {"type": "integer", "default": 25},
             },
             "required": ["seed"],
+        },
+    },
+    {
+        "name": "drive_bridge",
+        "description": "Multi-account Google Drive file bridge for ZIPs and images via rclone ('list_remotes', 'setup_folders', 'list_files', 'push', 'pull', 'transfer', 'delete'). Jailed to per-remote bridge folders (inbox/outbox/images).",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["list_remotes", "setup_folders", "list_files", "push", "pull", "transfer", "delete"],
+                    "default": "list_remotes",
+                },
+                "remote": {"type": "string", "description": "Configured rclone Drive remote name, alias, Google email, or trimmed Gmail handle"},
+                "from_remote": {"type": "string", "description": "Source remote (name, alias, or email) for mode='transfer'"},
+                "to_remote": {"type": "string", "description": "Destination remote (name, alias, or email) for mode='transfer'"},
+                "alias": {"type": "string", "description": "Optional short alias for mode='setup_folders'"},
+                "bucket": {"type": "string", "enum": ["inbox", "outbox", "images"], "default": "outbox"},
+                "from_bucket": {"type": "string", "enum": ["inbox", "outbox", "images"], "default": "outbox"},
+                "to_bucket": {"type": "string", "enum": ["inbox", "outbox", "images"], "default": "inbox"},
+                "filename": {"type": "string", "description": "Base filename inside the bridge bucket (no path separators)"},
+                "local_path": {"type": "string", "description": "Local file or folder inside allowed_folders for mode='push'"},
+                "zip_folder": {"type": "boolean", "default": False, "description": "If true, zip local_path directory before pushing"},
+                "project_name": {"type": "string", "description": "Optional project folder name under data/mcp_uploads/ for mode='pull'"},
+                "register_zip": {"type": "boolean", "default": True, "description": "Validate and register pulled .zip via upload_zip_artifact"},
+                "folder_name": {"type": "string", "default": "ChatContext_Bridge", "description": "Bridge folder name for mode='setup_folders'"},
+                "root_folder_id": {"type": "string", "default": "", "description": "Optional existing Drive folder ID for mode='setup_folders'"},
+                "set_default": {"type": "boolean", "default": False, "description": "Set this remote as default_remote in mode='setup_folders'"},
+            },
+        },
+    },
+    {
+        "name": "help",
+        "description": "Single-source concise guide for Chat Context MCP tools, scoped endpoints, safe editing, search/reading, desktop UI, and /mcp/dev.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "enum": ["overview", "editing", "reading", "ui", "dev_runner", "all"],
+                    "default": "overview",
+                    "description": "Help topic to read, or 'all' for the full index and sections.",
+                },
+            },
         },
     },
 ]
@@ -2725,6 +2788,10 @@ def _call_tool_raw(name: str, args: dict):
                 include_weak=bool(args.get("include_weak", False)),
                 con=con,
             )
+
+        if name == "help":
+            from .help_guide import get_help
+            return get_help(str(args.get("topic") or "overview"))
 
         if name == "list_topics":
             rows = con.execute(
@@ -4044,6 +4111,15 @@ def _call_tool_raw(name: str, args: dict):
                 limit=int(args.get("limit") or 100),
             )
 
+        if name == "drive_bridge":
+            from .drive_bridge import dispatch_drive_bridge
+            return dispatch_drive_bridge(
+                mode=str(args.get("mode") or "list_remotes"),
+                args=args,
+                con=con,
+                root_dir=db.ROOT,
+            )
+
         if name == "upload_zip_artifact":
             from .arm_organize import upload_zip_artifact
             return upload_zip_artifact(
@@ -4515,6 +4591,7 @@ def _read_app_version() -> str:
 MCP_TIERS = ("chats", "canvases", "files", "git")
 
 _TIER_CHAT_TOOLS = frozenset({
+    "help",
     "list_recent",
     "get_chat",
     "get_chat_by_url",
@@ -4583,6 +4660,7 @@ _TIER_FILE_DIRECT_TOOLS = _TIER_CANVAS_DIRECT_TOOLS | frozenset({
     "read_file",
     "grep_files",
     "patch_local_file",
+    "drive_bridge",
 })
 
 _TIER_GIT_MODES = _TIER_FILE_MODES
@@ -4634,6 +4712,8 @@ def get_scoped_tools(tier: str) -> list[dict]:
                 out.append(_clone_tool_with_modes(tool, _TIER_FILE_MODES, "[Tier: files — local files enabled, no Git/restart]"))
             elif t == "git":
                 out.append(_clone_tool_with_modes(tool, _TIER_GIT_MODES, "[Tier: git — local files & Git enabled, no restart]"))
+        elif name == "drive_bridge" and t in ("files", "git"):
+            out.append(tool)
         elif name == "git" and t == "git":
             out.append(tool)
     return out

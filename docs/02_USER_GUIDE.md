@@ -170,7 +170,7 @@ Unified Canvas, local file, ZIP upload, and AI organization hub:
 - **`mode="save_annotation"` (`v2.10.0`)**: Save AI-generated `summary`, `topics` (for chats), general `tags` (flat list `["mcp", "search"]` or grouped map), and `project_name` for a single item (`target_type`, `target_id`) or a batch (`items=[...]`).
 - **`mode="assign_project"` (`v2.10.0`)**: Assign or move one or more canvases/chats into a named `project_name`.
 - **`mode="list_by_project"` (`v2.10.0`)**: Filter canvases or chats by `project_name` and/or `tag`, sorted by `updated`, `first_seen`, `title`, `type`, or `project`, with per-project counts.
-- **`mode="get_taxonomy"` (`v2.10.0`)**: Returns the active tag taxonomy (`preset="general"` by default, or `"vft"` if explicitly requested) merged with any custom sub-tags learned in `data/taxonomy.json`.
+- **`mode="get_taxonomy"` (`v2.10.0`)**: Returns the active tag taxonomy (`preset="general"` by default, or any custom preset supplied by an enabled local plugin) merged with any custom sub-tags learned in `data/taxonomy.json`.
 
 ### 5.7 `memory_notes`
 Persistent bi-temporal notes (`mode`: `list`, `save`, `update`, `supersede`). Superseding an outdated note preserves audit history while marking only the latest fact active.

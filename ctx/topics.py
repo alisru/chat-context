@@ -316,30 +316,42 @@ def recluster(con, threshold=0.68):
         r["id"]: r["topic_id"]
         for r in con.execute("SELECT id, topic_id FROM chats WHERE topic_locked=1 AND topic_id IS NOT NULL")
     }
+    if con.in_transaction:
+        con.commit()
 
-    # Remove unassigned auto topics (keep user-named and locked ones)
-    con.execute("UPDATE chats SET topic_id=NULL WHERE topic_locked=0")
-    con.execute(
-        "DELETE FROM topics WHERE user_named=0 AND id NOT IN (SELECT DISTINCT topic_id FROM chats WHERE topic_id IS NOT NULL)"
-    )
-
-    # Anisotropy correction: Mean-center the embeddings
+    # Anisotropy correction + clustering BEFORE acquiring any SQLite write lock!
+    # Holding an open UPDATE/DELETE transaction during agglomerative_cluster locks out
+    # save_canvas and _writer_loop for tens of seconds.
     mean_vec = mat.mean(axis=0, keepdims=True)
     centered = mat - mean_vec
     centered_norms = np.linalg.norm(centered, axis=1, keepdims=True)
     norm_centered = centered / np.clip(centered_norms, 1e-9, None)
 
-    # Cosine distance on centered embeddings (in-place to avoid 3x (N,N) float32 allocations)
+    try:
+        from .ram_telemetry import log_ram_event
+        log_ram_event("recluster_start", extra={"n_chats": len(ids)})
+    except Exception:
+        pass
     dist_matrix = (norm_centered @ norm_centered.T).astype(np.float32, copy=False)
     np.subtract(1.0, dist_matrix, out=dist_matrix)
     np.clip(dist_matrix, 0.0, 2.0, out=dist_matrix)
     np.fill_diagonal(dist_matrix, 0.0)
 
-    # Cluster unassigned chats
     clusters_raw = agglomerative_cluster(dist_matrix, threshold=threshold, copy=False)
     del dist_matrix
     gc.collect()
+    try:
+        from .ram_telemetry import log_ram_event
+        log_ram_event("recluster_done", extra={"n_chats": len(ids), "n_clusters": len(clusters_raw)})
+    except Exception:
+        pass
     cluster_members = [[ids[idx] for idx in c] for c in clusters_raw]
+
+    # Now perform the short topic reset inside a brief write phase
+    con.execute("UPDATE chats SET topic_id=NULL WHERE topic_locked=0")
+    con.execute(
+        "DELETE FROM topics WHERE user_named=0 AND id NOT IN (SELECT DISTINCT topic_id FROM chats WHERE topic_id IS NOT NULL)"
+    )
 
     from .text_hygiene import clean_display_snippet, noise_score, sanitize_title
 

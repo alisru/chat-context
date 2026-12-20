@@ -1,0 +1,141 @@
+"""Optional local-only plugin loader (disabled by default in public builds)."""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from .config import load_config
+from .db import DATA_ROOT, ROOT
+
+_LOADED_APP_IDS: set[int] = set()
+_LOADED_PLUGINS: list[dict[str, Any]] = []
+_PLUGIN_TABS: list[dict[str, Any]] = []
+_TAXONOMY_PROVIDERS: dict[str, Any] = {}
+
+
+def local_plugins_enabled() -> bool:
+    """Return True only when explicitly opted in via env var or local config.json."""
+    env = (os.environ.get("CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS") or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return bool(load_config().get("enable_local_plugins", False))
+
+
+def reset_plugin_cache() -> None:
+    """Clear cached plugin registries (used by tests)."""
+    _LOADED_APP_IDS.clear()
+    _LOADED_PLUGINS.clear()
+    _PLUGIN_TABS.clear()
+    _TAXONOMY_PROVIDERS.clear()
+
+
+def _plugin_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for base in (DATA_ROOT / "dev_archive" / "plugins", ROOT / "plugins"):
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir()):
+            if child.is_dir() and (child / "plugin.py").is_file():
+                key = child.name.lower()
+                if key not in seen:
+                    seen.add(key)
+                    dirs.append(child)
+    return dirs
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_local_plugins(app: Any, connect_fn: Any) -> list[dict[str, Any]]:
+    """Discover and mount local plugins only when enable_local_plugins is true."""
+    if not local_plugins_enabled():
+        return []
+    app_key = id(app)
+    if app_key in _LOADED_APP_IDS:
+        return list(_LOADED_PLUGINS)
+    _LOADED_APP_IDS.add(app_key)
+
+    loaded_here: list[dict[str, Any]] = []
+    seen_tabs = {str(t.get("id") or t.get("sub") or "") for t in _PLUGIN_TABS}
+    seen_plugins = {str(p.get("id") or "") for p in _LOADED_PLUGINS}
+    for pdir in _plugin_dirs():
+        slug = pdir.name
+        mod_name = f"ctx_local_plugin_{slug}"
+        try:
+            mod = _load_module(mod_name, pdir / "plugin.py")
+            if mod is None:
+                continue
+            register = getattr(mod, "register", None)
+            meta: dict[str, Any] = {"id": slug, "name": slug}
+            if callable(register):
+                res = register(app=app, connect_fn=connect_fn, plugin_dir=pdir)
+                if isinstance(res, dict):
+                    meta.update({k: v for k, v in res.items() if k in ("id", "name", "version", "description")})
+                    for tab in res.get("tabs") or []:
+                        if isinstance(tab, dict) and tab.get("src") and tab.get("label"):
+                            tid = str(tab.get("id") or tab.get("sub") or "")
+                            if tid and tid not in seen_tabs:
+                                _PLUGIN_TABS.append(dict(tab))
+                                seen_tabs.add(tid)
+                    for preset_name, provider in (res.get("taxonomies") or {}).items():
+                        _TAXONOMY_PROVIDERS[str(preset_name).strip().lower()] = provider
+            if slug not in seen_plugins:
+                _LOADED_PLUGINS.append(meta)
+                seen_plugins.add(slug)
+            loaded_here.append(meta)
+        except Exception as exc:
+            print(f"[plugins] Failed to load local plugin '{slug}': {exc}", flush=True)
+    return loaded_here
+
+
+def get_loaded_plugins_info() -> dict[str, Any]:
+    return {
+        "enabled": local_plugins_enabled(),
+        "plugins": [{"id": p.get("id"), "name": p.get("name", p.get("id"))} for p in _LOADED_PLUGINS],
+        "tabs": list(_PLUGIN_TABS),
+    }
+
+
+def get_plugin_taxonomy(preset: str) -> tuple[dict[str, list[str]], dict[str, str]] | None:
+    """Return (categories, definitions) from an enabled local plugin matching preset."""
+    if not local_plugins_enabled():
+        return None
+    key = (preset or "").strip().lower()
+    if not key:
+        return None
+    provider = _TAXONOMY_PROVIDERS.get(key)
+    if callable(provider):
+        try:
+            res = provider()
+            if isinstance(res, tuple) and len(res) == 2:
+                return res
+        except Exception:
+            pass
+    for pdir in _plugin_dirs():
+        tax_file = pdir / "taxonomy.py"
+        if not tax_file.is_file():
+            continue
+        mod_name = f"ctx_local_plugin_{pdir.name}_taxonomy"
+        try:
+            mod = _load_module(mod_name, tax_file)
+            fn = getattr(mod, "get_preset_taxonomy", None)
+            if callable(fn):
+                res = fn(key)
+                if isinstance(res, tuple) and len(res) == 2:
+                    return res
+        except Exception:
+            continue
+    return None

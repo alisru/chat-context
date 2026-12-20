@@ -1,5 +1,6 @@
 {
   "canvases_dir": "canvases",
+  "enable_local_plugins": false,
   "git_sync": {
     "enabled": false,
     "remote": "origin",

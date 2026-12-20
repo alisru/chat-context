@@ -1088,17 +1088,20 @@ def rank_chats_in_memory(
     return [(r["id"], r["score"]) for r in rank_chats_detailed(qchat, cands, embs=embs, include_weak=include_weak)]
 
 
+import time
+
+
 def _compute_global_df(con) -> Tuple[Dict[str, int], int]:
-    """Compute global corpus document frequencies across chats (titles + canvases + opening chunks)."""
+    """Compute global corpus document frequencies across chats (titles + canvases)."""
     chat_terms: Dict[str, Set[str]] = defaultdict(set)
     try:
         for r in con.execute("SELECT id, title FROM chats").fetchall():
             cid = str(r[0])
             chat_terms[cid]  # register chat
             if r[1]:
-                title_str = str(r[1])
-                chat_terms[cid].update(_tokenize_unigrams(title_str))
-                for bg in _extract_bigrams(title_str):
+                cleaned = _clean_text(str(r[1]))
+                chat_terms[cid].update(_tokenize_unigrams_clean(cleaned))
+                for bg in _extract_bigrams_clean(cleaned):
                     chat_terms[cid].add(f"__bi__{bg}")
     except Exception:
         return {}, 0
@@ -1107,14 +1110,12 @@ def _compute_global_df(con) -> Tuple[Dict[str, int], int]:
         for r in con.execute("SELECT chat_id, title FROM canvases WHERE title IS NOT NULL").fetchall():
             cid = str(r[0])
             if cid in chat_terms and r[1]:
-                cv_str = str(r[1])
-                chat_terms[cid].update(_tokenize_unigrams(cv_str))
-                for bg in _extract_bigrams(cv_str):
+                cleaned_cv = _clean_text(str(r[1]))
+                chat_terms[cid].update(_tokenize_unigrams_clean(cleaned_cv))
+                for bg in _extract_bigrams_clean(cleaned_cv):
                     chat_terms[cid].add(f"__bi__{bg}")
     except Exception:
         pass
-
-
 
     df: Counter = Counter()
     for terms in chat_terms.values():
@@ -1140,7 +1141,22 @@ def _get_cached_abtt_chat_vectors(con, rev: int) -> Tuple[List[str], Optional[np
             ids, mat = load_chat_vectors(con, rev=rev)
         except Exception:
             ids, mat = [], None
-        global_df, global_n = _compute_global_df(con)
+        now_m = time.monotonic()
+        prev_df = _ABTT_CACHE.get("global_df")
+        prev_n = int(_ABTT_CACHE.get("global_n") or 0)
+        prev_df_ts = float(_ABTT_CACHE.get("df_ts") or 0.0)
+        if (
+            db_key is not None
+            and _ABTT_CACHE["db_key"] == db_key
+            and prev_df
+            and prev_n > 0
+            and (now_m - prev_df_ts) < 300.0
+        ):
+            global_df, global_n = prev_df, prev_n
+            df_ts = prev_df_ts
+        else:
+            global_df, global_n = _compute_global_df(con)
+            df_ts = now_m
         if len(ids) == 0 or mat is None or len(mat) == 0:
             _ABTT_CACHE.update({
                 "db_key": db_key,
@@ -1151,6 +1167,7 @@ def _get_cached_abtt_chat_vectors(con, rev: int) -> Tuple[List[str], Optional[np
                 "pc1": None,
                 "global_df": global_df,
                 "global_n": global_n,
+                "df_ts": df_ts,
             })
             return [], None
 
@@ -1166,6 +1183,7 @@ def _get_cached_abtt_chat_vectors(con, rev: int) -> Tuple[List[str], Optional[np
                 "pc1": None,
                 "global_df": global_df,
                 "global_n": global_n,
+                "df_ts": df_ts,
             })
             return [], None
         # Mean-Only ABTT (pc_weight=0.0): never subtract PC1!
@@ -1183,6 +1201,7 @@ def _get_cached_abtt_chat_vectors(con, rev: int) -> Tuple[List[str], Optional[np
             "pc1": pc1.astype(np.float32),
             "global_df": global_df,
             "global_n": global_n,
+            "df_ts": df_ts,
         })
         return list(ids), abtt
 

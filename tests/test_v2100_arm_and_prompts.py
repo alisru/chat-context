@@ -1,16 +1,16 @@
-"""Unit tests for v2.10.0 ARM harvest (organize_items, VFT taxonomy, upload_zip) and message-level verbatim prompt export."""
+"""Unit tests for v2.10.0 ARM harvest (organize_items, general/plugin taxonomy, upload_zip) and message-level verbatim prompt export."""
 from __future__ import annotations
 
 import base64
 import io
 import json
+import os
 import unittest
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ctx import db, mcp_server
-from ctx.arm_organize import VFT_TAG_CATEGORIES
+from ctx import db, mcp_server, plugins, server
 
 
 def _make_zip_b64(files: dict[str, str]) -> str:
@@ -76,55 +76,89 @@ class TestV2100ArmAndPromptExport(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_vft_taxonomy_and_delta_queue_and_annotations(self):
-        tax = mcp_server._call_tool("canvases", {"mode": "get_taxonomy", "preset": "vft"})
-        self.assertEqual(len(tax["categories"]), 16)
-        self.assertIn("Psychoanalysis", tax["categories"]["Psychology"])
-        self.assertNotIn("Bychoanalysis", tax["categories"]["Psychology"])
+        # Without local plugins enabled, non-general preset falls back cleanly to general
+        orig_env = os.environ.get("CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS")
+        orig_p_root = plugins.ROOT
+        orig_p_data = plugins.DATA_ROOT
+        try:
+            os.environ["CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS"] = "0"
+            plugins.reset_plugin_cache()
+            fallback = mcp_server._call_tool("canvases", {"mode": "get_taxonomy", "preset": "custom_domain"})
+            self.assertEqual(fallback["preset"], "general")
+            self.assertIn("requires an enabled local plugin", fallback.get("note", ""))
 
-        q1 = mcp_server._call_tool("canvases", {"mode": "queue_unsummarized", "kind": "canvases"})
-        self.assertEqual(q1["total_pending"], 2)
+            # With an enabled local plugin providing a custom taxonomy preset, it loads cleanly
+            pdir = self.root / "plugins" / "sample_domain"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "plugin.py").write_text("", encoding="utf-8")
+            (pdir / "taxonomy.py").write_text(
+                "def get_preset_taxonomy(preset):\n"
+                "    if preset == 'sample_domain':\n"
+                "        return ({'Logic': ['Algorithms', 'Systems'], 'Psychology': ['Psychoanalysis']}, {'Logic': 'Deductive systems.', 'Psychology': 'Study of mind.'})\n"
+                "    return None\n",
+                encoding="utf-8",
+            )
+            plugins.ROOT = self.root
+            plugins.DATA_ROOT = self.root
+            os.environ["CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS"] = "1"
+            plugins.reset_plugin_cache()
+            tax = mcp_server._call_tool("canvases", {"mode": "get_taxonomy", "preset": "sample_domain"})
+            self.assertEqual(tax["preset"], "sample_domain")
+            self.assertEqual(len(tax["categories"]), 2)
+            self.assertIn("Psychoanalysis", tax["categories"]["Psychology"])
 
-        res = mcp_server._call_tool("canvases", {
-            "mode": "save_annotation",
-            "items": [
-                {
-                    "target_type": "canvas",
-                    "target_id": "cv1",
-                    "summary": "Spec for Gen 6 fractal int8 and PDX vector search.",
-                    "tags": {"Logic": ["Algorithms", "VectorSearch"]},
-                    "project_name": "Chat Context",
-                },
-                {
-                    "target_type": "chat",
-                    "target_id": "c1",
-                    "summary": "Planned MCP zip upload and fractal search.",
-                    "topics": [{"name": "MCP Uploads", "summary": "Discussed zip upload", "aspects": [{"name": "Safety", "summary": "Block zip-slip"}]}],
-                    "tags": {"Logic": ["Systems"]},
-                    "project_name": "Chat Context",
-                },
-            ],
-        })
-        self.assertEqual(res["updated"], 2)
-        self.assertEqual(res["errors"], [])
+            q1 = mcp_server._call_tool("canvases", {"mode": "queue_unsummarized", "kind": "canvases"})
+            self.assertEqual(q1["total_pending"], 2)
 
-        # Delta queue should now have only 1 unsummarized canvas (cv2)
-        q2 = mcp_server._call_tool("canvases", {"mode": "queue_unsummarized", "kind": "canvases"})
-        self.assertEqual(q2["total_pending"], 1)
-        self.assertEqual(q2["items"][0]["id"], "cv2")
+            res = mcp_server._call_tool("canvases", {
+                "mode": "save_annotation",
+                "items": [
+                    {
+                        "target_type": "canvas",
+                        "target_id": "cv1",
+                        "summary": "Spec for Gen 6 fractal int8 and PDX vector search.",
+                        "tags": {"Logic": ["Algorithms", "VectorSearch"]},
+                        "project_name": "Chat Context",
+                    },
+                    {
+                        "target_type": "chat",
+                        "target_id": "c1",
+                        "summary": "Planned MCP zip upload and fractal search.",
+                        "topics": [{"name": "MCP Uploads", "summary": "Discussed zip upload", "aspects": [{"name": "Safety", "summary": "Block zip-slip"}]}],
+                        "tags": {"Logic": ["Systems"]},
+                        "project_name": "Chat Context",
+                    },
+                ],
+            })
+            self.assertEqual(res["updated"], 2)
+            self.assertEqual(res["errors"], [])
 
-        # Custom subtag 'VectorSearch' should have been persisted into taxonomy
-        tax2 = mcp_server._call_tool("canvases", {"mode": "get_taxonomy", "preset": "vft"})
-        self.assertIn("VectorSearch", tax2["categories"]["Logic"])
+            # Delta queue should now have only 1 unsummarized canvas (cv2)
+            q2 = mcp_server._call_tool("canvases", {"mode": "queue_unsummarized", "kind": "canvases"})
+            self.assertEqual(q2["total_pending"], 1)
+            self.assertEqual(q2["items"][0]["id"], "cv2")
 
-        # Project & tag filtering
-        listed = mcp_server._call_tool("canvases", {
-            "mode": "list_by_project",
-            "kind": "canvases",
-            "project_name": "Chat Context",
-            "tag": "VectorSearch",
-        })
-        self.assertEqual(listed["returned"], 1)
-        self.assertEqual(listed["items"][0]["id"], "cv1")
+            # Custom subtag 'VectorSearch' should have been persisted into taxonomy
+            tax2 = mcp_server._call_tool("canvases", {"mode": "get_taxonomy", "preset": "sample_domain"})
+            self.assertIn("VectorSearch", tax2["categories"]["Logic"])
+
+            # Project & tag filtering
+            listed = mcp_server._call_tool("canvases", {
+                "mode": "list_by_project",
+                "kind": "canvases",
+                "project_name": "Chat Context",
+                "tag": "VectorSearch",
+            })
+            self.assertEqual(listed["returned"], 1)
+            self.assertEqual(listed["items"][0]["id"], "cv1")
+        finally:
+            plugins.ROOT = orig_p_root
+            plugins.DATA_ROOT = orig_p_data
+            if orig_env is None:
+                os.environ.pop("CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS", None)
+            else:
+                os.environ["CHAT_CONTEXT_ENABLE_LOCAL_PLUGINS"] = orig_env
+            plugins.reset_plugin_cache()
 
     def test_upload_zip_safe_and_blocks_zip_slip(self):
         good_b64 = _make_zip_b64({

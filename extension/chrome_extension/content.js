@@ -3877,7 +3877,10 @@
       clone.querySelectorAll('action-card').forEach((card) => {
         if (isGeminiPermissionCard(card)) card.remove();
       });
-      clone.querySelectorAll('button, [role="button"], .sr-only, .cdk-visually-hidden, mat-icon, [aria-hidden="true"]').forEach((x) => x.remove());
+      clone.querySelectorAll('button, [role="button"], .sr-only, .cdk-visually-hidden, mat-icon, [aria-hidden="true"]:not(.query-text-line)').forEach((x) => {
+        if (x.closest('.query-text-line')) return;
+        x.remove();
+      });
       return clone;
     };
     const isNavChrome = (txt) => /^(?:new chat|my stuff|gems|chats|library|images|scheduled|students|more|you said|gemini said)$/i.test((txt || '').trim());
@@ -3892,7 +3895,11 @@
           const vegaBubble = el.matches('[data-testid="vega-user-bubble"]') ? el : el.querySelector('[data-testid="vega-user-bubble"]');
           const textContainer = vegaPrompt || vegaBubble || el.querySelector('.query-text') || el;
           const cleanedNode = cleanTurnClone(textContainer);
-          text = cleanedNode ? cleanedNode.innerText.trim() : '';
+          text = cleanedNode ? (cleanedNode.innerText || cleanedNode.textContent || '').trim() : '';
+          if (!text) {
+            const srLabel = el.querySelector('.screen-reader-user-query-label, h5.cdk-visually-hidden');
+            if (srLabel && srLabel.textContent) text = srLabel.textContent.trim();
+          }
           if (!text && vegaBubble) {
             text = (vegaBubble.getAttribute('data-vega-quote-text') || '').trim();
           }
@@ -3913,6 +3920,18 @@
             const textContainer = el.querySelector('.response-content, message-content') || el;
             const cleanedNode = cleanTurnClone(textContainer);
             text = extractChatMessageMarkdown(cleanedNode || textContainer);
+          }
+          if (!text) {
+            const genImgs = Array.from(el.querySelectorAll('generated-image img, single-image img, .image-container img, img')).filter((im) => {
+              if (im.closest('bard-avatar, .avatar, button, message-actions, saveai-chat-export-btn')) return false;
+              const s = im.currentSrc || im.src || '';
+              if (!s || s.startsWith('chrome-extension://')) return false;
+              return (im.naturalWidth || im.width || 0) >= 64 || im.closest('generated-image, single-image');
+            });
+            if (genImgs.length > 0) {
+              const alts = genImgs.map((im) => (im.alt || '').trim().slice(0, 120)).filter(Boolean);
+              text = alts.length ? `[Generated Image: ${alts[0]}]` : (genImgs.length > 1 ? `[${genImgs.length} Generated Images]` : '[Generated Image]');
+            }
           }
         }
         text = text.replace(/^You said\s*/i, '').trim();
@@ -6001,7 +6020,11 @@
             if (resp && resp.success) {
               const savedCid = resp.chat_id || chat.id;
               if (savedCid) {
-                await harvestVisibleChatImages(savedCid, { maxPerPass: 60 });
+                setStatus('syncing', 'Saving AI images...');
+                const hRes = await harvestVisibleChatImages(savedCid, { maxPerPass: 60 });
+                if (hRes && hRes.saved > 0) {
+                  setStatus('synced', `Backfilled ${syncedCount} (+${hRes.saved} img)`);
+                }
               }
               syncedCount++;
               recordedSet.add(it.chatId);
@@ -6201,7 +6224,11 @@
         const nowTs = Date.now();
         if (nowTs - __ccLastPassiveHarvestTs > 6000) {
           __ccLastPassiveHarvestTs = nowTs;
-          harvestVisibleChatImages(chat.id, { maxPerPass: 50 }).catch(() => {});
+          harvestVisibleChatImages(chat.id, { maxPerPass: 50, onProgress: (p) => setStatus('syncing', `Saving ${p.saved}/${p.total} AI img...`) })
+            .then((hRes) => {
+              if (hRes && hRes.saved > 0) setStatus('synced', `+${hRes.saved} AI img saved`);
+            })
+            .catch(() => {});
         }
       }
       return;
@@ -6228,28 +6255,36 @@
         lastSentHash = currentHash;
         lastDomFingerprint = getDomFingerprint();
         const savedChatId = response.chat_id || chat.id;
+        const baseMsg = chat.source === 'notebooklm'
+          ? `Synced (${(chat.notebook_sources || []).length} src, ${(chat.notebook_studio || []).length} studio)`
+          : `Synced (${chat.messages.length}${chat.canvases && chat.canvases.length ? `, ${chat.canvases.length} 🎨` : ''})`;
         if (savedChatId) {
-          harvestVisibleChatImages(savedChatId, { maxPerPass: 50, manual: isManual }).then((hRes) => {
-            if (isManual && hRes && (hRes.saved > 0 || hRes.failed > 0)) {
+          setStatus('syncing', `${baseMsg} · AI img...`);
+          harvestVisibleChatImages(savedChatId, {
+            maxPerPass: 50,
+            manual: isManual,
+            onProgress: (p) => setStatus('syncing', `${baseMsg} · img ${p.saved}/${p.total}`),
+          }).then((hRes) => {
+            if (hRes && (hRes.saved > 0 || hRes.failed > 0)) {
               const parts = [];
-              if (hRes.saved > 0) parts.push(`+${hRes.saved} img`);
+              if (hRes.saved > 0) parts.push(`+${hRes.saved} AI img`);
               if (hRes.failed > 0) parts.push(`${hRes.failed} img fail`);
-              setStatus(hRes.failed > 0 && hRes.saved === 0 ? 'error' : 'synced', `Synced (${chat.messages.length}, ${parts.join(', ')})`);
+              setStatus(hRes.failed > 0 && hRes.saved === 0 ? 'error' : 'synced', `${baseMsg} · ${parts.join(', ')}`);
+            } else if (isManual && hRes && hRes.totalSavedForChat > 0) {
+              setStatus('synced', `${baseMsg} · ${hRes.totalSavedForChat} AI img saved`);
+            } else {
+              setStatus('synced', baseMsg);
             }
             if (hRes && (hRes.pending || hRes.remaining > 0)) {
               setTimeout(() => {
                 harvestVisibleChatImages(savedChatId, { maxPerPass: 50 }).catch(() => {});
               }, 2500);
             }
-          }).catch(() => {});
-        }
-        if (chat.source === 'notebooklm') {
-          const srcC = (chat.notebook_sources || []).length;
-          const stC = (chat.notebook_studio || []).length;
-          setStatus('synced', `Synced (${srcC} src, ${stC} studio)`);
+          }).catch(() => {
+            setStatus('synced', baseMsg);
+          });
         } else {
-          const cvCount = chat.canvases && chat.canvases.length ? `, ${chat.canvases.length} 🎨` : '';
-          setStatus('synced', `Synced (${chat.messages.length}${cvCount})`);
+          setStatus('synced', baseMsg);
         }
       }
     });
@@ -6574,7 +6609,7 @@ async function __ccGetStorageSettings(force = false) {
   } catch (err) {
     console.warn('[Chat Context Media] Failed to fetch storage settings:', err?.message || err);
   }
-  return { store_user_images: true, store_ai_images: true, max_image_mb: 15 };
+  return { store_user_images: false, store_ai_images: true, max_image_mb: 15 };
 }
 
 async function __ccImgToBase64(imgEl, maxMb = 15) {
@@ -6629,34 +6664,72 @@ async function __ccImgToBase64(imgEl, maxMb = 15) {
   return { ok: false, retryInBg: /^https?:\/\//i.test(src), error: 'Unable to read image bytes' };
 }
 
+const __ccChatSavedImgCounts = new Map();
+
+function __ccIsJunkImage(imgEl, src) {
+  if (!src || src.startsWith('chrome-extension://')) return true;
+  if (imgEl.closest('#chat-context-drawer, #chat-context-widget, bard-avatar, .avatar, [data-testid*="avatar"], header, nav, footer, button, message-actions, saveai-chat-export-btn, [role="banner"], [role="navigation"], [data-testid*="logo"], [class*="brand-logo"], [class*="gemini-sparkle"]')) {
+    return true;
+  }
+  const lowSrc = src.toLowerCase();
+  if (
+    lowSrc.includes('gstatic.com/lamda/images/gemini_sparkle') ||
+    lowSrc.includes('gstatic.com/images/branding/') ||
+    lowSrc.includes('googleusercontent.com/a/') ||
+    lowSrc.includes('lh3.googleusercontent.com/a-') ||
+    lowSrc.includes('/avatar') ||
+    lowSrc.includes('favicon') ||
+    lowSrc.includes('logo') ||
+    lowSrc.endsWith('.svg') ||
+    lowSrc.includes('image/svg+xml')
+  ) {
+    return true;
+  }
+  const alt = String(imgEl.alt || '').toLowerCase();
+  if (/\b(avatar|profile|logo|icon|sparkle|gemini)\b/.test(alt)) return true;
+  return false;
+}
+
+function __ccClassifyImageRole(imgEl) {
+  if (imgEl.closest('[data-message-author-role="user"], user-query, [data-testid*="user-query"], [data-testid*="user-message"], .user-message')) {
+    return 'user';
+  }
+  if (imgEl.closest('[data-message-author-role="assistant"], [data-message-author-role="model"], model-response, .model-response-text, .agent-turn, [data-testid*="assistant"], [data-testid*="response"]')) {
+    return 'assistant';
+  }
+  return 'unknown';
+}
+
 async function harvestVisibleChatImages(chatId, opts = {}) {
-  const result = { saved: 0, skipped: 0, failed: 0, remaining: 0, pending: false, lastError: '' };
+  const prevTotal = __ccChatSavedImgCounts.get(chatId) || 0;
+  const result = { saved: 0, skipped: 0, failed: 0, remaining: 0, pending: false, lastError: '', totalSavedForChat: prevTotal };
   if (!chatId || _isHarvestingImages) return result;
   _isHarvestingImages = true;
   const maxPerPass = Math.max(1, Math.min(120, Number(opts.maxPerPass) || 50));
   const forceRefreshSettings = !!opts.manual;
   try {
     const cfg = await __ccGetStorageSettings(forceRefreshSettings);
-    if (!cfg.store_user_images && !cfg.store_ai_images) return result;
+    const allowAi = cfg.store_ai_images !== false;
+    if (!allowAi) return result;
     const root = document.querySelector('main') || document.body;
     if (!root) return result;
     const imgs = Array.from(root.querySelectorAll('img'));
     const nowTs = Date.now();
-    let processed = 0;
+    const candidates = [];
 
     for (const img of imgs) {
-      if (img.closest('#chat-context-drawer, #chat-context-widget, bard-avatar, .avatar, [data-testid*="avatar"], header, nav')) {
-        continue;
-      }
       const src = img.currentSrc || img.src || '';
-      if (!src || src.startsWith('chrome-extension://')) continue;
+      if (__ccIsJunkImage(img, src)) continue;
       if (!img.complete) {
         result.pending = true;
         continue;
       }
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
-      if (w < 64 || h < 64) continue;
+      if (w < 128 || h < 128) continue;
+
+      const role = __ccClassifyImageRole(img);
+      if (role !== 'assistant') continue;
 
       const fullHash = __ccFastHash(src);
       const key = `${chatId}::${fullHash}::${src.length}`;
@@ -6665,12 +6738,13 @@ async function harvestVisibleChatImages(chatId, opts = {}) {
       if (retryInfo && !opts.manual) {
         if (retryInfo.count >= 3 || nowTs < retryInfo.nextTryTs) continue;
       }
+      candidates.push({ img, src, role, key });
+    }
 
-      const userWrap = img.closest('[data-message-author-role="user"], user-query, [data-testid*="user"]');
-      const role = userWrap ? 'user' : 'assistant';
-      if (role === 'user' && !cfg.store_user_images) continue;
-      if (role === 'assistant' && !cfg.store_ai_images) continue;
+    const total = candidates.length;
+    let processed = 0;
 
+    for (const { img, src, role, key } of candidates) {
       if (processed >= maxPerPass) {
         result.remaining++;
         continue;
@@ -6717,8 +6791,17 @@ async function harvestVisibleChatImages(chatId, opts = {}) {
         if (resp && (resp.ok || resp.skipped)) {
           __ccHarvestedImgKeys.add(key);
           __ccFailedImgRetries.delete(key);
-          if (resp.skipped) result.skipped++;
-          else result.saved++;
+          if (resp.skipped) {
+            result.skipped++;
+          } else {
+            result.saved++;
+            const nextTotal = (__ccChatSavedImgCounts.get(chatId) || 0) + 1;
+            __ccChatSavedImgCounts.set(chatId, nextTotal);
+            result.totalSavedForChat = nextTotal;
+            if (typeof opts.onProgress === 'function') {
+              try { opts.onProgress({ saved: result.saved, total, totalSavedForChat: nextTotal }); } catch (_) {}
+            }
+          }
         } else {
           const errText = resp?.error || 'Upload failed';
           const prev = __ccFailedImgRetries.get(key) || { count: 0, nextTryTs: 0 };
