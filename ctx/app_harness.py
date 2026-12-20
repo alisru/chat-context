@@ -442,9 +442,13 @@ def _ensure_host_chat(con, chat_id: str, workspace: str = "default") -> str:
         row = con.execute("SELECT id FROM chats WHERE id = ?", (cid,)).fetchone()
         if row:
             return cid
-    # When canvases live in separate canvases.sqlite, standalone canvases don't need to write to chats.sqlite
-    if _cv_schema(con) == "canvases_db":
-        return HARNESS_CHAT_ID
+    # Only skip chats.sqlite when the canvases table itself resolves to separate canvases_db (no FK to chats)
+    try:
+        from .db import find_table_schema
+        if find_table_schema(con, "canvases") == "canvases_db":
+            return HARNESS_CHAT_ID
+    except Exception:
+        pass
     db_file = _main_db_file(con)
     if db_file and db_file in _HARNESS_CHAT_READY:
         return HARNESS_CHAT_ID

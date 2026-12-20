@@ -646,7 +646,29 @@ class TestCommandCenterContracts(unittest.TestCase):
         self.assertEqual(resp_html.status_code, 200, f"/api/seismograph/html failed: {resp_html.text}")
         html = resp_html.text
         self.assertIn("<svg", html.lower(), "/api/seismograph/html must render an <svg chart")
+        self.assertNotIn("/api/command-center?xray=", html, "Seismograph topics must open inline Topic Inspector, not Command Center")
+        self.assertIn("/api/seismograph/topic", html, "Seismograph HTML must query /api/seismograph/topic")
+        self.assertIn('credentials: "same-origin"', html)
         self._assert_clean_topic_label(html, "/api/seismograph/html")
+
+        top_topics = data.get("top_topics") or []
+        if top_topics:
+            sample_topic = str(top_topics[0]["topic"])
+            resp_topic = self.client.get("/api/seismograph/topic", params={"topic": sample_topic, "days": 60})
+            self.assertEqual(resp_topic.status_code, 200, f"/api/seismograph/topic failed: {resp_topic.text}")
+            t_data = resp_topic.json()
+            self.assertGreaterEqual(int(t_data.get("total_count", 0)), int(top_topics[0]["chats"]))
+            self.assertEqual(len(t_data.get("chats") or []), int(t_data.get("count", -1)))
+            resp_topic_win = self.client.get(
+                "/api/seismograph/topic",
+                params={"topic": sample_topic, "days": 60, "window_only": "true"},
+            )
+            self.assertEqual(resp_topic_win.status_code, 200)
+            self.assertTrue(resp_topic_win.json().get("window_only"))
+
+        resp_missing = self.client.get("/api/seismograph/topic", params={"topic": ""})
+        self.assertEqual(resp_missing.status_code, 200)
+        self.assertEqual(resp_missing.json().get("chats"), [])
 
     def test_09_continue_current_fallback_without_active_tab(self) -> None:
         active_tab_file = self.tmp_root / "active_tab.json"
@@ -692,6 +714,7 @@ class TestCommandCenterContracts(unittest.TestCase):
             "open_loops",
             "parallel_sessions",
             "/api/seismograph/html",
+            'href="/" target="_top"',
         )
         for token in required_tokens:
             self.assertIn(

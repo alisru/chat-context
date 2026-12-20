@@ -1,7 +1,7 @@
 """
 Media Storage, Per-Category Storage Options, Live Size Breakdown, and In-App Image Converter.
 
-Stores harvested chat images (user-uploaded & AI-generated) as content-addressed files in
+Stores harvested AI-generated chat images as content-addressed files in
 `data/media/<sha256[:16]>.<ext>` (keeping `chats.sqlite` lean and fast), with:
   - Original format preserved by default (PNG / JPEG / WebP / GIF / SVG)
   - Optional WebP compression on ingest (when Pillow is available)
@@ -746,7 +746,6 @@ def render_media_manager_html() -> str:
     <h2><span>What Chat Context Stores</span></h2>
     <div class="toggles">
       <label class="tog"><input type="checkbox" id="opt-canvases" /> <span>Canvases &amp; Hosted Apps</span></label>
-      <label class="tog"><input type="checkbox" id="opt-user-img" /> <span>User-Uploaded Images</span></label>
       <label class="tog"><input type="checkbox" id="opt-ai-img" /> <span>AI-Generated Images</span></label>
       <label class="tog"><input type="checkbox" id="opt-zips" /> <span>MCP ZIP &amp; File Uploads</span></label>
       <label class="tog"><input type="checkbox" id="opt-scribe" /> <span>Auto-Scribe (scribe.sqlite)</span></label>
@@ -926,7 +925,6 @@ async function loadAll() {
 
   const cfg = stats.settings || {};
   document.getElementById("opt-canvases").checked = !!cfg.store_canvases;
-  document.getElementById("opt-user-img").checked = !!cfg.store_user_images;
   document.getElementById("opt-ai-img").checked = !!cfg.store_ai_images;
   document.getElementById("opt-zips").checked = !!cfg.store_zip_uploads;
   document.getElementById("opt-scribe").checked = !!cfg.store_auto_scribe;
@@ -946,7 +944,7 @@ document.getElementById("refresh-btn").addEventListener("click", loadAll);
 document.getElementById("save-opts-btn").addEventListener("click", async () => {
   const payload = {
     store_canvases: document.getElementById("opt-canvases").checked,
-    store_user_images: document.getElementById("opt-user-img").checked,
+    store_user_images: false,
     store_ai_images: document.getElementById("opt-ai-img").checked,
     store_zip_uploads: document.getElementById("opt-zips").checked,
     store_auto_scribe: document.getElementById("opt-scribe").checked,

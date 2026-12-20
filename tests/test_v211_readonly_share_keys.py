@@ -142,6 +142,20 @@ class TestReadOnlyShareKeys(unittest.TestCase):
         )
         self.assertEqual(r_revoked_mcp.status_code, 401)
 
+    def test_env_var_isolates_share_keys_path(self):
+        import os
+
+        env_store = self.root / "env_isolated_share_keys.json"
+        with patch.dict(os.environ, {"CHAT_CONTEXT_SHARE_KEYS_PATH": str(env_store)}):
+            rec = share_keys.create_share_key(label="Env Isolated Key", scopes=["canvases"])
+            self.assertTrue(env_store.exists())
+            self.assertFalse(self.keys_path.exists())
+            listed = share_keys.list_share_keys()
+            self.assertEqual([k["id"] for k in listed], [rec["id"]])
+            verified = share_keys.verify_share_key(rec["token"])
+            self.assertIsNotNone(verified)
+            self.assertEqual(verified["label"], "Env Isolated Key")
+
 
 if __name__ == "__main__":
     unittest.main()

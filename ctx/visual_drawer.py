@@ -1170,7 +1170,7 @@ _COMMAND_CENTER_TEMPLATE = r"""<!DOCTYPE html>
       <span aria-hidden="true">?</span>
       <span class="nav-label">Guide</span>
     </button>
-    <a class="cc-nav-link" href="/" title="Open Explorer">
+    <a class="cc-nav-link" href="/" target="_top" title="Open Explorer">
       <span class="nav-label">Explorer</span>
       <span aria-hidden="true">&#8599;</span>
     </a>
@@ -3038,6 +3038,12 @@ _COMMAND_CENTER_TEMPLATE = r"""<!DOCTYPE html>
       origRenderPicker(items);
     };
 
+    try {
+      const initParams = new URLSearchParams(window.location.search);
+      const xrayInit = (initParams.get("xray") || "").trim();
+      const sEl = document.getElementById("qp-all-search");
+      if (sEl && xrayInit) sEl.value = xrayInit;
+    } catch (_) {}
     fetchBrowse(true);
   }
 

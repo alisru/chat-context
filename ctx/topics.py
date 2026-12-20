@@ -300,6 +300,74 @@ def _select_diverse_phrases(candidates, sims, k=3):
     return chosen
 
 
+def assign_new_chats_to_topics(con, threshold: float = 0.68) -> tuple[int, int]:
+    """Fast O(unassigned * topics) nearest-centroid assignment avoiding full 5k x 5k recluster.
+
+    Returns ``(assigned_count, remaining_unassigned_count)``.
+    """
+    rows = con.execute(
+        "SELECT id, topic_id, emb FROM chats WHERE emb IS NOT NULL"
+    ).fetchall()
+    if not rows:
+        return 0, 0
+
+    assigned_vecs: dict[int, list[np.ndarray]] = {}
+    unassigned: list[tuple[str, np.ndarray]] = []
+    all_vecs: list[np.ndarray] = []
+
+    for cid, tid, blob in rows:
+        if not blob:
+            continue
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if vec.size != 384 or not np.all(np.isfinite(vec)):
+            continue
+        all_vecs.append(vec)
+        if tid is not None:
+            assigned_vecs.setdefault(int(tid), []).append(vec)
+        else:
+            unassigned.append((str(cid), vec))
+
+    if not unassigned:
+        return 0, 0
+    if not assigned_vecs:
+        return 0, len(unassigned)
+
+    mu = np.mean(np.vstack(all_vecs), axis=0).astype(np.float32)
+    topic_ids: list[int] = []
+    centroids: list[np.ndarray] = []
+    for tid, vlist in assigned_vecs.items():
+        c_vec = np.mean(np.vstack(vlist), axis=0).astype(np.float32) - mu
+        cn = float(np.linalg.norm(c_vec))
+        if cn > 1e-9:
+            topic_ids.append(tid)
+            centroids.append(c_vec / cn)
+
+    if not centroids:
+        return 0, len(unassigned)
+
+    c_mat = np.vstack(centroids)
+    min_sim = max(0.25, 1.0 - float(threshold))
+    updates: list[tuple[int, str]] = []
+    remaining = 0
+    for cid, vec in unassigned:
+        vc = vec - mu
+        vn = float(np.linalg.norm(vc))
+        if vn <= 1e-9:
+            remaining += 1
+            continue
+        sims = c_mat @ (vc / vn)
+        best_i = int(np.argmax(sims))
+        if float(sims[best_i]) >= min_sim:
+            updates.append((topic_ids[best_i], cid))
+        else:
+            remaining += 1
+
+    if updates:
+        con.executemany("UPDATE chats SET topic_id = ? WHERE id = ?", updates)
+        con.commit()
+    return len(updates), remaining
+
+
 def recluster(con, threshold=0.68):
     """
     Cluster chats semantically and assign human-readable KeyBERT topic names.
@@ -373,15 +441,27 @@ def recluster(con, threshold=0.68):
     from .storage_codec import decompress_text, reconstruct_chunks
     chunks_by_chat: dict[str, list[str]] = {}
     c_rows = con.execute("SELECT id, chat_id, text FROM chunks WHERE idx < 4 ORDER BY chat_id, idx").fetchall()
-    empty_cids = [int(r["id"]) for r in c_rows if not decompress_text(r["text"])]
-    recon_map = reconstruct_chunks(con, empty_cids) if empty_cids else {}
+    decoded_texts: list[tuple[int, str, str]] = []
+    empty_cids: list[int] = []
     for r in c_rows:
-        cid = str(r["chat_id"])
-        t_raw = decompress_text(r["text"]) or recon_map.get(int(r["id"]), "")
+        cid_int = int(r["id"])
+        chat_id_s = str(r["chat_id"])
+        dec = decompress_text(r["text"])
+        if dec:
+            decoded_texts.append((cid_int, chat_id_s, dec[:600]))
+        else:
+            decoded_texts.append((cid_int, chat_id_s, ""))
+            empty_cids.append(cid_int)
+    del c_rows
+    recon_map = reconstruct_chunks(con, empty_cids) if empty_cids else {}
+    for cid_int, chat_id_s, t_raw in decoded_texts:
+        if not t_raw:
+            t_raw = (recon_map.get(cid_int) or "")[:600]
         if t_raw and noise_score(t_raw) < 0.55:
-            lst = chunks_by_chat.setdefault(cid, [])
+            lst = chunks_by_chat.setdefault(chat_id_s, [])
             if len(lst) < 4:
                 lst.append(t_raw)
+    del decoded_texts, recon_map, empty_cids
 
     # Extract candidate keyphrases for multi-member clusters (skip singletons when >=25 chats)
     skip_singletons = len(ids) >= 25

@@ -536,9 +536,8 @@
           </div>
           <div class="sv-card" style="grid-column:span 2;min-width:260px;">
             <div class="sv-card-title">Image Harvesting Quick Controls</div>
-            <div class="sv-card-desc">Live chat sync and backfill both save visible images when enabled. Reload the Chrome extension once after updating extension code.</div>
+            <div class="sv-card-desc">Live chat sync and backfill both save visible AI-generated images when enabled. Reload the Chrome extension once after updating extension code.</div>
             <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:12px;">
-              <label class="rt-check"><input type="checkbox" id="sys-img-user"> User-Uploaded Images</label>
               <label class="rt-check"><input type="checkbox" id="sys-img-ai"> AI-Generated Images</label>
               <label style="color:#94a3b8;">Format:
                 <select id="sys-img-fmt" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:3px 7px;border-radius:5px;">
@@ -549,6 +548,31 @@
               <button type="button" class="rt-btn blue" id="sys-img-save">Save Media Settings</button>
               <span id="sys-img-status" class="dim" style="font-size:11px;"></span>
             </div>
+          </div>
+          <div class="sv-card" style="grid-column:1 / -1;min-width:260px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="sv-card-title">🧠 Live Processes &amp; RAM Telemetry</div>
+              <button type="button" class="rt-btn blue" id="sys-ram-refresh">↻ Refresh RAM</button>
+            </div>
+            <div class="sv-stat-val" id="sys-ram-total" style="font-size:20px;">--</div>
+            <div class="sv-card-desc" id="sys-ram-summary">Click Refresh RAM to inspect every Chat Context process.</div>
+            <div style="overflow:auto;margin-top:8px;">
+              <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                <thead>
+                  <tr style="color:#94a3b8;text-align:left;border-bottom:1px solid var(--line);">
+                    <th style="padding:4px 8px;">Role</th>
+                    <th style="padding:4px 8px;">Process</th>
+                    <th style="padding:4px 8px;">PID</th>
+                    <th style="padding:4px 8px;text-align:right;">Working Set (MB)</th>
+                    <th style="padding:4px 8px;text-align:right;">Private (MB)</th>
+                  </tr>
+                </thead>
+                <tbody id="sys-ram-tbody">
+                  <tr><td colspan="5" class="dim" style="padding:6px 8px;">Loading...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sv-card-desc" id="sys-ram-events" style="margin-top:8px;font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;max-height:130px;overflow:auto;"></div>
           </div>
         </div>
       </div>
@@ -6568,11 +6592,54 @@ if (_skillsBtn) {
       if (dskEl) dskEl.textContent = s.total_human || '0 B';
       if (cntEl) cntEl.textContent = `${c.chats || 0} chats · ${c.canvases || 0} canvases · ${s.media_files || 0} images (${s.media_human || '0 B'})`;
       const cfg = cfgR.settings || {};
-      if (document.getElementById('sys-img-user')) document.getElementById('sys-img-user').checked = cfg.store_user_images !== false;
       if (document.getElementById('sys-img-ai')) document.getElementById('sys-img-ai').checked = cfg.store_ai_images !== false;
       if (document.getElementById('sys-img-fmt')) document.getElementById('sys-img-fmt').value = cfg.image_format_mode || 'original';
+      refreshSysRam();
     } catch (_) {}
   }
+
+  async function refreshSysRam() {
+    const totalEl = document.getElementById('sys-ram-total');
+    const sumEl = document.getElementById('sys-ram-summary');
+    const tbody = document.getElementById('sys-ram-tbody');
+    const evEl = document.getElementById('sys-ram-events');
+    if (!tbody) return;
+    try {
+      const data = await api('/api/ram/processes').then(r => r.json());
+      const procs = data.processes || [];
+      const srv = data.server_summary || {};
+      if (totalEl) totalEl.textContent = `${Number(data.total_ws_mb || 0).toFixed(1)} MB WS (${Number(data.total_priv_mb || 0).toFixed(1)} MB Priv)`;
+      if (sumEl) sumEl.textContent = `${data.process_count || 0} Chat Context process(es) · server peak ${Number(srv.peak_ws_mb || 0).toFixed(1)} MB WS · log: data/ram_telemetry.jsonl`;
+      tbody.replaceChildren();
+      if (!procs.length) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td colspan="5" class="dim" style="padding:6px 8px;">No processes found.</td>';
+        tbody.appendChild(tr);
+      } else {
+        procs.forEach(p => {
+          const tr = document.createElement('tr');
+          tr.style.borderBottom = '1px solid #1e293b';
+          [p.role, p.name, String(p.pid), Number(p.ws_mb || 0).toFixed(2), Number(p.priv_mb || 0).toFixed(2)].forEach((val, idx) => {
+            const td = document.createElement('td');
+            td.style.padding = '4px 8px';
+            if (idx >= 3) td.style.textAlign = 'right';
+            td.textContent = val;
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+      }
+      if (evEl) {
+        const evs = (srv.recent_events || []).slice(-8).reverse();
+        evEl.textContent = evs.length
+          ? evs.map(e => `${(e.ts || '').slice(11, 19)}  ${String(e.event || '').padEnd(24)}  WS=${Number(e.ws_mb || 0).toFixed(1)} MB  Priv=${Number(e.priv_mb || 0).toFixed(1)} MB${e.delta_ws_mb != null ? `  (ΔWS=${e.delta_ws_mb > 0 ? '+' : ''}${e.delta_ws_mb})` : ''}`).join('\n')
+          : 'No telemetry events yet.';
+      }
+    } catch (err) {
+      if (sumEl) sumEl.textContent = 'Failed to load RAM telemetry.';
+    }
+  }
+  document.getElementById('sys-ram-refresh')?.addEventListener('click', refreshSysRam);
 
   document.getElementById('sys-img-save')?.addEventListener('click', async () => {
     const msg = document.getElementById('sys-img-status');
@@ -6580,7 +6647,7 @@ if (_skillsBtn) {
       await api('/api/storage/settings', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          store_user_images: !!document.getElementById('sys-img-user')?.checked,
+          store_user_images: false,
           store_ai_images: !!document.getElementById('sys-img-ai')?.checked,
           image_format_mode: document.getElementById('sys-img-fmt')?.value || 'original',
         }),

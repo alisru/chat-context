@@ -62,7 +62,7 @@ from .ingest import (
     ingest_payload,
     is_chat_censored,
 )
-from .topics import _words, recluster
+from .topics import _words, assign_new_chats_to_topics, recluster
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
@@ -4473,7 +4473,9 @@ def _get_pdx_index(con):
                 if cached_mtime == v7_mtime and cached_idx is not None:
                     return cached_idx
                 from .fractal_v7 import FractalV7PDXAdapter
-                idx = FractalV7PDXAdapter.load_mmap(v7_dir, use_c_simd=True)
+                from .ram_telemetry import trace_ram_delta
+                with trace_ram_delta("pdx_load", extra={"backend": "fractal_v7"}):
+                    idx = FractalV7PDXAdapter.load_mmap(v7_dir, use_c_simd=True)
                 if getattr(idx, "active_count", 0) > 0:
                     _pdx_index_cache = (current_rev, v7_mtime, idx)
                     return idx
@@ -5267,11 +5269,16 @@ from concurrent.futures import ThreadPoolExecutor as _EmbedPoolExecutor, Timeout
 _QUERY_EMBED_POOL = _EmbedPoolExecutor(max_workers=1)
 
 
-def _embed_query_bounded(text: str, timeout_s: float = 1.8):
+def _embed_query_bounded(text: str, timeout_s: float = 3.5):
     fut = _QUERY_EMBED_POOL.submit(embed_query, text)
     try:
         return fut.result(timeout=timeout_s)
     except _EmbedTimeoutError:
+        try:
+            from .ram_telemetry import log_ram_event
+            log_ram_event("embed_query_timeout", extra={"timeout_s": timeout_s, "q_len": len(text or "")})
+        except Exception:
+            pass
         raise TimeoutError("Embedding model warming/busy; degraded to lexical_only")
 
 
@@ -5329,7 +5336,7 @@ def search(
 
             def _safe_embed(text: str):
                 try:
-                    return _embed_query_bounded(text, timeout_s=1.8)
+                    return _embed_query_bounded(text, timeout_s=3.5)
                 except Exception as exc:
                     embed_failed["flag"] = True
                     embed_failed["error"] = str(exc)
@@ -5809,7 +5816,9 @@ def _run_once():
             fail = fail_ag + fail_ai + fail_gchat + fail_inbox
 
             STATUS["state"] = "embedding"
-            embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
+            from .ram_telemetry import trace_ram_delta
+            with trace_ram_delta("worker_embed_pending", min_abs_delta_mb=5.0):
+                embedded = embed_pending(con, STATUS, on_batch=_bump_rev)
             unload_model()
 
             if embedded > 0:
@@ -5827,7 +5836,8 @@ def _run_once():
                         con.commit()
                     if should_rebuild:
                         from .storage_migrate import build_fractal_v7_sidecar
-                        build_fractal_v7_sidecar(DB_PATH)
+                        with trace_ram_delta("worker_v7_rebuild"):
+                            build_fractal_v7_sidecar(DB_PATH)
                 except Exception as exc:
                     print(f"[v7 sidecar update skipped] {exc}")
 
@@ -5836,16 +5846,23 @@ def _run_once():
             if con.in_transaction:
                 con.commit()
 
-            # Recluster whenever database has no topics yet, any unassigned chats exist, or forced manually
-            if not has_topics or unassigned_count >= 1 or _force_now.is_set():
+            # recluster() leaves singleton chats with topic_id=NULL (~39 in this corpus), so never
+            # trigger full 5k x 5k recluster() on small unassigned counts — assign them to nearest
+            # existing centroids instead. Full recluster() runs only on fresh DB, manual force, or >= 150 unassigned.
+            if not has_topics or _force_now.is_set() or unassigned_count >= 150:
                 STATUS["state"] = "grouping"
-                recluster(con, _threshold)
+                with trace_ram_delta("worker_recluster"):
+                    recluster(con, _threshold)
+            elif unassigned_count >= 1:
+                with trace_ram_delta("worker_centroid_assign", min_abs_delta_mb=2.0):
+                    assign_new_chats_to_topics(con, _threshold)
 
             try:
                 alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
                 if new > 0 or alias_cnt == 0:
                     from .search_engine import extract_acronyms_from_db
-                    extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
+                    with trace_ram_delta("worker_extract_acronyms", min_abs_delta_mb=5.0):
+                        extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
             except Exception:
                 pass
             STATUS["last"] = {"new": new, "unchanged": skip, "failed": fail, "embedded": embedded}
@@ -7177,6 +7194,13 @@ def api_ram():
     return get_ram_summary()
 
 
+@app.get("/api/ram/processes")
+def api_ram_processes():
+    """Return live breakdown of all Chat Context processes and their RAM usage."""
+    from .ram_telemetry import list_cc_processes
+    return list_cc_processes()
+
+
 @app.get("/api/serendipity")
 def api_serendipity(n: int = 3, min_sim: float = 0.25, max_sim: float = 0.65):
     if not (math.isfinite(min_sim) and math.isfinite(max_sim)):
@@ -8037,6 +8061,99 @@ def api_seismograph_day(date: str, workspace: str | None = None):
                 }
                 for r in rows
             ],
+        }
+    finally:
+        con.close()
+
+
+@app.get("/api/seismograph/topic")
+def api_seismograph_topic(
+    topic: str,
+    days: int | None = None,
+    window_only: bool = False,
+    workspace: str | None = None,
+    limit: int = 500,
+):
+    """Return all chats under a topic label (matching raw or sanitized name) for the Seismograph Topic Inspector."""
+    from datetime import datetime, timedelta, timezone
+    from .prompt_dna_telemetry import _parse_timestamp
+    from .topics import sanitize_topic_label
+
+    con = connect()
+    try:
+        target = (topic or "").strip()
+        if not target:
+            return {"topic": "", "count": 0, "total_count": 0, "window_count": 0, "days": None, "window_only": bool(window_only), "truncated": False, "chats": []}
+        target_low = target.lower()
+        limit = max(1, min(1000, int(limit)))
+        all_topics = con.execute("SELECT id, name FROM topics").fetchall()
+        matched_ids = [
+            int(r[0])
+            for r in all_topics
+            if r[1] and (
+                str(r[1]).strip().lower() == target_low
+                or sanitize_topic_label(str(r[1])).strip().lower() == target_low
+            )
+        ]
+        if not matched_ids:
+            return {"topic": target, "count": 0, "total_count": 0, "window_count": 0, "days": int(days) if (days is not None and int(days) > 0) else None, "window_only": bool(window_only), "truncated": False, "chats": []}
+
+        placeholders = ",".join("?" for _ in matched_ids)
+        params: list = list(matched_ids)
+        ws_sql = ""
+        if workspace:
+            ws_sql = " AND c.workspace = ?"
+            params.append(workspace)
+        rows = con.execute(
+            f"""
+            SELECT c.id, c.title, c.source, c.updated, c.started, c.n_msgs, c.url, t.name,
+                   (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
+            FROM chats c
+            LEFT JOIN topics t ON t.id = c.topic_id
+            WHERE c.topic_id IN ({placeholders}){ws_sql}
+            ORDER BY COALESCE(c.updated, c.started, '') DESC, c.n_msgs DESC
+            """,
+            params,
+        ).fetchall()
+
+        days_clean = max(1, min(int(days), 3650)) if (days is not None and int(days) > 0) else None
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days_clean - 1)) if days_clean else None
+        total_count = len(rows)
+        window_count = 0
+        chats_all = []
+        chats_win = []
+        for r in rows:
+            dt = _parse_timestamp(r[4]) or _parse_timestamp(r[3])
+            in_win = bool(cutoff is not None and dt is not None and dt.date() >= cutoff)
+            if in_win:
+                window_count += 1
+            rec = {
+                "chat_id": str(r[0]),
+                "title": str(r[1] or "Untitled Chat"),
+                "source": str(r[2] or "unknown"),
+                "updated": str(r[3] or r[4] or ""),
+                "date": dt.date().isoformat() if dt else str(r[3] or r[4] or "")[:10],
+                "n_msgs": int(r[5] or 0),
+                "url": str(r[6] or ""),
+                "topic": sanitize_topic_label(str(r[7] or "")) or str(r[7] or ""),
+                "canvases": int(r[8] or 0),
+                "in_window": in_win,
+            }
+            chats_all.append(rec)
+            if in_win:
+                chats_win.append(rec)
+
+        pool = chats_win if (window_only and cutoff is not None) else chats_all
+        shown = pool[:limit]
+        return {
+            "topic": target,
+            "count": len(shown),
+            "total_count": total_count,
+            "window_count": window_count if cutoff is not None else total_count,
+            "days": days_clean,
+            "window_only": bool(window_only and cutoff is not None),
+            "truncated": len(pool) > limit,
+            "chats": shown,
         }
     finally:
         con.close()

@@ -1,10 +1,13 @@
 """Chunking + local embeddings + optional cross-encoder reranking (fastembed / ONNX)."""
+import base64
 import contextlib
 import gc
 import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +34,103 @@ _reranker_unavailable = False
 _model_lock = threading.RLock()
 _unload_timer = None
 _active_inferences = 0
+_worker_proc: subprocess.Popen | None = None
+_worker_lock = threading.Lock()
+_worker_failed = False
+
+
+def _stop_embed_worker() -> bool:
+    """Stop the isolated ONNX embed subprocess so the OS reclaims 100% of its C++ heap."""
+    global _worker_proc
+    with _worker_lock:
+        proc = _worker_proc
+        _worker_proc = None
+    if proc is None:
+        return False
+    try:
+        if proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write('{"op":"quit"}\n')
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+        return True
+    except Exception:
+        return False
+
+
+def _embed_via_worker(texts_list: list[str]) -> np.ndarray | None:
+    """Embed texts in an isolated subprocess that exits when idle; returns None on fallback."""
+    global _worker_proc, _worker_failed
+    if _worker_failed or not texts_list:
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    with _worker_lock:
+        try:
+            proc = _worker_proc
+            if proc is None or proc.poll() is not None:
+                env = os.environ.copy()
+                env["OPENBLAS_NUM_THREADS"] = "1"
+                env["OMP_NUM_THREADS"] = "1"
+                env["CHAT_CONTEXT_IN_PROCESS_EMBED"] = "1"
+                env["CHAT_CONTEXT_EMBED_IDLE_SECONDS"] = str(int(max(30.0, MODEL_IDLE_SECONDS * 2.0)))
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-m", "ctx.embed_worker"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    cwd=str(Path(__file__).resolve().parent.parent),
+                    env=env,
+                    creationflags=flags,
+                )
+                _worker_proc = proc
+                try:
+                    from .ram_telemetry import log_ram_event
+                    log_ram_event("embed_worker_spawn", extra={"worker_pid": proc.pid})
+                except Exception:
+                    pass
+
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps({"op": "embed", "texts": texts_list}) + "\n")
+            proc.stdin.flush()
+            raw = proc.stdout.readline()
+            if not raw:
+                raise RuntimeError("embed_worker closed stdout unexpectedly")
+            resp = json.loads(raw)
+            if not resp.get("ok"):
+                raise RuntimeError(str(resp.get("error") or "embed_worker error"))
+            n = int(resp["n"])
+            dim = int(resp.get("dim") or 384)
+            buf = base64.b64decode(resp["b64"])
+            arr = np.frombuffer(buf, dtype=np.float32).reshape(n, dim).copy()
+            return arr
+        except Exception as exc:
+            # Drop broken worker cleanly and fall back to in-process once
+            old = _worker_proc
+            _worker_proc = None
+            if old is not None:
+                try:
+                    old.kill()
+                except Exception:
+                    pass
+            try:
+                from .ram_telemetry import log_ram_event
+                log_ram_event("embed_worker_fallback", extra={"err": f"{type(exc).__name__}: {exc}"[:160]})
+            except Exception:
+                pass
+            print(f"[embed] Isolated worker fallback ({exc})", flush=True)
+            return None
 
 
 def _trim_working_set() -> None:
@@ -56,7 +156,7 @@ def unload_model():
         if _unload_timer is not None:
             _unload_timer.cancel()
             _unload_timer = None
-        freed = False
+        freed = _stop_embed_worker()
         if _model is not None:
             _model = None
             freed = True
@@ -244,6 +344,24 @@ def embed_texts(texts):
     texts_list = list(texts) if texts is not None else []
     if not texts_list:
         return np.zeros((0, 384), dtype=np.float32)
+
+    use_subprocess = (
+        os.environ.get("CHAT_CONTEXT_IN_PROCESS_EMBED") != "1"
+        and _model is None
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    )
+    if use_subprocess:
+        with _model_lock:
+            _active_inferences += 1
+        try:
+            w_out = _embed_via_worker(texts_list)
+        finally:
+            with _model_lock:
+                _active_inferences = max(0, _active_inferences - 1)
+        if w_out is not None:
+            _schedule_unload()
+            return w_out
+
     with _model_lock:
         emb_model = model()
         _active_inferences += 1

@@ -435,6 +435,12 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
     if not target.exists():
         return {"built": False, "vectors": 0, "error": f"Database not found: {target}"}
 
+    try:
+        from .ram_telemetry import log_ram_event
+        log_ram_event("v7_sidecar_build_start", extra={"db": target.name})
+    except Exception:
+        pass
+
     dest_dir = Path(out_dir) if out_dir else (target.parent / "chunks.fractal_v7")
     tmp_dir_check = dest_dir.parent / f"{dest_dir.name}.tmp"
     norm_dest = str(dest_dir.resolve()).lower()

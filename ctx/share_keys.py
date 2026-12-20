@@ -94,7 +94,12 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
 
 
 def _store_path(store_path: Optional[Path] = None) -> Path:
-    return Path(store_path) if store_path is not None else SHARE_KEYS_PATH
+    if store_path is not None:
+        return Path(store_path)
+    env_p = os.environ.get("CHAT_CONTEXT_SHARE_KEYS_PATH", "").strip()
+    if env_p:
+        return Path(env_p)
+    return SHARE_KEYS_PATH
 
 
 def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]]:

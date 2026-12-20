@@ -196,6 +196,125 @@ def get_ram_summary() -> dict[str, Any]:
     }
 
 
+_proc_cache: tuple[float, dict[str, Any]] = (0.0, {})
+
+
+def list_cc_processes(*, cache_ttl_s: float = 3.0) -> dict[str, Any]:
+    """Enumerate live Chat Context OS processes on demand (Windows via Get-CimInstance)."""
+    global _proc_cache
+    now_m = time.monotonic()
+    if _proc_cache[1] and (now_m - _proc_cache[0]) < cache_ttl_s:
+        return _proc_cache[1]
+
+    procs: list[dict[str, Any]] = []
+    if sys.platform == "win32":
+        try:
+            import subprocess
+            ps = (
+                "Get-CimInstance Win32_Process | "
+                "Select-Object ProcessId, ParentProcessId, Name, "
+                "@{n='ws_mb';e={[math]::Round($_.WorkingSetSize/1MB,2)}}, "
+                "@{n='priv_mb';e={[math]::Round($_.PrivatePageCount/1MB,2)}}, "
+                "CommandLine | ConvertTo-Json -Compress"
+            )
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps],
+                text=True,
+                timeout=8,
+                creationflags=flags,
+            ).strip()
+            if out:
+                raw = json.loads(out)
+                items = raw if isinstance(raw, list) else [raw]
+                by_pid: dict[int, dict[str, Any]] = {}
+                cc_roots: set[int] = set()
+                for it in items:
+                    pid = int(it.get("ProcessId") or 0)
+                    if not pid:
+                        continue
+                    by_pid[pid] = it
+                    cmd = str(it.get("CommandLine") or "")
+                    name = str(it.get("Name") or "")
+                    is_py = name.lower().startswith("python")
+                    role = None
+                    if is_py and "ctx.embed_worker" in cmd:
+                        role = "embed_worker"
+                    elif is_py and "ctx.server" in cmd:
+                        role = "server"
+                    elif is_py and "ctx.control_panel" in cmd and "--workspace" in cmd:
+                        role = "workspace_window"
+                    elif is_py and "ctx.control_panel" in cmd:
+                        role = "control_panel"
+                    elif is_py and "ctx.mcp_server" in cmd:
+                        role = "mcp_stdio"
+                    elif name.lower().startswith("ngrok"):
+                        role = "ngrok_tunnel"
+                    if role is not None:
+                        cc_roots.add(pid)
+                        procs.append({
+                            "pid": pid,
+                            "name": name,
+                            "role": role,
+                            "ws_mb": float(it.get("ws_mb") or 0.0),
+                            "priv_mb": float(it.get("priv_mb") or 0.0),
+                        })
+
+                # Also attribute msedgewebview2.exe child processes belonging to Chat Context
+                # by walking ParentProcessId up to any Chat Context root (workspace_window / control_panel).
+                def _descends_from_cc(start_pid: int) -> bool:
+                    seen: set[int] = set()
+                    cur_pid = start_pid
+                    for _ in range(12):
+                        if cur_pid in seen or cur_pid <= 0:
+                            return False
+                        seen.add(cur_pid)
+                        parent_pid = int(by_pid.get(cur_pid, {}).get("ParentProcessId") or 0)
+                        if parent_pid in cc_roots:
+                            return True
+                        if parent_pid not in by_pid:
+                            return False
+                        cur_pid = parent_pid
+                    return False
+
+                for pid, it in by_pid.items():
+                    if pid in cc_roots:
+                        continue
+                    name = str(it.get("Name") or "")
+                    if name.lower().startswith("msedgewebview2") and _descends_from_cc(pid):
+                        procs.append({
+                            "pid": pid,
+                            "name": name,
+                            "role": "webview2",
+                            "ws_mb": float(it.get("ws_mb") or 0.0),
+                            "priv_mb": float(it.get("priv_mb") or 0.0),
+                        })
+        except Exception:
+            pass
+    else:
+        cur = sample_process_memory()
+        procs.append({
+            "pid": os.getpid(),
+            "name": "python",
+            "role": "server",
+            "ws_mb": cur["ws_mb"],
+            "priv_mb": cur["priv_mb"],
+        })
+
+    procs.sort(key=lambda r: (r["role"], -r["ws_mb"]))
+    total_ws = round(sum(r["ws_mb"] for r in procs), 2)
+    total_priv = round(sum(r["priv_mb"] for r in procs), 2)
+    res = {
+        "total_ws_mb": total_ws,
+        "total_priv_mb": total_priv,
+        "process_count": len(procs),
+        "processes": procs,
+        "server_summary": get_ram_summary(),
+    }
+    _proc_cache = (now_m, res)
+    return res
+
+
 def start_ram_sampler(interval_s: float = 60.0) -> bool:
     """Start a single background daemon thread that samples RAM periodically."""
     global _sampler_started

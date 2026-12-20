@@ -12,6 +12,7 @@ import json
 import math
 import re
 import sqlite3
+import urllib.parse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -893,14 +894,14 @@ class CognitiveTelemetryEngine:
             shown = topics[:5]
             extra = len(topics) - len(shown)
             pills = "".join(
-                f'<a class="badge cyan" href="/api/command-center?xray={html.escape(t)}">{html.escape(t[:32])}</a>'
+                f'<button type="button" class="badge cyan topic-hit" data-topic="{html.escape(t, quote=True)}" title="View all chats under this topic">{html.escape(t[:32])}</button>'
                 for t in shown
             )
             if extra > 0:
                 pills += f'<span class="badge muted-b">+{extra} more</span>'
             return (
                 f'<div class="item">'
-                f'<div class="item-top"><button class="day-link day-hit" data-date="{d_s}">{d_s}</button>'
+                f'<div class="item-top"><button type="button" class="day-link day-hit" data-date="{d_s}">{d_s}</button>'
                 f'<span class="badge rose">z={sp.get("modified_z_score", sp.get("z_score", 0))}</span>'
                 f'<span class="mono">{int(sp.get("signal", 0)):,} {html.escape(str(sp.get("metric", "msgs")))}</span></div>'
                 f'<div class="pills">{pills or "<span class=muted>untagged</span>"}</div></div>'
@@ -910,21 +911,21 @@ class CognitiveTelemetryEngine:
 
         topic_rows = "".join(
             f'<div class="item"><div class="item-top">'
-            f'<a class="title-link" href="/api/command-center?xray={html.escape(str(t["topic"]))}">{html.escape(str(t["topic"])[:52])}</a>'
+            f'<button type="button" class="title-link topic-hit" data-topic="{html.escape(str(t["topic"]), quote=True)}" title="View all chats under this topic">{html.escape(str(t["topic"])[:52])}</button>'
             f'<span class="mono">{t["chats"]} chats &bull; {t["canvases"]} canvases</span></div></div>'
             for t in top_topics[:8]
         ) or '<div class="muted">No topic clusters in this window.</div>'
 
         deep_chat_rows = "".join(
             f'<div class="item"><div class="item-top">'
-            f'<a class="title-link" href="/api/command-center?chat={html.escape(str(c["chat_id"]))}">{html.escape(str(c["title"])[:54])}</a>'
+            f'<a class="title-link chat-hit" data-chat-id="{html.escape(str(c["chat_id"]), quote=True)}" href="/?chat={urllib.parse.quote(str(c["chat_id"]), safe="")}" target="_top">{html.escape(str(c["title"])[:54])}</a>'
             f'<span class="mono">{c["n_msgs"]} msgs &bull; {c["canvases"]} cv &bull; {html.escape(str(c["source"]))}</span></div></div>'
             for c in top_chats[:8]
         ) or '<div class="muted">No chats in this window.</div>'
 
         bridge_rows = "".join(
-            f'<div class="item"><button class="day-link day-hit" data-date="{html.escape(str(b.get("date")))}">{html.escape(str(b.get("date")))}</button> &mdash; '
-            + "".join(f'<a class="badge cyan" href="/api/command-center?xray={html.escape(str(t))}">{html.escape(str(t)[:32])}</a>' for t in (b.get("topics") or [])[:5])
+            f'<div class="item"><button type="button" class="day-link day-hit" data-date="{html.escape(str(b.get("date")))}">{html.escape(str(b.get("date")))}</button> &mdash; '
+            + "".join(f'<button type="button" class="badge cyan topic-hit" data-topic="{html.escape(str(t), quote=True)}" title="View all chats under this topic">{html.escape(str(t)[:32])}</button>' for t in (b.get("topics") or [])[:5])
             + (f'<span class="badge muted-b">+{len(b.get("topics") or []) - 5} more</span>' if len(b.get("topics") or []) > 5 else "")
             + "</div>"
             for b in bridges[-8:][::-1]
@@ -932,6 +933,9 @@ class CognitiveTelemetryEngine:
 
         scale_note = "Log-scaled (outlier-safe)" if use_log else "Linear scale"
         hourly_json = json.dumps(hourly)
+        ws_val = str(telemetry.get("workspace") or "all")
+        ws_json = json.dumps(ws_val)
+        ws_qs = f"&workspace={urllib.parse.quote(ws_val, safe='')}" if (ws_val and ws_val != "all") else ""
 
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -961,17 +965,22 @@ class CognitiveTelemetryEngine:
   .item {{ padding:9px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:13px; }}
   .item:last-child {{ border-bottom:none; }}
   .item-top {{ display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .title-link {{ color:#e6e8ee; text-decoration:none; font-weight:500; }}
+  .title-link {{ color:#e6e8ee; text-decoration:none; font-weight:500; background:none; border:none; padding:0; font-family:inherit; font-size:inherit; text-align:left; cursor:pointer; }}
   .title-link:hover {{ color:#22d3ee; text-decoration:underline; }}
   .day-link {{ background:none; border:none; padding:0; color:#67e8f9; font-weight:700; font-family:ui-monospace,monospace; font-size:12.5px; cursor:pointer; }}
   .day-link:hover {{ text-decoration:underline; }}
   .muted {{ color:#949ba8; font-size:12px; margin-top:2px; }}
   .pills {{ margin-top:5px; display:flex; flex-wrap:wrap; gap:4px; }}
-  .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; text-decoration:none; }}
+  .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; text-decoration:none; border:none; font-family:inherit; }}
+  .badge.cyan, button.badge {{ cursor:pointer; }}
   .badge.rose {{ background:rgba(244,63,94,.18); color:#fda4af; }}
   .badge.cyan {{ background:rgba(34,211,238,.12); color:#67e8f9; }}
   .badge.cyan:hover {{ background:rgba(34,211,238,.25); }}
+  .badge.active-pill {{ background:#22d3ee; color:#0b0f17; }}
   .badge.muted-b {{ background:rgba(255,255,255,.07); color:#949ba8; }}
+  .insp-controls {{ display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }}
+  .insp-filter {{ flex:1; min-width:160px; max-width:300px; background:#0e0f12; border:1px solid rgba(255,255,255,.12); color:#e6e8ee; border-radius:6px; padding:5px 9px; font-size:12px; }}
+  .insp-filter:focus {{ outline:none; border-color:#22d3ee; }}
   .legend {{ display:flex; align-items:center; gap:6px; font-size:11px; color:#949ba8; }}
   .sw {{ width:11px; height:11px; border-radius:2px; display:inline-block; }}
   .hours {{ display:grid; grid-template-columns:repeat(24,1fr); gap:3px; align-items:end; height:92px; padding-top:8px; }}
@@ -987,13 +996,13 @@ class CognitiveTelemetryEngine:
   <div class="top">
     <div>
       <h1>Thought Seismograph &amp; Curiosity Heatmap</h1>
-      <div class="muted">Last {days_n} days &bull; Click any dot, heatmap square, or date to inspect that day's chats</div>
+      <div class="muted">Last {days_n} days &bull; Click any dot, date, or topic to inspect its chats right here</div>
     </div>
     <div class="nav">
-      <a href="/api/seismograph/html?days=30" class="{'active' if days_n == 30 else ''}">30d</a>
-      <a href="/api/seismograph/html?days=90" class="{'active' if days_n == 90 else ''}">90d</a>
-      <a href="/api/seismograph/html?days=365" class="{'active' if days_n == 365 else ''}">365d</a>
-      <a href="/api/command-center">Command Center &rarr;</a>
+      <a href="/api/seismograph/html?days=30{ws_qs}" class="{'active' if days_n == 30 else ''}">30d</a>
+      <a href="/api/seismograph/html?days=90{ws_qs}" class="{'active' if days_n == 90 else ''}">90d</a>
+      <a href="/api/seismograph/html?days=365{ws_qs}" class="{'active' if days_n == 365 else ''}">365d</a>
+      <a href="/api/command-center" target="_blank" rel="noopener noreferrer">Command Center &nearr;</a>
     </div>
   </div>
 
@@ -1050,11 +1059,11 @@ class CognitiveTelemetryEngine:
 
   <div class="grid2">
     <div class="card">
-      <h2><span>Top Active Topics</span><span class="sub">Click to X-Ray in Command Center</span></h2>
+      <h2><span>Top Active Topics</span><span class="sub">Click any topic to list all its chats</span></h2>
       {topic_rows}
     </div>
     <div class="card">
-      <h2><span>Deepest Sessions</span><span class="sub">Click to Continue in Command Center</span></h2>
+      <h2><span>Deepest Sessions</span><span class="sub">Click any chat to open it</span></h2>
       {deep_chat_rows}
     </div>
   </div>
@@ -1107,13 +1116,51 @@ class CognitiveTelemetryEngine:
   }});
   renderHours();
 
-  // Interactive Day Inspector
+  // Interactive Day & Topic Inspector
+  const WINDOW_DAYS = {days_n};
+  const ACTIVE_WS = {ws_json};
   const inspector = document.getElementById("day-inspector");
   const titleEl = document.getElementById("day-inspector-title");
   const bodyEl = document.getElementById("day-inspector-body");
   document.getElementById("day-inspector-close").addEventListener("click", () => inspector.classList.remove("open"));
-  function esc(s) {{ return String(s || "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c])); }}
+  function esc(s) {{ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c])); }}
 
+  function openChatLink(e, chatId) {{
+    if (!chatId) return;
+    if (window.parent && window.parent !== window && typeof window.parent.__ccOpenChatFromIframe === "function") {{
+      e.preventDefault();
+      window.parent.__ccOpenChatFromIframe(chatId);
+    }}
+  }}
+
+  function renderChatRows(chats, showInWinBadge) {{
+    if (!chats.length) {{
+      return '<div class="muted">No matching chats.</div>';
+    }}
+    return chats.map(c => {{
+      const cid = String(c.chat_id || "");
+      const href = "/?chat=" + encodeURIComponent(cid);
+      const dt = c.date ? `<span class="muted">${{esc(c.date)}}</span>` : "";
+      const winBadge = (showInWinBadge && c.in_window) ? ` <span class="badge cyan">in ${{WINDOW_DAYS}}d</span>` : "";
+      const topicBtn = c.topic ? ` <button type="button" class="badge cyan topic-hit" data-topic="${{esc(c.topic)}}" title="View all chats under this topic">${{esc(c.topic.slice(0, 34))}}</button>` : "";
+      return `<div class="item"><div class="item-top">` +
+        `<div style="min-width:0;flex:1;"><a class="title-link chat-hit" data-chat-id="${{esc(cid)}}" href="${{esc(href)}}" target="_top">${{esc(c.title || "Untitled Chat")}}</a>${{topicBtn}}${{winBadge}}</div>` +
+        `<span class="mono">${{dt ? esc(c.date) + " &bull; " : ""}}${{Number(c.n_msgs || 0)}} msgs &bull; ${{Number(c.canvases || 0)}} cv &bull; ${{esc(c.source || "")}} &nbsp;<a class="badge cyan chat-hit" data-chat-id="${{esc(cid)}}" href="${{esc(href)}}" target="_top">Open &rarr;</a></span>` +
+        `</div></div>`;
+    }}).join("");
+  }}
+
+  function getAuthToken() {{
+    try {{
+      const q = new URLSearchParams(location.search).get("token");
+      if (q) {{ sessionStorage.setItem("ctx_api_token", q); return q; }}
+      return sessionStorage.getItem("ctx_api_token") || "";
+    }} catch (_) {{ return ""; }}
+  }}
+  function authHeaders() {{
+    const tok = getAuthToken();
+    return tok ? {{ Authorization: "Bearer " + tok }} : {{}};
+  }}
   async function inspectDay(dateStr) {{
     if (!dateStr) return;
     inspector.classList.add("open");
@@ -1121,27 +1168,76 @@ class CognitiveTelemetryEngine:
     bodyEl.innerHTML = '<div class="muted">Loading chats for ' + esc(dateStr) + '...</div>';
     inspector.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
     try {{
-      const resp = await fetch("/api/seismograph/day?date=" + encodeURIComponent(dateStr));
+      let url = "/api/seismograph/day?date=" + encodeURIComponent(dateStr);
+      if (ACTIVE_WS && ACTIVE_WS !== "all") url += "&workspace=" + encodeURIComponent(ACTIVE_WS);
+      const resp = await fetch(url, {{ credentials: "same-origin", headers: authHeaders() }});
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
       const chats = data.chats || [];
       titleEl.textContent = dateStr + " — " + chats.length + " chat" + (chats.length === 1 ? "" : "s");
-      if (!chats.length) {{
-        bodyEl.innerHTML = '<div class="muted">No chats recorded on ' + esc(dateStr) + '.</div>';
-        return;
-      }}
-      bodyEl.innerHTML = chats.map(c =>
-        `<div class="item"><div class="item-top">` +
-        `<a class="title-link" href="/api/command-center?chat=${{encodeURIComponent(c.chat_id)}}">${{esc(c.title)}}</a>` +
-        `<span class="mono">${{c.n_msgs}} msgs &bull; ${{c.canvases}} cv &bull; ${{esc(c.source)}} &nbsp;<a class="badge cyan" href="/api/command-center?chat=${{encodeURIComponent(c.chat_id)}}">Continue &rarr;</a></span>` +
-        `</div></div>`
-      ).join("");
+      bodyEl.innerHTML = chats.length ? renderChatRows(chats, false) : ('<div class="muted">No chats recorded on ' + esc(dateStr) + '.</div>');
     }} catch (err) {{
       bodyEl.innerHTML = '<div class="muted">Failed to load day details: ' + esc(err.message) + '</div>';
     }}
   }}
 
-  document.querySelectorAll(".day-hit").forEach(el => {{
-    el.addEventListener("click", () => inspectDay(el.getAttribute("data-date")));
+  async function inspectTopic(topicStr, windowOnly = false) {{
+    if (!topicStr) return;
+    inspector.classList.add("open");
+    titleEl.textContent = "Topic: " + topicStr;
+    bodyEl.innerHTML = '<div class="muted">Loading chats under ' + esc(topicStr) + '...</div>';
+    inspector.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+    try {{
+      let url = "/api/seismograph/topic?topic=" + encodeURIComponent(topicStr) + "&days=" + WINDOW_DAYS + "&window_only=" + (windowOnly ? "true" : "false");
+      if (ACTIVE_WS && ACTIVE_WS !== "all") url += "&workspace=" + encodeURIComponent(ACTIVE_WS);
+      const resp = await fetch(url, {{ credentials: "same-origin", headers: authHeaders() }});
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      const chats = data.chats || [];
+      const total = Number(data.total_count != null ? data.total_count : chats.length);
+      const winCount = Number(data.window_count != null ? data.window_count : chats.length);
+      const showingWin = Boolean(data.window_only);
+      titleEl.textContent = "Topic: " + topicStr + " — " + total + " chat" + (total === 1 ? "" : "s") + (total !== winCount ? (" (" + winCount + " in last " + WINDOW_DAYS + "d)") : "");
+      const truncNote = data.truncated ? `<span class="muted">Showing first ${{chats.length}} chats</span>` : "";
+      bodyEl.innerHTML =
+        `<div class="insp-controls">` +
+        `<button type="button" class="badge ${{!showingWin ? "active-pill" : "cyan"}}" id="insp-scope-all">All Time (${{total}})</button>` +
+        `<button type="button" class="badge ${{showingWin ? "active-pill" : "cyan"}}" id="insp-scope-win">Last ${{WINDOW_DAYS}}d (${{winCount}})</button>` +
+        `<input type="search" class="insp-filter" id="insp-filter-q" placeholder="Filter chats in this topic...">` +
+        truncNote +
+        `</div><div id="insp-chat-list">${{chats.length ? renderChatRows(chats, !showingWin && total !== winCount) : '<div class="muted">No chats found under this topic.</div>'}}</div>`;
+      document.getElementById("insp-scope-all")?.addEventListener("click", () => inspectTopic(topicStr, false));
+      document.getElementById("insp-scope-win")?.addEventListener("click", () => inspectTopic(topicStr, true));
+      const filterEl = document.getElementById("insp-filter-q");
+      if (filterEl) {{
+        filterEl.addEventListener("input", () => {{
+          const q = (filterEl.value || "").trim().toLowerCase();
+          const filtered = q ? chats.filter(c => (`${{c.title || ""}} ${{c.date || ""}} ${{c.source || ""}}`).toLowerCase().includes(q)) : chats;
+          const listEl = document.getElementById("insp-chat-list");
+          if (listEl) listEl.innerHTML = renderChatRows(filtered, !showingWin && total !== winCount);
+        }});
+      }}
+    }} catch (err) {{
+      bodyEl.innerHTML = '<div class="muted">Failed to load chats for topic: ' + esc(err.message) + '</div>';
+    }}
+  }}
+
+  document.addEventListener("click", (e) => {{
+    const tEl = e.target.closest(".topic-hit");
+    if (tEl) {{
+      e.preventDefault();
+      inspectTopic(tEl.getAttribute("data-topic"), false);
+      return;
+    }}
+    const dEl = e.target.closest(".day-hit");
+    if (dEl) {{
+      inspectDay(dEl.getAttribute("data-date"));
+      return;
+    }}
+    const cEl = e.target.closest("a.chat-hit");
+    if (cEl) {{
+      openChatLink(e, cEl.getAttribute("data-chat-id"));
+    }}
   }});
 }})();
 </script>
