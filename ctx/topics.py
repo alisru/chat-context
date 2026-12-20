@@ -2,6 +2,7 @@
 Pure Semantic Topic Detection and KeyBERT Representation.
 Zero folder heuristics, zero cloud calls, purely dense embeddings and contrastive c-TF-IDF.
 """
+import gc
 import math
 import re
 
