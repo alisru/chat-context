@@ -1468,12 +1468,12 @@ CORE_TOOLS = [
     },
     {
         "name": "local_dev",
-        "description": "Local repo files ('list_files', 'read_file', 'grep_files', 'patch_file'), staging/ledger ('read_ledger', 'list_staged', 'apply_staged', 'drop_staged'), tests ('run_tests'), logs ('read_logs'), restarts ('restart_server'), and shortcuts ('setup_shortcuts').",
+        "description": "Local repo files ('list_files', 'read_file', 'grep_files', 'patch_file'), staging/ledger ('read_ledger', 'list_staged', 'apply_staged', 'drop_staged'), tests ('run_tests'), logs ('read_logs'), restarts ('restart_server'), frame captures ('capture_frames'), and shortcuts ('setup_shortcuts').",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "setup_shortcuts"], "default": "list_files"},
+                "mode": {"type": "string", "enum": ["list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "capture_frames", "setup_shortcuts"], "default": "list_files"},
                 "path": {"type": "string", "description": "File or folder inside allowed_folders"},
                 "items": {"type": "array", "items": {"type": "object"}, "description": "Batch read_file slices or shortcut items"},
                 "query": {"type": "string", "default": ""},
@@ -1502,6 +1502,14 @@ CORE_TOOLS = [
                 "non_blocking": {"type": "boolean", "default": False},
                 "pattern": {"type": "string", "default": "test_*.py"},
                 "lines": {"type": "integer", "default": 100},
+                "url": {"type": "string", "default": "", "description": "Localhost URL for capture_frames (default http://127.0.0.1:5173/viewer.html)"},
+                "spell_id": {"type": "string", "default": "", "description": "Optional spell ID (e.g. 'FD03', 'WD01') to select in viewer.html"},
+                "grade": {"type": "integer", "default": 0, "description": "Optional grade 1-7 to select in viewer.html"},
+                "frames": {"type": "integer", "default": 4, "description": "Number of canvas frames (1-9) to stitch into a contact sheet"},
+                "interval_ms": {"type": "integer", "default": 750, "description": "Delay between frames in ms (150-5000)"},
+                "warmup_ms": {"type": "integer", "default": 450, "description": "Initial warmup delay after reset in ms"},
+                "canvas_selector": {"type": "string", "default": "#simACanvas", "description": "Canvas CSS selector to capture"},
+                "return_image": {"type": "boolean", "default": True, "description": "Return MCP image content block alongside JSON summary"},
             },
         },
     },
@@ -1742,6 +1750,7 @@ def _call_tool_raw(name: str, args: dict):
             "list_staged": "list_staged_edits",
             "apply_staged": "apply_staged_edit",
             "drop_staged": "drop_staged_edit",
+            "capture_frames": "capture_frames",
             "setup_shortcuts": "setup_app_shortcuts",
         }.get(_mode, "list_files")
     elif name == "canvases":
@@ -2540,6 +2549,19 @@ def _call_tool_raw(name: str, args: dict):
         if name == "run_local_tests":
             from .self_dev import run_local_tests
             return run_local_tests(pattern=str(args.get("pattern") or "test_*.py"))
+
+        if name == "capture_frames":
+            from .frame_capture import capture_viewer_frames
+            return capture_viewer_frames(
+                url=str(args.get("url") or ""),
+                spell_id=str(args.get("spell_id") or args.get("query") or ""),
+                grade=int(args.get("grade") or 0),
+                frames=int(args.get("frames") or 4),
+                interval_ms=int(args.get("interval_ms") or 750),
+                warmup_ms=int(args.get("warmup_ms") or 450),
+                canvas_selector=str(args.get("canvas_selector") or "#simACanvas"),
+                return_image=bool(args.get("return_image", True)),
+            )
 
         if name == "request_server_restart":
             from .self_dev import request_server_restart
@@ -3522,6 +3544,8 @@ def _call_tool_raw(name: str, args: dict):
             max_per_file = max(0, int(args.get("max_per_file") or 0))
             files_only = bool(args.get("files_only", False))
             compact_grep = bool(args.get("compact", False))
+            skip_long_lines = int(args.get("skip_long_lines") or 0)
+            dry_run_patch = bool(args.get("dry_run", False))
             zoom_mode = str(args.get("zoom") or "line").strip().lower()
             if zoom_mode not in ("line", "word", "sentence", "block"):
                 zoom_mode = "line"
@@ -3599,6 +3623,8 @@ def _call_tool_raw(name: str, args: dict):
                     elif not use_zoom_slicer:
                         with fp.open("r", encoding="utf-8", errors="replace") as fh:
                             for ln, line in enumerate(fh, 1):
+                                if skip_long_lines > 0 and len(line) > skip_long_lines:
+                                    continue
                                 if rx.search(line):
                                     matches.append({
                                         "path": str(fp),
@@ -4189,7 +4215,7 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None, d
         try:
             call_args = _inject_default_agent_id(tname, targs, default_agent_id)
             out = _call_tool(tname, call_args)
-            res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
+            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True
             return {
@@ -4458,7 +4484,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                                 item for item in out[lk]
                                 if isinstance(item, dict) and item.get("topic_id") is not None and int(item["topic_id"]) in allowed_tset
                             ]
-            res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
+            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True
             return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}
@@ -4623,8 +4649,8 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
     if tname in _TIER_CHAT_TOOLS:
         return True, ""
 
-    # Explicitly block server restart, test runner, console logs & shortcut setup on all scoped tiers
-    if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "setup_app_shortcuts"):
+    # Explicitly block server restart, test runner, console logs, frame capture & shortcut setup on all scoped tiers
+    if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "capture_frames", "setup_app_shortcuts"):
         return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
 
     # Unified canvases tool: strictly enforce mode allowlist
@@ -4721,7 +4747,7 @@ def handle_scoped_jsonrpc(req: dict, tier: str, default_agent_id: str = ""):
         try:
             call_args = _inject_default_agent_id(tname, targs, default_agent_id)
             out = _call_tool(tname, call_args)
-            res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
+            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True
             return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}

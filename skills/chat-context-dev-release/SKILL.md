@@ -51,7 +51,9 @@ Minimizes MCP round trips and context bloat by scouting with compact outlines an
 
 - Never repeat raw tokens or API keys found in pasted logs.
 
-- Always check `read_file` response `"redacted": true` before copying `old_text` near secret-looking variables.
+- Never escape quotes (`\"`) in `patch_file` `old_text` or `new_text`; the server also normalizes over-escaped quotes as a fallback.
+- Batch regex greps (e.g. `foo|bar`) and pass `skip_long_lines` (e.g. `4000`) on minified or single-line JSON blobs to avoid noisy hits.
+- Read only the tightest line window needed (or `zoom: "outline"` first on large files).
 
 - Keep user-facing links clean: link root URLs directly (like `https://alisru.github.io/chat-context/`) and place deep subpaths or `#` anchors in a code block so chat UIs do not rewrite them into search links. Keep Gmail links as normal clickable Markdown links.
 

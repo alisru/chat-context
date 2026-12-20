@@ -12,6 +12,23 @@ from typing import Any
 from .ingest import ingest_payload, redact_secrets
 
 
+def _load_source_mtimes(con, source: str) -> dict[str, float]:
+    """Preload {chat_id: src_mtime} for a source once per watcher pass."""
+    try:
+        rows = con.execute(
+            "SELECT id, src_mtime FROM chats WHERE source = ? AND src_mtime IS NOT NULL",
+            (source,),
+        ).fetchall()
+        return {str(r[0]): float(r[1]) for r in rows}
+    except Exception:
+        return {}
+
+
+def _is_mtime_current(cache: dict[str, float], chat_id: str, mtime: float) -> bool:
+    prev = cache.get(chat_id)
+    return prev is not None and prev >= mtime
+
+
 def _already_current(con, chat_id: str, mtime: float) -> bool:
     row = con.execute("SELECT src_mtime FROM chats WHERE id=?", (chat_id,)).fetchone()
     return bool(row and row["src_mtime"] is not None and float(row["src_mtime"]) >= mtime)
@@ -67,6 +84,7 @@ def watch_claude_code(con, root: Path | None = None, workspace: str = "default")
     if not base.exists():
         return stats
 
+    mtime_cache = _load_source_mtimes(con, "claude-code")
     for f in sorted(base.rglob("*.jsonl")):
         if "subagents" in f.parts or f.name.startswith("agent-"):
             stats["skipped"] += 1
@@ -74,7 +92,7 @@ def watch_claude_code(con, root: Path | None = None, workspace: str = "default")
         try:
             mtime = f.stat().st_mtime
             chat_id = "claude-code-" + hashlib.sha1(str(f.resolve()).encode()).hexdigest()[:16]
-            if _already_current(con, chat_id, mtime):
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
 
@@ -183,13 +201,17 @@ def watch_gemini_cli(con, root: Path | None = None, workspace: str = "default") 
     if not base.exists():
         return stats
 
-    for f in sorted(base.rglob("*.json")):
+    mtime_cache = _load_source_mtimes(con, "gemini-cli")
+    candidates = sorted(base.glob("*/chats/*.json")) if root is None else sorted(base.rglob("*.json"))
+    if root is None and not candidates:
+        candidates = [f for f in sorted(base.rglob("*.json")) if "chats" in f.parts]
+    for f in candidates:
         if "chats" not in f.parts and root is None:
             continue
         try:
             mtime = f.stat().st_mtime
             chat_id = "gemini-cli-" + hashlib.sha1(str(f.resolve()).encode()).hexdigest()[:16]
-            if _already_current(con, chat_id, mtime):
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
 
@@ -240,9 +262,20 @@ def _watch_vscdb(
     if not base.exists():
         return stats
 
+    mtime_cache = _load_source_mtimes(con, source)
     for db_file in sorted(base.rglob("state.vscdb")):
         try:
             mtime = db_file.stat().st_mtime
+            try:
+                existing_rows = con.execute(
+                    "SELECT src_mtime FROM chats WHERE source = ? AND src_path = ? AND src_mtime IS NOT NULL",
+                    (source, str(db_file)),
+                ).fetchall()
+                if existing_rows and all(float(r[0]) >= mtime for r in existing_rows):
+                    stats["skipped"] += len(existing_rows)
+                    continue
+            except Exception:
+                pass
             uri = f"{db_file.resolve().as_uri()}?mode=ro"
             cur_con = sqlite3.connect(uri, uri=True, timeout=1.0)
             try:
@@ -264,6 +297,12 @@ def _watch_vscdb(
                 for tab_idx, tab in enumerate(tabs or []):
                     if not isinstance(tab, dict):
                         continue
+                    tab_key = str(tab.get("tabId") or tab.get("id") or tab.get("composerId") or f"tab-{tab_idx}")
+                    chat_id = f"{source}-" + hashlib.sha1(f"{db_file.resolve()}::{tab_key}".encode()).hexdigest()[:16]
+                    if _is_mtime_current(mtime_cache, chat_id, mtime):
+                        any_tab_processed = True
+                        stats["skipped"] += 1
+                        continue
                     tab_msgs = []
                     for bubble in tab.get("bubbles", []) or []:
                         if not isinstance(bubble, dict):
@@ -276,11 +315,6 @@ def _watch_vscdb(
                     if not tab_msgs:
                         continue
                     any_tab_processed = True
-                    tab_key = str(tab.get("tabId") or tab.get("id") or tab.get("composerId") or f"tab-{tab_idx}")
-                    chat_id = f"{source}-" + hashlib.sha1(f"{db_file.resolve()}::{tab_key}".encode()).hexdigest()[:16]
-                    if _already_current(con, chat_id, mtime):
-                        stats["skipped"] += 1
-                        continue
                     tab_title = str(tab.get("chatTitle") or tab.get("name") or tab.get("title") or "").strip()
                     title = f"{title_prefix}: {tab_title[:72]}" if tab_title else f"{title_prefix}: {tab_msgs[0]['text'].splitlines()[0][:72]}"
                     ok, info = ingest_payload(con, {
@@ -316,28 +350,43 @@ def watch_windsurf_state(con, root: Path | None = None, workspace: str = "defaul
     return _watch_vscdb(con, base=base, source="windsurf", title_prefix="Windsurf", workspace=workspace)
 
 
-def watch_cline_tasks(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+def watch_cline_tasks(
+    con,
+    root: Path | None = None,
+    workspace: str = "default",
+    *,
+    include_cline: bool = True,
+    include_roo_code: bool = True,
+    roo_root: Path | None = None,
+) -> dict[str, int]:
     """Ingest Cline / Roo Code task conversations (api_conversation_history.json)."""
     stats = {"new": 0, "skipped": 0, "failed": 0}
+    bases: list[tuple[str, Path]] = []
     if root is not None:
-        bases = [("cline", Path(root).expanduser())]
+        if include_cline:
+            bases.append(("cline", Path(root).expanduser()))
     else:
         gs = _pick_config_dir(Path("Code/User/globalStorage"))
-        bases = [
-            ("cline", gs / "saoudrizwan.claude-dev" / "tasks"),
-            ("roo-code", gs / "rooveterinaryinc.roo-cline" / "tasks"),
-        ]
+        if include_cline:
+            bases.append(("cline", gs / "saoudrizwan.claude-dev" / "tasks"))
+    if roo_root is not None:
+        if include_roo_code:
+            bases.append(("roo-code", Path(roo_root).expanduser()))
+    elif root is None and include_roo_code:
+        gs = _pick_config_dir(Path("Code/User/globalStorage"))
+        bases.append(("roo-code", gs / "rooveterinaryinc.roo-cline" / "tasks"))
 
     for src_name, base in bases:
         if not base.exists():
             continue
+        mtime_cache = _load_source_mtimes(con, src_name)
         label = "Roo Code" if src_name == "roo-code" else "Cline"
         for hist in sorted(base.glob("*/api_conversation_history.json")):
             try:
                 mtime = hist.stat().st_mtime
                 task_id = hist.parent.name
                 chat_id = f"{src_name}:{task_id}"
-                if _already_current(con, chat_id, mtime):
+                if _is_mtime_current(mtime_cache, chat_id, mtime):
                     stats["skipped"] += 1
                     continue
 
@@ -388,11 +437,12 @@ def watch_lm_studio(con, root: Path | None = None, workspace: str = "default") -
     stats = {"new": 0, "skipped": 0, "failed": 0}
     if not base.exists():
         return stats
+    mtime_cache = _load_source_mtimes(con, "lmstudio")
     for cf in sorted(base.rglob("*.conversation.json")):
         try:
             mtime = cf.stat().st_mtime
             chat_id = f"lmstudio:{cf.stem}"
-            if _already_current(con, chat_id, mtime):
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
 
@@ -479,8 +529,15 @@ def run_all_watchers(
         out["cursor"] = watch_cursor_state(con, root=r.get("cursor"), workspace=workspace)
     if "windsurf" not in off:
         out["windsurf"] = watch_windsurf_state(con, root=r.get("windsurf"), workspace=workspace)
-    if "cline" not in off:
-        out["cline"] = watch_cline_tasks(con, root=r.get("cline"), workspace=workspace)
+    if "cline" not in off or "roo_code" not in off:
+        out["cline"] = watch_cline_tasks(
+            con,
+            root=r.get("cline"),
+            roo_root=r.get("roo_code"),
+            workspace=workspace,
+            include_cline=("cline" not in off),
+            include_roo_code=("roo_code" not in off),
+        )
     if "lm_studio" not in off:
         out["lm_studio"] = watch_lm_studio(con, root=r.get("lm_studio"), workspace=workspace)
     return out

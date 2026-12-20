@@ -331,9 +331,9 @@ class TestSecurityAndReadFileFixes(unittest.TestCase):
         try:
             ensure_media_schema(con)
             con.execute(
-                "INSERT INTO media_assets(id, chat_id, source, rel_path, mime_type, ext, size_bytes, sha256, created_at) "
+                "INSERT INTO media_assets(id, chat_id, role, rel_path, mime_type, ext, byte_size, sha256, created) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                ("trav_1", "c1", "test", "../../outside_secret.txt", "text/plain", ".txt", 10, "deadbeef", "2026-12-19T00:00:00Z"),
+                ("trav_1", "c1", "user", "../../outside_secret.txt", "text/plain", ".txt", 10, "deadbeef", "2026-12-19T00:00:00Z"),
             )
             con.commit()
         finally:

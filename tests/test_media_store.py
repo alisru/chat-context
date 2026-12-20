@@ -65,11 +65,29 @@ class TestMediaStoreAndStorage(unittest.TestCase):
 
         # Duplicate upload keeps same SHA-256 id and single file on disk
         r2 = self.client.post("/api/media/upload", json={
-            "chat_id": "gemini-img-test",
+            "chat_id": "gemini-img-test-2",
             "role": "assistant",
             "data_b64": b64,
         })
         self.assertEqual(r2.json()["id"], mid)
+
+        # Both chats see the deduplicated image via media_chat_links
+        c1_media = self.client.get("/api/media?chat_id=gemini-img-test").json()["items"]
+        c2_media = self.client.get("/api/media?chat_id=gemini-img-test-2").json()["items"]
+        self.assertEqual([it["id"] for it in c1_media], [mid])
+        self.assertEqual([it["id"] for it in c2_media], [mid])
+
+        # GET /api/chat/{cid} exposes linked media inline
+        from ctx import db as db_mod
+        con = db_mod.connect(self.db_path)
+        con.execute(
+            "INSERT INTO chats (id, source, title, started, updated) VALUES (?, ?, ?, ?, ?)",
+            ("gemini-img-test", "gemini", "Image Test Chat", "2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z"),
+        )
+        con.commit()
+        con.close()
+        chat_resp = self.client.get("/api/chat/gemini-img-test").json()
+        self.assertEqual([it["id"] for it in chat_resp.get("media", [])], [mid])
 
         # Serve original file verbatim
         r_file = self.client.get(f"/api/media/{mid}/file")

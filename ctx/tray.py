@@ -153,15 +153,15 @@ class TunnelManager:
         token = get_or_create_mcp_token()
         return f"{public_url}/mcp?mode=compact&token={token}" if compact else f"{public_url}/mcp?token={token}"
 
-    @staticmethod
-    def _drain_stdout(proc: subprocess.Popen[str], q: queue.Queue[str]) -> None:
-        """Continuously drain stdout into queue so pipe buffers never deadlock."""
+    def _drain_stdout(self, proc: subprocess.Popen[str], q: queue.Queue[str]) -> None:
+        """Continuously drain stdout so pipe buffers never deadlock; enqueue only while discovering URL."""
         try:
             stdout = getattr(proc, "stdout", None)
             if stdout is None:
                 return
             for line in iter(stdout.readline, ""):
-                q.put(line)
+                if getattr(self, "_queue_active", False):
+                    q.put(line)
         except Exception:
             pass
 
@@ -187,6 +187,7 @@ class TunnelManager:
             self.process = proc
             q: queue.Queue[str] = queue.Queue()
             self._stdout_queue = q
+            self._queue_active = True
             reader = threading.Thread(
                 target=self._drain_stdout,
                 args=(proc, q),
@@ -197,27 +198,35 @@ class TunnelManager:
             reader.start()
 
         deadline, found_url = time.monotonic() + timeout, None
-        while time.monotonic() < deadline:
-            if self.provider == "ngrok":
-                try:
-                    with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.5) as resp:
-                        for t in json.loads(resp.read().decode("utf-8")).get("tunnels", []):
-                            if t.get("public_url", "").startswith("https://"):
-                                found_url = t["public_url"]
-                                break
-                except Exception:
-                    pass
-                if found_url:
-                    break
-            try:
-                line = q.get(timeout=0.15)
-                if line:
-                    m = TUNNEL_URL_RE.search(line)
-                    if m:
-                        found_url = m.group(0)
+        try:
+            while time.monotonic() < deadline:
+                if self.provider == "ngrok":
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.5) as resp:
+                            for t in json.loads(resp.read().decode("utf-8")).get("tunnels", []):
+                                if t.get("public_url", "").startswith("https://"):
+                                    found_url = t["public_url"]
+                                    break
+                    except Exception:
+                        pass
+                    if found_url:
                         break
-            except queue.Empty:
-                if proc.poll() is not None and not reader.is_alive():
+                try:
+                    line = q.get(timeout=0.15)
+                    if line:
+                        m = TUNNEL_URL_RE.search(line)
+                        if m:
+                            found_url = m.group(0)
+                            break
+                except queue.Empty:
+                    if proc.poll() is not None and not reader.is_alive():
+                        break
+        finally:
+            self._queue_active = False
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
                     break
 
         if not found_url:

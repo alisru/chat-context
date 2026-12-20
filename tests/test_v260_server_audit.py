@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import gc
 import io
 import json
 from pathlib import Path
@@ -58,6 +59,7 @@ def _isolated_server_env(db_path: Path, tmp_root: Path) -> Iterator[TestClient]:
     orig_srv_db = ctx_server.DB_PATH
     orig_srv_root = ctx_server.ROOT
     orig_tmp_packs = ctx_server._TMP_PACKS_DIR
+    orig_pdx_cache = ctx_server._pdx_index_cache
 
     try:
         ctx_db.DB_PATH = db_path
@@ -65,9 +67,12 @@ def _isolated_server_env(db_path: Path, tmp_root: Path) -> Iterator[TestClient]:
         ctx_server.DB_PATH = db_path
         ctx_server.ROOT = tmp_root
         ctx_server._TMP_PACKS_DIR = tmp_packs
+        ctx_server._pdx_index_cache = (None, None, None)
         ctx_server._bump_rev()
         yield TestClient(ctx_server.app, raise_server_exceptions=False)
     finally:
+        ctx_server._pdx_index_cache = orig_pdx_cache
+        gc.collect()
         ctx_db.DB_PATH = orig_db_path
         ctx_db.ROOT = orig_db_root
         ctx_server.DB_PATH = orig_srv_db
@@ -367,7 +372,7 @@ class TestCompressedDedupedDatabaseEndpoints(unittest.TestCase):
     """Verify zlib-compressed messages and span-deduped chunks decode cleanly across endpoints."""
 
     def test_compressed_and_deduped_db_endpoints(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="ctx_audit_comp_") as td:
+        with tempfile.TemporaryDirectory(prefix="ctx_audit_comp_", ignore_cleanup_errors=True) as td:
             tmp_root = Path(td)
             db_path = tmp_root / "data" / "compressed.sqlite"
             meta = _seed_audit_db(db_path, compress=True)

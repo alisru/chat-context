@@ -42,12 +42,13 @@ except ImportError:  # pragma: no cover
     from storage_codec import decompress_text, reconstruct_chunks  # type: ignore
 
 try:
-    from ctx.db import ROOT
+    from ctx.db import DATA_ROOT, ROOT
 except ImportError:  # pragma: no cover
     try:
-        from db import ROOT  # type: ignore
+        from db import DATA_ROOT, ROOT  # type: ignore
     except ImportError:  # pragma: no cover
         ROOT = Path(__file__).resolve().parent.parent
+        DATA_ROOT = ROOT
 
 CHARS_PER_TOKEN: int = 4
 DEFAULT_TOKEN_BUDGET: int = 1200
@@ -55,7 +56,7 @@ MAX_TOKEN_BUDGET: int = 2_000_000
 MIN_SNIPPET_TOKENS: int = 24
 DEDUP_PREFIX_LEN: int = 160
 MAX_CANDIDATES_PER_SOURCE: int = 40
-DEFAULT_TMP_PACKS_DIR: Path = ROOT / "data" / "tmp_packs"
+DEFAULT_TMP_PACKS_DIR: Path = DATA_ROOT / "data" / "tmp_packs"
 TEMP_PACK_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".xml"})
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -965,7 +966,7 @@ class ClipboardPackager:
             return set()
         try:
             from .db import find_table_schema
-            schema = find_table_schema(self.conn, table_name)
+            schema = find_table_schema(self.con, table_name)
             if not schema:
                 return set()
             cur = self._cursor()

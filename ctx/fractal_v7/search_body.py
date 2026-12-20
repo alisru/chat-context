@@ -189,9 +189,14 @@ class FractalV7PDXAdapter:
         self.body = SearchBodyV7().mount_codec(self.tier, codec, set_default=True)
         self._chunk_ids = np.zeros(0, dtype=np.int64)
         self._chunk_id_to_pos: Optional[Dict[int, int]] = {}
-        self._chat_ids_str: List[str] = []
+        self._unique_chats: List[str] = []
+        self._chat_idx = np.zeros(0, dtype=np.int32)
+        self._chat_ids_str: Optional[List[str]] = None
         self._chat_id_int = np.zeros(0, dtype=np.int32)
-        self._ws_list: List[str] = []
+        self._unique_ws: List[str] = []
+        self._ws_idx = np.zeros(0, dtype=np.uint16)
+        self._ws_to_idx: Dict[str, int] = {}
+        self._ws_list: Optional[List[str]] = None
         self._ws_to_mask: Dict[str, int] = {}
         self._bg_vecs = np.zeros((0, self.dim), dtype=np.float32)
         self._tombstone_mask = np.zeros(0, dtype=bool)
@@ -231,26 +236,43 @@ class FractalV7PDXAdapter:
         self._chunk_ids = np.asarray(chunk_ids, dtype=np.int64)
         self._chunk_id_to_pos = None
         self.max_chunk_id = int(self._chunk_ids.max()) if len(self._chunk_ids) > 0 else 0
-        self._chat_ids_str = [str(c) for c in chat_ids]
-        uniq_chats = sorted(set(self._chat_ids_str))
+        chat_strs = [str(c) for c in chat_ids]
+        uniq_chats = sorted(set(chat_strs))
         c_map = {c: i for i, c in enumerate(uniq_chats)}
-        self._chat_id_int = np.array([c_map[c] for c in self._chat_ids_str], dtype=np.int32)
+        self._unique_chats = uniq_chats
+        self._chat_idx = np.array([c_map[c] for c in chat_strs], dtype=np.int32)
+        self._chat_ids_str = None
+        self._chat_id_int = self._chat_idx
         bloom_cids = (self._chat_id_int % 64).astype(np.int32)
 
         if workspaces is not None:
-            self._ws_list = [str(w) for w in workspaces]
+            ws_strs = [str(w) for w in workspaces]
+            uniq_ws = sorted(set(ws_strs))
+            ws_map = {w: i for i, w in enumerate(uniq_ws)}
+            ws_dtype = np.uint16 if len(uniq_ws) <= 65535 else np.int32
+            self._unique_ws = uniq_ws
+            self._ws_to_idx = ws_map
+            self._ws_idx = np.array([ws_map[w] for w in ws_strs], dtype=ws_dtype)
+            self._ws_list = None
             ws_buckets: Dict[str, int] = {}
-            for i, w in enumerate(self._ws_list):
+            for i, w in enumerate(ws_strs):
                 ws_buckets[w] = ws_buckets.get(w, 0) | (1 << int(bloom_cids[i]))
             self._ws_to_mask = ws_buckets
         else:
-            self._ws_list = ["default"] * n
+            self._unique_ws = ["default"]
+            self._ws_to_idx = {"default": 0}
+            self._ws_idx = np.zeros(n, dtype=np.uint16)
+            self._ws_list = None
             self._ws_to_mask = {}
 
         self._tombstone_mask = np.zeros(n, dtype=bool)
         self.body.codecs[self.tier].fit(vecs_arr, chat_ids=bloom_cids)
-        if hasattr(self.body.tombstone_gate, 'bind_corpus_size'): self.body.tombstone_gate.bind_corpus_size(n)
-        else: self.body.tombstone_gate.n_corpus = n
+        if hasattr(self.body.tombstone_gate, "bind"):
+            self.body.tombstone_gate.bind(n)
+        elif hasattr(self.body.tombstone_gate, "bind_corpus_size"):
+            self.body.tombstone_gate.bind_corpus_size(n)
+        else:
+            self.body.tombstone_gate.n_corpus = n
         stride = max(1, n // 256)
         self._bg_vecs = _norm_rows(vecs_arr[::stride][:256]) if n > 0 else np.zeros((0, self.dim), dtype=np.float32)
         self._is_fitted = True
@@ -322,15 +344,30 @@ class FractalV7PDXAdapter:
                 scores = scores[alive][:top_k]
 
         if workspace is not None and len(ids) > 0:
-            keep_ws = [
-                i for i, idx_val in enumerate(ids.tolist())
-                if self._ws_list[idx_val] == workspace
-            ]
-            ids = ids[keep_ws]
-            scores = scores[keep_ws]
+            if len(self._ws_idx) > 0:
+                target_wi = self._ws_to_idx.get(workspace)
+                if target_wi is None:
+                    ids = np.zeros(0, dtype=ids.dtype)
+                    scores = np.zeros(0, dtype=scores.dtype)
+                else:
+                    keep_ws = self._ws_idx[ids] == target_wi
+                    ids = ids[keep_ws]
+                    scores = scores[keep_ws]
+            elif self._ws_list is not None:
+                keep_ws = [
+                    i for i, idx_val in enumerate(ids.tolist())
+                    if self._ws_list[idx_val] == workspace
+                ]
+                ids = ids[keep_ws]
+                scores = scores[keep_ws]
 
         cids = self._chunk_ids[ids] if len(ids) > 0 else np.zeros(0, dtype=np.int64)
-        chats = [self._chat_ids_str[int(i)] for i in ids.tolist()]
+        if len(ids) > 0 and len(self._chat_idx) > 0:
+            chats = [self._unique_chats[int(self._chat_idx[int(i)])] for i in ids.tolist()]
+        elif self._chat_ids_str is not None:
+            chats = [self._chat_ids_str[int(i)] for i in ids.tolist()]
+        else:
+            chats = []
 
         if con is not None and self.max_chunk_id > 0:
             try:
@@ -400,13 +437,32 @@ class FractalV7PDXAdapter:
         np.save(out / "chunk_ids.npy", self._chunk_ids)
         np.save(out / "bg_vecs.npy", self._bg_vecs)
         np.save(out / "tombstones.npy", self._tombstone_mask)
+        if len(self._chat_idx) > 0 or not self._chat_ids_str:
+            unique_chats = self._unique_chats
+            chat_idx = self._chat_idx
+        else:
+            unique_chats = sorted(set(self._chat_ids_str))
+            c_map = {c: i for i, c in enumerate(unique_chats)}
+            chat_idx = np.array([c_map[c] for c in self._chat_ids_str], dtype=np.int32)
+        if len(self._ws_idx) > 0 or not self._ws_list:
+            unique_ws = self._unique_ws
+            ws_idx = self._ws_idx
+        else:
+            unique_ws = sorted(set(self._ws_list))
+            w_map = {w: i for i, w in enumerate(unique_ws)}
+            ws_dtype = np.uint16 if len(unique_ws) <= 65535 else np.int32
+            ws_idx = np.array([w_map[w] for w in self._ws_list], dtype=ws_dtype)
+        np.save(out / "chat_idx.npy", chat_idx)
+        np.save(out / "ws_idx.npy", ws_idx)
         meta = {
             "version": 7,
+            "format_version": 2,
+            "n": int(len(self._chunk_ids)),
             "tier": self.tier,
             "dim": self.dim,
             "max_chunk_id": int(self.max_chunk_id),
-            "chat_ids_str": self._chat_ids_str,
-            "ws_list": self._ws_list,
+            "unique_chats": unique_chats,
+            "unique_ws": unique_ws,
             "ws_to_mask": self._ws_to_mask,
         }
         (out / "adapter_meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -439,12 +495,41 @@ class FractalV7PDXAdapter:
         else:
             inst._tombstone_mask = np.zeros(len(inst._chunk_ids), dtype=bool)
         _intern = sys.intern
-        inst._chat_ids_str = [_intern(str(c)) for c in meta.get("chat_ids_str", [])]
-        inst._ws_list = [_intern(str(w)) for w in meta.get("ws_list", [])]
+        chat_idx_path = root / "chat_idx.npy"
+        ws_idx_path = root / "ws_idx.npy"
+        if "unique_chats" in meta and chat_idx_path.exists():
+            inst._unique_chats = [_intern(str(c)) for c in meta.get("unique_chats", [])]
+            inst._chat_idx = np.load(chat_idx_path, mmap_mode="r")
+            inst._chat_ids_str = None
+        else:
+            raw_chats = [_intern(str(c)) for c in meta.get("chat_ids_str", [])]
+            uniq_chats = sorted(set(raw_chats))
+            c_map = {c: i for i, c in enumerate(uniq_chats)}
+            inst._unique_chats = uniq_chats
+            inst._chat_idx = np.array([c_map[c] for c in raw_chats], dtype=np.int32)
+            inst._chat_ids_str = None
+        if "unique_ws" in meta and ws_idx_path.exists():
+            inst._unique_ws = [_intern(str(w)) for w in meta.get("unique_ws", [])]
+            inst._ws_to_idx = {w: i for i, w in enumerate(inst._unique_ws)}
+            inst._ws_idx = np.load(ws_idx_path, mmap_mode="r")
+            inst._ws_list = None
+        else:
+            raw_ws = [_intern(str(w)) for w in meta.get("ws_list", [])]
+            uniq_ws = sorted(set(raw_ws))
+            w_map = {w: i for i, w in enumerate(uniq_ws)}
+            ws_dtype = np.uint16 if len(uniq_ws) <= 65535 else np.int32
+            inst._unique_ws = uniq_ws
+            inst._ws_to_idx = w_map
+            inst._ws_idx = np.array([w_map[w] for w in raw_ws], dtype=ws_dtype)
+            inst._ws_list = None
         inst._ws_to_mask = {str(k): int(v) for k, v in (meta.get("ws_to_mask") or {}).items()}
         inst.max_chunk_id = int(meta.get("max_chunk_id") or (int(inst._chunk_ids.max()) if len(inst._chunk_ids) > 0 else 0))
-        if hasattr(inst.body.tombstone_gate, 'bind_corpus_size'): inst.body.tombstone_gate.bind_corpus_size(len(inst._chunk_ids))
-        else: inst.body.tombstone_gate.n_corpus = len(inst._chunk_ids)
+        if hasattr(inst.body.tombstone_gate, "bind"):
+            inst.body.tombstone_gate.bind(len(inst._chunk_ids))
+        elif hasattr(inst.body.tombstone_gate, "bind_corpus_size"):
+            inst.body.tombstone_gate.bind_corpus_size(len(inst._chunk_ids))
+        else:
+            inst.body.tombstone_gate.n_corpus = len(inst._chunk_ids)
         dead_pos = np.flatnonzero(inst._tombstone_mask)
         if len(dead_pos) > 0:
             inst.body.delete_ids(dead_pos.tolist())

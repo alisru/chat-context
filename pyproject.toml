@@ -38,3 +38,6 @@ chat-context-mcp = "ctx.mcp_server:main"
 [tool.setuptools.packages.find]
 include = ["ctx*"]
 exclude = ["tests*", "dev_archive*", "benchmarks*", "data*", "canvases*", "workspaces*"]
+
+[tool.setuptools.package-data]
+ctx = ["fractal_v7/*.c", "fractal_v7/*.dll", "fractal_v7/*.so", "fractal_v7/*.dylib"]

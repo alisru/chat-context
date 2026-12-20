@@ -4,6 +4,7 @@ and FractalDualityChunker (both duality_v6 and phase_bridge_v6 routes)."""
 
 from __future__ import annotations
 
+import gc
 import tempfile
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def test_search_body_ion_gates_and_mmap_parity():
     assert tel["tier_counts"] == {"int8": 1, "pdx74": 1}
 
     # Verify exact mmap round-trip parity for both tiers
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         p1 = Path(td) / "int8"
         p2 = Path(td) / "pdx74"
         int8_idx.save_mmap(p1)
@@ -77,6 +78,8 @@ def test_search_body_ion_gates_and_mmap_parity():
         m_ids_p, m_scores_p, _ = m_pdx.search(q, top_k=10)
         assert np.array_equal(ids_p, m_ids_p)
         assert float(np.max(np.abs(scores_p - m_scores_p))) < 1e-6
+        del m_i8, m_pdx
+        gc.collect()
 
 
 def test_dropin_production_search_engine_parity_and_workspace_isolation():

@@ -1,5 +1,5 @@
 <!-- mcp-name: io.github.alisru/chat-context -->
-# Chat Context `v2.11.6`
+# Chat Context `v2.11.7`
 
 > *Developed by and for people with short-term memory loss — and that includes AI.*
 
@@ -7,7 +7,7 @@
 
 Everything runs on your own machine in SQLite + compact local indexes — zero cloud lock-in, zero surveillance daemons, zero background API bills.
 
-## Highlights in `v2.11.6`
+## Highlights in `v2.11.7`
 
 - **Native Desktop Control Panel (`ctx/control_panel.py`)**: Dedicated desktop window with live server/MCP logs, Start/Restart/Stop, ngrok tunnel management, MCP dev safety toggles, Git checkpoint/rollback, and clean shutdown on close.
 - **Multi-Account Google Drive Stub Hydration (`ctx/sync_setup_helper.py`, `ctx/ingest.py`)**: Automatically hydrates `gdrive_link` stubs at ingest time (plus parallel bulk hydration across all linked `rclone` Drive accounts).

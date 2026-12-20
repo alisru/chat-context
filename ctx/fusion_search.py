@@ -12,6 +12,7 @@ RRF score contributions, token-budget cutoffs, and filtered/superseded notes.
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 
@@ -578,130 +579,167 @@ class FourArmFusionEngine:
             except Exception:
                 pass
 
-        # Two-stage dense scan: load only (c.id, c.emb) first, then fetch c.text & chats metadata only for top cand_k IDs
-        sql = "SELECT c.id, c.emb FROM chunks c "
+        # Streaming batched dense scan: fetch (c.id, emb) in 16,384-row batches with a bounded top-k heap
+        # so large corpora never materialize all 271k+ float32 vectors in Python RAM at once.
+        has_ce = False
+        try:
+            row_ce = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings' LIMIT 1"
+            ).fetchone()
+            has_ce = row_ce is not None
+        except Exception:
+            has_ce = False
+
+        if has_ce:
+            sql = (
+                "SELECT c.id, COALESCE(ce.emb, c.emb) FROM chunks c "
+                "LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+            )
+            emb_expr = "COALESCE(ce.emb, c.emb)"
+        else:
+            sql = "SELECT c.id, c.emb FROM chunks c "
+            emb_expr = "c.emb"
         params: list[Any] = []
         if workspace is not None:
-            sql += "LEFT JOIN chats ch ON ch.id = c.chat_id WHERE c.emb IS NOT NULL AND COALESCE(ch.workspace, 'default') = ? "
+            sql += f"LEFT JOIN chats ch ON ch.id = c.chat_id WHERE {emb_expr} IS NOT NULL AND COALESCE(ch.workspace, 'default') = ? "
             params.append(workspace)
         else:
-            sql += "WHERE c.emb IS NOT NULL "
+            sql += f"WHERE {emb_expr} IS NOT NULL "
         try:
-            rows = self.conn.execute(sql, params).fetchall()
+            cur = self.conn.execute(sql, params)
         except sqlite3.OperationalError:
             return []
-        if not rows:
-            return []
 
-        cand_scores: dict[int, tuple[float, bool]] = {}
         cand_k = max(limit * 8, 80)
+        batch_size = 16384
+        top_heap: list[tuple[float, int, bool]] = []
+        mu_override = None
+        if self.use_abtt and self.abtt_mean is not None and np is not None:
+            dec_mu = _decode_query_vector(self.abtt_mean)
+            if dec_mu is not None and dec_mu[1] == q_dim:
+                mu_override = np.asarray(dec_mu[0], dtype=np.float32).ravel()
+        q_arr = np.asarray(q_vec, dtype=np.float32).ravel() if np is not None else None
+        target_f32 = q_dim * 4
+        target_i8s388 = q_dim + 4
+        target_i8s386 = q_dim + 2
+        total_seen = 0
 
-        if np is not None:
-            f32_ids: list[int] = []
-            f32_blobs: list[bytes] = []
-            i8s388_ids: list[int] = []
-            i8s388_blobs: list[bytes] = []
-            i8s386_ids: list[int] = []
-            i8s386_blobs: list[bytes] = []
-            other_rows: list[tuple[int, Any]] = []
-            target_f32 = q_dim * 4
-            target_i8s388 = q_dim + 4
-            target_i8s386 = q_dim + 2
-            for cid_raw, emb in rows:
-                if not emb:
-                    continue
-                cid_i = int(cid_raw)
-                raw = bytes(emb) if not isinstance(emb, bytes) else emb
-                n_raw = len(raw)
-                if n_raw == target_f32:
-                    f32_ids.append(cid_i)
-                    f32_blobs.append(raw)
-                elif n_raw == target_i8s388:
-                    i8s388_ids.append(cid_i)
-                    i8s388_blobs.append(raw)
-                elif n_raw == target_i8s386:
-                    i8s386_ids.append(cid_i)
-                    i8s386_blobs.append(raw)
-                else:
-                    other_rows.append((cid_i, emb))
+        def _push_cand(sim_val: float, cid_i: int, abtt_flag: bool) -> None:
+            if not math.isfinite(sim_val) or sim_val < min_sim:
+                return
+            item = (sim_val, cid_i, abtt_flag)
+            if len(top_heap) < cand_k:
+                heapq.heappush(top_heap, item)
+            elif sim_val > top_heap[0][0]:
+                heapq.heapreplace(top_heap, item)
 
-            vec_parts: list[Any] = []
-            vec_ids: list[int] = []
-            if f32_blobs:
-                vec_parts.append(np.frombuffer(b"".join(f32_blobs), dtype="<f4").reshape(-1, q_dim).astype(np.float32, copy=False))
-                vec_ids.extend(f32_ids)
-            if i8s388_blobs:
-                buf388 = np.frombuffer(b"".join(i8s388_blobs), dtype=np.uint8).reshape(-1, target_i8s388)
-                sc388 = np.ascontiguousarray(buf388[:, :4]).view("<f4").reshape(-1, 1)
-                q388 = buf388[:, 4:].view(np.int8).astype(np.float32) * sc388
-                vec_parts.append(q388)
-                vec_ids.extend(i8s388_ids)
-            if i8s386_blobs:
-                buf386 = np.frombuffer(b"".join(i8s386_blobs), dtype=np.uint8).reshape(-1, target_i8s386)
-                sc386 = np.ascontiguousarray(buf386[:, :2]).view("<f2").astype(np.float32).reshape(-1, 1)
-                q386 = buf386[:, 2:].view(np.int8).astype(np.float32) * sc386
-                vec_parts.append(q386)
-                vec_ids.extend(i8s386_ids)
+        while True:
+            rows = cur.fetchmany(batch_size)
+            if not rows:
+                break
+            is_single_batch = total_seen == 0 and len(rows) < batch_size
+            total_seen += len(rows)
 
-            if vec_parts:
-                mat = vec_parts[0] if len(vec_parts) == 1 else np.vstack(vec_parts)
-                q_arr = np.asarray(q_vec, dtype=np.float32).ravel()
-                abtt_applied = False
-                if self.use_abtt:
-                    mu = None
-                    if self.abtt_mean is not None:
-                        dec_mu = _decode_query_vector(self.abtt_mean)
-                        if dec_mu is not None and dec_mu[1] == q_dim:
-                            mu = np.asarray(dec_mu[0], dtype=np.float32).ravel()
-                    elif len(mat) >= 4:
-                        finite_rows = np.all(np.isfinite(mat), axis=1)
-                        if int(np.count_nonzero(finite_rows)) >= 4:
-                            mu = mat[finite_rows].mean(axis=0).astype(np.float32)
-                    if mu is not None:
-                        mat_c = mat - mu
-                        q_c = q_arr - mu
-                        q_c_norm = float(np.linalg.norm(q_c))
-                        if math.isfinite(q_c_norm) and q_c_norm > 1e-9:
-                            q_unit = q_c / q_c_norm
-                            m_norms = np.linalg.norm(mat_c, axis=1)
-                            valid = np.isfinite(m_norms) & (m_norms > 1e-9)
-                            sims = np.full(len(mat_c), -2.0, dtype=np.float32)
-                            if np.any(valid):
-                                sims[valid] = (mat_c[valid] / m_norms[valid, None]) @ q_unit
-                            abtt_applied = True
-                if not abtt_applied:
-                    q_unit = q_arr / max(q_norm, 1e-9)
-                    m_norms = np.linalg.norm(mat, axis=1)
-                    valid = np.isfinite(m_norms) & (m_norms > 1e-9)
-                    sims = np.full(len(mat), -2.0, dtype=np.float32)
-                    if np.any(valid):
-                        sims[valid] = (mat[valid] / m_norms[valid, None]) @ q_unit
+            if np is not None and q_arr is not None:
+                f32_ids: list[int] = []
+                f32_blobs: list[bytes] = []
+                i8s388_ids: list[int] = []
+                i8s388_blobs: list[bytes] = []
+                i8s386_ids: list[int] = []
+                i8s386_blobs: list[bytes] = []
+                other_rows: list[tuple[int, Any]] = []
+                for cid_raw, emb in rows:
+                    if not emb:
+                        continue
+                    cid_i = int(cid_raw)
+                    raw = bytes(emb) if not isinstance(emb, bytes) else emb
+                    n_raw = len(raw)
+                    if n_raw == target_f32:
+                        f32_ids.append(cid_i)
+                        f32_blobs.append(raw)
+                    elif n_raw == target_i8s388:
+                        i8s388_ids.append(cid_i)
+                        i8s388_blobs.append(raw)
+                    elif n_raw == target_i8s386:
+                        i8s386_ids.append(cid_i)
+                        i8s386_blobs.append(raw)
+                    else:
+                        other_rows.append((cid_i, emb))
 
-                k_sel = min(len(sims), cand_k)
-                if len(sims) > k_sel:
-                    top_idx = np.argpartition(-sims, k_sel - 1)[:k_sel]
-                else:
-                    top_idx = np.arange(len(sims))
-                for i in top_idx:
-                    sim_val = float(sims[i])
-                    if math.isfinite(sim_val) and sim_val >= min_sim:
-                        cand_scores[vec_ids[int(i)]] = (sim_val, abtt_applied)
+                vec_parts: list[Any] = []
+                vec_ids: list[int] = []
+                if f32_blobs:
+                    vec_parts.append(np.frombuffer(b"".join(f32_blobs), dtype="<f4").reshape(-1, q_dim).astype(np.float32, copy=False))
+                    vec_ids.extend(f32_ids)
+                if i8s388_blobs:
+                    buf388 = np.frombuffer(b"".join(i8s388_blobs), dtype=np.uint8).reshape(-1, target_i8s388)
+                    sc388 = np.ascontiguousarray(buf388[:, :4]).view("<f4").reshape(-1, 1)
+                    q388 = buf388[:, 4:].view(np.int8).astype(np.float32) * sc388
+                    vec_parts.append(q388)
+                    vec_ids.extend(i8s388_ids)
+                if i8s386_blobs:
+                    buf386 = np.frombuffer(b"".join(i8s386_blobs), dtype=np.uint8).reshape(-1, target_i8s386)
+                    sc386 = np.ascontiguousarray(buf386[:, :2]).view("<f2").astype(np.float32).reshape(-1, 1)
+                    q386 = buf386[:, 2:].view(np.int8).astype(np.float32) * sc386
+                    vec_parts.append(q386)
+                    vec_ids.extend(i8s386_ids)
 
-            for cid_i, emb in other_rows:
-                sim = _cosine_blob_similarity(q_vec, q_dim, q_norm, emb)
-                if sim is not None and sim >= min_sim:
-                    cand_scores[cid_i] = (sim, False)
-        else:
-            for cid_raw, emb in rows:
-                sim = _cosine_blob_similarity(q_vec, q_dim, q_norm, emb)
-                if sim is not None and sim >= min_sim:
-                    cand_scores[int(cid_raw)] = (sim, False)
+                if vec_parts:
+                    mat = vec_parts[0] if len(vec_parts) == 1 else np.vstack(vec_parts)
+                    abtt_applied = False
+                    if self.use_abtt:
+                        mu = mu_override
+                        if mu is None and is_single_batch and len(mat) >= 4:
+                            finite_rows = np.all(np.isfinite(mat), axis=1)
+                            if int(np.count_nonzero(finite_rows)) >= 4:
+                                mu = mat[finite_rows].mean(axis=0).astype(np.float32)
+                        if mu is not None:
+                            mat_c = mat - mu
+                            q_c = q_arr - mu
+                            q_c_norm = float(np.linalg.norm(q_c))
+                            if math.isfinite(q_c_norm) and q_c_norm > 1e-9:
+                                q_unit = q_c / q_c_norm
+                                m_norms = np.linalg.norm(mat_c, axis=1)
+                                valid = np.isfinite(m_norms) & (m_norms > 1e-9)
+                                sims = np.full(len(mat_c), -2.0, dtype=np.float32)
+                                if np.any(valid):
+                                    sims[valid] = (mat_c[valid] / m_norms[valid, None]) @ q_unit
+                                abtt_applied = True
+                    if not abtt_applied:
+                        q_unit = q_arr / max(q_norm, 1e-9)
+                        m_norms = np.linalg.norm(mat, axis=1)
+                        valid = np.isfinite(m_norms) & (m_norms > 1e-9)
+                        sims = np.full(len(mat), -2.0, dtype=np.float32)
+                        if np.any(valid):
+                            sims[valid] = (mat[valid] / m_norms[valid, None]) @ q_unit
 
-        if not cand_scores:
+                    k_sel = min(len(sims), cand_k)
+                    if len(sims) > k_sel:
+                        top_idx = np.argpartition(-sims, k_sel - 1)[:k_sel]
+                    else:
+                        top_idx = np.arange(len(sims))
+                    for i in top_idx:
+                        _push_cand(float(sims[i]), vec_ids[int(i)], abtt_applied)
+                    del vec_parts, mat, sims
+
+                for cid_i, emb in other_rows:
+                    sim = _cosine_blob_similarity(q_vec, q_dim, q_norm, emb)
+                    if sim is not None:
+                        _push_cand(sim, cid_i, False)
+            else:
+                for cid_raw, emb in rows:
+                    sim = _cosine_blob_similarity(q_vec, q_dim, q_norm, emb)
+                    if sim is not None:
+                        _push_cand(sim, int(cid_raw), False)
+
+        if not top_heap:
             return []
 
+        cand_scores: dict[int, tuple[float, bool]] = {
+            cid_i: (sim_val, abtt_flag) for sim_val, cid_i, abtt_flag in top_heap
+        }
         top_cand_ids = [
-            cid_i for cid_i, _ in sorted(cand_scores.items(), key=lambda kv: kv[1][0], reverse=True)[:cand_k]
+            cid_i for _sim_val, cid_i, _abtt_flag in sorted(top_heap, key=lambda x: x[0], reverse=True)
         ]
         fetched_cand: list[Any] = []
         for b_i in range(0, len(top_cand_ids), 900):
@@ -836,6 +874,18 @@ class FourArmFusionEngine:
         tokens = extract_query_tokens(query, min_len=2)[:8]
         clean_cids = [str(c) for c in seed_chat_ids if c]
         try:
+            from .db import table_exists_any
+            has_cv_tbl = table_exists_any(self.conn, "canvases")
+        except Exception:
+            has_cv_tbl = False
+        cv_join = "LEFT JOIN canvases cv ON n.node_type = 'canvas' AND cv.id = n.ref_id " if has_cv_tbl else ""
+        cv_ws_expr = "cv.workspace" if has_cv_tbl else "NULL"
+        cv_ws_check = (
+            "(n.node_type = 'canvas' AND cv.id IS NOT NULL AND COALESCE(cv.workspace, 'default') = ?)"
+            if has_cv_tbl
+            else "(n.node_type = 'canvas' AND 1 = 0)"
+        )
+        try:
             if clean_cids:
                 for off in range(0, len(clean_cids), 900):
                     sl = clean_cids[off : off + 900]
@@ -855,37 +905,28 @@ class FourArmFusionEngine:
             if tokens:
                 like_sql = " OR ".join("LOWER(n.label) LIKE ?" for _ in tokens)
                 t_params: list[Any] = [f"%{t}%" for t in tokens]
-        try:
-            from .db import table_exists_any
-            has_cv_tbl = table_exists_any(self.conn, "canvases")
-        except Exception:
-            has_cv_tbl = False
-        cv_join = "LEFT JOIN canvases cv ON n.node_type = 'canvas' AND cv.id = n.ref_id " if has_cv_tbl else ""
-        cv_ws_expr = "cv.workspace" if has_cv_tbl else "NULL"
-        cv_ws_check = "(n.node_type = 'canvas' AND cv.id IS NOT NULL AND COALESCE(cv.workspace, 'default') = ?)" if has_cv_tbl else "(n.node_type = 'canvas' AND 1 = 0)"
-        try:
-            if workspace is not None:
-                q_seed_t = (
-                    f"SELECT n.id FROM kg_nodes n "
-                    f"LEFT JOIN chats ch ON n.node_type = 'chat' AND ch.id = n.ref_id "
-                    f"{cv_join}"
-                    f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
-                    f"WHERE ({like_sql}) "
-                    f"AND ("
-                    f"  (n.node_type = 'chat' AND ch.id IS NOT NULL AND COALESCE(ch.workspace, 'default') = ?) "
-                    f"  OR {cv_ws_check} "
-                    f"  OR (n.node_type IN ('note', 'memory_note', 'memory') AND mn.id IS NOT NULL AND COALESCE(mn.workspace, 'default') = ?) "
-                    f"  OR n.node_type NOT IN ('chat', 'canvas', 'note', 'memory_note', 'memory')"
-                    f") LIMIT 50"
-                )
-                t_params.extend([workspace, workspace, workspace] if has_cv_tbl else [workspace, workspace])
-                tok_rows = self.conn.execute(q_seed_t, t_params).fetchall()
-            else:
-                tok_rows = self.conn.execute(
-                    f"SELECT n.id FROM kg_nodes n WHERE {like_sql} LIMIT 50", t_params
-                ).fetchall()
-            for (nid,) in tok_rows:
-                seed_node_ids.add(int(nid))
+                if workspace is not None:
+                    q_seed_t = (
+                        f"SELECT n.id FROM kg_nodes n "
+                        f"LEFT JOIN chats ch ON n.node_type = 'chat' AND ch.id = n.ref_id "
+                        f"{cv_join}"
+                        f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
+                        f"WHERE ({like_sql}) "
+                        f"AND ("
+                        f"  (n.node_type = 'chat' AND ch.id IS NOT NULL AND COALESCE(ch.workspace, 'default') = ?) "
+                        f"  OR {cv_ws_check} "
+                        f"  OR (n.node_type IN ('note', 'memory_note', 'memory') AND mn.id IS NOT NULL AND COALESCE(mn.workspace, 'default') = ?) "
+                        f"  OR n.node_type NOT IN ('chat', 'canvas', 'note', 'memory_note', 'memory')"
+                        f") LIMIT 50"
+                    )
+                    t_params.extend([workspace, workspace, workspace] if has_cv_tbl else [workspace, workspace])
+                    tok_rows = self.conn.execute(q_seed_t, t_params).fetchall()
+                else:
+                    tok_rows = self.conn.execute(
+                        f"SELECT n.id FROM kg_nodes n WHERE {like_sql} LIMIT 50", t_params
+                    ).fetchall()
+                for (nid,) in tok_rows:
+                    seed_node_ids.add(int(nid))
             if not seed_node_ids:
                 return []
             s_list = list(seed_node_ids)[:900]

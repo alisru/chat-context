@@ -324,6 +324,50 @@ def _dedup_chunks(con: sqlite3.Connection, dry_run: bool) -> int:
     return deduped
 
 
+def _compress_remaining_chunks(con: sqlite3.Connection, dry_run: bool = False) -> dict:
+    """Losslessly zlib-compress remaining non-empty `chunks.text` rows >= 64 bytes."""
+    if not _table_exists(con, "chunks"):
+        return {"chunks_compressed": 0, "bytes_saved_est": 0}
+    if not dry_run:
+        # Drop any legacy FTS triggers on chunks so compressing chunks.text never corrupts chunks_fts
+        con.execute("DROP TRIGGER IF EXISTS chunks_ai")
+        con.execute("DROP TRIGGER IF EXISTS chunks_ad")
+        con.execute("DROP TRIGGER IF EXISTS chunks_au")
+        con.commit()
+    compressed = 0
+    bytes_saved = 0
+    last_id = -1
+    batch = 4000
+    while True:
+        rows = con.execute(
+            "SELECT id, text FROM chunks "
+            "WHERE id > ? AND text IS NOT NULL AND typeof(text) = 'text' AND length(text) >= 64 "
+            "ORDER BY id LIMIT ?",
+            (last_id, batch),
+        ).fetchall()
+        if not rows:
+            break
+        updates: list[tuple[bytes, int]] = []
+        for cid, txt in rows:
+            last_id = int(cid)
+            if not txt:
+                continue
+            raw_len = len(txt.encode("utf-8"))
+            comp = compress_text(txt)
+            if isinstance(comp, (bytes, bytearray, memoryview)) and len(comp) < raw_len:
+                comp_b = bytes(comp)
+                bytes_saved += raw_len - len(comp_b)
+                if dry_run:
+                    compressed += 1
+                else:
+                    updates.append((comp_b, int(cid)))
+        if not dry_run and updates:
+            con.executemany("UPDATE chunks SET text = ? WHERE id = ?", updates)
+            con.commit()
+            compressed += len(updates)
+    return {"chunks_compressed": compressed, "bytes_saved_est": bytes_saved}
+
+
 def _prune_kg(con: sqlite3.Connection, dry_run: bool) -> int:
     """Invoke `ctx.graph.prune_kg_edges(con)` if available."""
     if not _table_exists(con, "kg_edges") or not _table_exists(con, "kg_nodes"):
@@ -364,6 +408,21 @@ def _optimize_fts(con: sqlite3.Connection, dry_run: bool) -> list[str]:
                 con.execute(f"INSERT INTO {tbl}({tbl}) VALUES('optimize')")
                 con.commit()
             optimized.append(tbl)
+    try:
+        from .db import connect_canvases, use_separate_canvases_db
+        if use_separate_canvases_db():
+            ccon = connect_canvases()
+            try:
+                if _table_exists(ccon, "canvases_fts"):
+                    if not dry_run:
+                        ccon.execute("INSERT INTO canvases_fts(canvases_fts) VALUES('optimize')")
+                        ccon.commit()
+                    if "canvases_fts" not in optimized:
+                        optimized.append("canvases_fts(standalone)")
+            finally:
+                ccon.close()
+    except Exception:
+        pass
     return optimized
 
 
@@ -521,6 +580,7 @@ def optimize_database(
     split_embeddings: bool = True,
     compress_messages: bool = False,
     dedup_chunks: bool = False,
+    compress_chunks: bool = False,
     prune_kg: bool = True,
     fts_optimize: bool = True,
     page_size_16k: bool = True,
@@ -559,6 +619,13 @@ def optimize_database(
         if dedup_chunks:
             chunks_deduped = _dedup_chunks(con, dry_run=dry_run)
 
+        chunks_compressed = 0
+        chunks_compressed_bytes_saved = 0
+        if compress_chunks:
+            c_res = _compress_remaining_chunks(con, dry_run=dry_run)
+            chunks_compressed = int(c_res.get("chunks_compressed", 0))
+            chunks_compressed_bytes_saved = int(c_res.get("bytes_saved_est", 0))
+
         kg_pruned = 0
         if prune_kg:
             kg_pruned = _prune_kg(con, dry_run=dry_run)
@@ -596,6 +663,7 @@ def optimize_database(
                 or embeddings_split > 0
                 or messages_compressed > 0
                 or chunks_deduped > 0
+                or chunks_compressed > 0
                 or kg_pruned > 0
             ):
                 con.execute("VACUUM")
@@ -635,6 +703,8 @@ def optimize_database(
         "embeddings_split": embeddings_split,
         "messages_compressed": messages_compressed,
         "chunks_deduped": chunks_deduped,
+        "chunks_compressed": chunks_compressed,
+        "chunks_compressed_bytes_saved_est": chunks_compressed_bytes_saved,
         "kg_pruned": kg_pruned,
         "fts_optimized": fts_optimized,
         "page_size_before": page_size_before,
@@ -653,6 +723,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-split", action="store_true", help="Keep embeddings in chunks.emb instead of chunk_embeddings")
     p.add_argument("--compress-messages", action="store_true", help="Losslessly zlib-compress messages.text rows")
     p.add_argument("--dedup-chunks", action="store_true", help="Replace redundant chunks.text with message span pointers")
+    p.add_argument("--compress-chunks", action="store_true", help="Losslessly zlib-compress remaining non-empty chunks.text rows >= 64 bytes")
     p.add_argument("--no-prune-kg", action="store_true", help="Skip KG edge pruning")
     p.add_argument("--no-fts-optimize", action="store_true", help="Skip FTS5 optimize")
     p.add_argument("--no-page-size-16k", action="store_true", help="Skip 16KB page_size + incremental auto_vacuum VACUUM")
@@ -668,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         split_embeddings=not args.no_split,
         compress_messages=args.compress_messages,
         dedup_chunks=args.dedup_chunks,
+        compress_chunks=args.compress_chunks,
         prune_kg=not args.no_prune_kg,
         fts_optimize=not args.no_fts_optimize,
         page_size_16k=not args.no_page_size_16k,

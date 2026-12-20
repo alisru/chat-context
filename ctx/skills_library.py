@@ -22,10 +22,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import db as _db
-from .db import ROOT
+from .db import DATA_ROOT, ROOT
 from .storage_codec import decompress_text
 
-SKILLS_DIR = ROOT / "skills"
+SKILLS_DIR = DATA_ROOT / "skills"
 BUNDLED_MCP_SKILLS_DIR = ROOT / "mcp_skill_pack" / "skills"
 MAX_RESOURCE_BYTES = 65_536
 TEXT_EXTS = {

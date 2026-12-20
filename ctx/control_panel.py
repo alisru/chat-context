@@ -632,7 +632,7 @@ class ProcessController:
     def restart_server(self) -> bool:
         self._log("Restarting Chat Context server...")
         try:
-            from .self_dev import write_server_state
+            from .self_dev import read_restart_signal, write_server_state
             sig = read_restart_signal(self.root_dir) or {}
             write_server_state(
                 "restarting",
@@ -880,13 +880,60 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
     tunnel_lbl.pack(side="left", padx=(0, 8))
 
+    def _build_mcp_url_map() -> dict[str, str]:
+        pub = (state_cache.get("mcp_url") or f"{ctrl.base_url}/mcp").rstrip("/")
+        if pub.endswith("/mcp"):
+            pub_base = pub[:-4]
+        else:
+            pub_base = pub
+        api_tok = _get_api_token()
+        tok_q = f"?token={api_tok}" if api_tok else ""
+        return {
+            "Full Admin (/mcp)": f"{pub_base}/mcp{tok_q}",
+            "Chats Only (/mcp/chats)": f"{pub_base}/mcp/chats{tok_q}",
+            "Canvases (/mcp/canvases)": f"{pub_base}/mcp/canvases{tok_q}",
+            "Files (/mcp/files)": f"{pub_base}/mcp/files{tok_q}",
+            "Git (/mcp/git)": f"{pub_base}/mcp/git{tok_q}",
+            "Read-Only (/mcp/readonly)": f"{pub_base}/mcp/readonly{tok_q}",
+            "Dev Runner (/mcp/dev)": f"{pub_base}/mcp/dev{tok_q}",
+        }
+
+    mcp_url_labels_default = [
+        "Full Admin (/mcp)",
+        "Chats Only (/mcp/chats)",
+        "Canvases (/mcp/canvases)",
+        "Files (/mcp/files)",
+        "Git (/mcp/git)",
+        "Read-Only (/mcp/readonly)",
+        "Dev Runner (/mcp/dev)",
+    ]
+    mcp_choice_var = tk.StringVar(value=mcp_url_labels_default[0])
+
     def copy_mcp_url() -> None:
+        choices = _build_mcp_url_map()
+        selected = mcp_choice_var.get()
+        url = choices.get(selected) or next(iter(choices.values()), state_cache["mcp_url"])
         root.clipboard_clear()
-        root.clipboard_append(state_cache["mcp_url"])
-        log_q.put(f"[ui] Copied MCP URL: {state_cache['mcp_url']}")
+        root.clipboard_append(url)
+        log_q.put(f"[ui] Copied {selected}: {url}")
+
+    def copy_dev_runner_url() -> None:
+        choices = _build_mcp_url_map()
+        url = choices["Dev Runner (/mcp/dev)"]
+        root.clipboard_clear()
+        root.clipboard_append(url)
+        log_q.put(f"[ui] Copied Dev Runner (/mcp/dev): {url}")
 
     row2_btns = tk.Frame(top, bg=PANEL)
     row2_btns.pack(fill="x", padx=12, pady=(0, 8))
+    mcp_combo = ttk.Combobox(
+        row2_btns,
+        textvariable=mcp_choice_var,
+        values=mcp_url_labels_default,
+        state="readonly",
+        width=22,
+    )
+    mcp_combo.pack(side="left", padx=(0, 4))
     make_btn(row2_btns, "Copy MCP URL", copy_mcp_url).pack(side="left", padx=(0, 3))
     make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
     make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
@@ -916,6 +963,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     make_btn(row_dev, "Start Dev", lambda: run_bg(_start_dev_runner), bg="#14532d", fg="#bbf7d0").pack(side="left", padx=(0, 3))
     make_btn(row_dev, "Stop Dev", lambda: run_bg(_stop_dev_runner), bg="#7f1d1d", fg="#fecaca").pack(side="left", padx=3)
+    make_btn(row_dev, "Copy Dev URL", copy_dev_runner_url).pack(side="left", padx=3)
 
     # Row 3: MCP Self-Dev & Git Checkpoint Safety
     from .self_dev import (
@@ -1184,8 +1232,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     elif act_name == "stop_ngrok":
                         ctrl.stop_ngrok()
                     elif act_name == "shutdown_all":
-                        ctrl.shutdown_all()
-                        root.after(0, root.destroy)
+                        root.after(0, lambda: shutdown_app(force=True))
                         return
                     elif act_name == "show_console":
                         def _show_front() -> None:
@@ -1209,6 +1256,15 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
             info = ctrl.server_state()
             info["ngrok_url"] = detect_live_ngrok_url()
+
+            now_ts = time.time()
+            if (now_ts - dev_runner_state["last_probe"]) >= 3.0:
+                dev_runner_state["last_probe"] = now_ts
+                _, dr_port = _resolve_dev_runner_info(ctrl.root_dir)
+                dev_runner_state["port"] = dr_port
+                dev_runner_state["alive"] = _is_tcp_port_open(dr_port)
+            info["dev_runner_port"] = dev_runner_state.get("port")
+            info["dev_runner_alive"] = bool(dev_runner_state.get("alive"))
 
             # When attached to an external (already-running) server, tail data/server_console.log
             log_file = ctrl.root_dir / "data" / "server_console.log"
@@ -1248,23 +1304,37 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     threading.Thread(target=status_worker, daemon=True).start()
 
     def ui_tick() -> None:
-        # Drain logs
+        # Drain logs in a single widget update and cap Tk Text widget line count to prevent unbounded RAM growth
+        new_shown_lines: list[str] = []
         drained = 0
         while drained < 80:
             try:
                 line = log_q.get_nowait()
             except queue.Empty:
                 break
+            if line and not re.match(r"^(?:\[server\]\s+)?\[\d{2}:\d{2}:\d{2}\]", line):
+                line = f"[{time.strftime('%H:%M:%S')}] {line}"
             raw_log_lines.append(line)
             if len(raw_log_lines) > max_log_lines:
                 del raw_log_lines[:-max_log_lines]
             snapshot_state["dirty"] = True
-            shown_line = mask_log_secrets(line, api_token=_get_api_token(), show_api_key=bool(show_api_key_var.get()))
+            new_shown_lines.append(
+                mask_log_secrets(line, api_token=_get_api_token(), show_api_key=bool(show_api_key_var.get()))
+            )
+            drained += 1
+
+        if new_shown_lines:
             log_txt.configure(state="normal")
-            log_txt.insert("end", shown_line + "\n")
+            log_txt.insert("end", "\n".join(new_shown_lines) + "\n")
+            try:
+                total_lines = int(str(log_txt.index("end-1c")).split(".")[0])
+                if total_lines > max_log_lines:
+                    excess = total_lines - max_log_lines
+                    log_txt.delete("1.0", f"{excess + 1}.0")
+            except Exception:
+                pass
             log_txt.see("end")
             log_txt.configure(state="disabled")
-            drained += 1
 
         if snapshot_state["dirty"] and (time.time() - snapshot_state["last_flush"]) >= 2.0:
             snapshot_state["dirty"] = False
@@ -1334,7 +1404,10 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                             log_q.put(f"[mcp] Viewer already open for {cid} — live-reloading in place (no duplicate window).")
                         else:
                             try:
-                                open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)
+                                p_pop = open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)
+                                if p_pop is not None:
+                                    spawned_popups[:] = [p for p in spawned_popups if p.poll() is None]
+                                    spawned_popups.append(p_pop)
                                 log_q.put(f"[popup] Auto-opened canvas window: {title} ({cid})")
                             except Exception as pop_err:
                                 log_q.put(f"[popup] Failed to auto-open {cid}: {pop_err}")
@@ -1353,12 +1426,9 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     tunnel_lbl.configure(text=f"Tunnel: Offline (local :{port})", fg=MUTED)
                     state_cache["mcp_url"] = f"{ctrl.base_url}/mcp"
 
-        now_ts = time.time()
-        if (now_ts - dev_runner_state["last_probe"]) >= 3.0:
-            dev_runner_state["last_probe"] = now_ts
-            _, dr_port = _resolve_dev_runner_info(ctrl.root_dir)
-            dev_runner_state["port"] = dr_port
-            alive = _is_tcp_port_open(dr_port)
+        dr_port = latest_info.get("dev_runner_port") if latest_info is not None else dev_runner_state.get("port")
+        if dr_port is not None:
+            alive = bool(latest_info.get("dev_runner_alive")) if latest_info is not None else bool(dev_runner_state.get("alive"))
             if alive:
                 dr_dot.configure(fg=GREEN)
                 dr_lbl.configure(text=f"Dev Runner (:{dr_port}): RUNNING", fg=GREEN)
@@ -1369,6 +1439,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         root.after(200, ui_tick)
 
     main_app_proc: dict[str, subprocess.Popen | None] = {"proc": None}
+    spawned_popups: list[subprocess.Popen] = []
     tray_state: dict[str, Any] = {"icon": None}
 
     def _restore_console() -> None:
@@ -1429,6 +1500,19 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 icon.stop()
             except Exception:
                 pass
+        for pop in list(spawned_popups):
+            try:
+                if pop is not None and pop.poll() is None:
+                    pop.terminate()
+            except Exception:
+                pass
+        spawned_popups.clear()
+        mp = main_app_proc.get("proc")
+        if force and mp is not None and mp.poll() is None:
+            try:
+                mp.terminate()
+            except Exception:
+                pass
         _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=_get_api_token())
         ctrl.shutdown_all()
         try:
@@ -1450,22 +1534,32 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     log_q.put(f"Main Workspace: {ctrl.base_url}/ — click Console in Main Workspace anytime to focus this log window.")
 
     def _boot_main_workspace() -> None:
-        if autostart and not is_port_open(port):
-            ctrl.start_server()
-        # Wait up to 15s for the server port to come up before launching Main Workspace
-        deadline = time.time() + 15.0
-        while time.time() < deadline and not is_port_open(port):
-            time.sleep(0.25)
-        if is_port_open(port):
-            log_q.put(f"[ui] Opening Main Workspace window: {ctrl.base_url}/")
-            import tempfile
-            prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile"
-            proc = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof)
-            main_app_proc["proc"] = proc
-            if proc is not None:
-                proc.wait()
-                # Main Workspace closed — close Console and shut down server/tunnel
-                root.after(0, shutdown_app)
+        try:
+            if autostart and not is_port_open(port):
+                ctrl.start_server()
+            # Wait up to 15s for the server port to come up before launching Main Workspace
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not is_port_open(port):
+                time.sleep(0.25)
+            if is_port_open(port):
+                log_q.put(f"[ui] Opening Main Workspace window: {ctrl.base_url}/")
+                import tempfile
+                prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile"
+                proc = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof)
+                main_app_proc["proc"] = proc
+                if proc is not None:
+                    proc.wait()
+                    # Main Workspace closed — close Console and shut down server/tunnel
+                    root.after(0, shutdown_app)
+                else:
+                    log_q.put("[ui] Main Workspace popup returned no process; showing Console.")
+                    root.after(0, _restore_console)
+            else:
+                log_q.put(f"[ui] Server did not open port {port} in time; showing Console.")
+                root.after(0, _restore_console)
+        except Exception as exc:
+            log_q.put(f"[ui] Failed to boot Main Workspace: {exc}")
+            root.after(0, _restore_console)
 
     if not show_console:
         run_bg(_boot_main_workspace)

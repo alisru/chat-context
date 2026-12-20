@@ -883,7 +883,7 @@
               domEl('span', null, 'Capture Mode:'),
               domEl('select', { id: 'ctx-opt-scribe-mode', style: 'background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:2px 6px;font-size:11px;' },
                 domEl('option', { value: 'all' }, 'All drafts & posts'),
-                domEl('option', { value: 'posted' }, 'Posted only')
+                domEl('option', { value: 'posted_only' }, 'Posted only')
               )
             ),
             domEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#cbd5e1;' },
@@ -2480,8 +2480,8 @@
               selectedChatItems.delete(it.target_id);
               selectedCanvasItems.delete(it.target_id);
             });
-            showDrawerToast(`✓ Auto-saved ${validItems.length} summary & tag annotation(s) to Chat Context!`, 'success');
-            if (drawerOpen) loadActiveTab();
+            showDrawerToast(`✓ Auto-saved ${validItems.length} summary & tag annotation(s) to Chat Context!`, 'ok');
+            if (drawerEl && drawerEl.classList.contains('open')) loadActiveTab();
           } else {
             autoReflectedAnnotationHashes.delete(hashKey);
           }
@@ -2489,7 +2489,9 @@
       });
     } catch (_e) {}
   }
-  setInterval(scanAndAutoSaveAnnotations, 4000);
+  let _annotationScanInterval = setInterval(() => {
+    if (document.visibilityState === 'visible') scanAndAutoSaveAnnotations();
+  }, 4000);
 
   function refreshCanvasBulkBar(visibleItems) {
     const bar = document.getElementById('ctx-canvases-bulk-bar');
@@ -2955,7 +2957,8 @@
             snippet: snippet || '',
           }]);
           const res = insertIntoGeminiPrompt(prompt, title, { raw: true, insertedToast: 'Inserted auto-saving summary prompt (works on Web & MCP).' });
-          const origLbl = summaryBtn.textContent;
+          if (!summaryBtn.dataset.origLabel) summaryBtn.dataset.origLabel = summaryBtn.textContent;
+          const origLbl = summaryBtn.dataset.origLabel;
           summaryBtn.textContent = res === 'inserted' ? '✓ Prompt Ready!' : '✓ Copied!';
           setTimeout(() => { if (summaryBtn) summaryBtn.textContent = origLbl; }, 1500);
         };
@@ -4694,8 +4697,8 @@
         if (!cache.has(f.filename)) addedNew = true;
         cache.set(f.filename, { filename: f.filename, type: f.type });
       }
-      saveLocalServedCache(cid, cache);
       if (addedNew) {
+        saveLocalServedCache(cid, cache);
         sendMsgAsync({
           action: 'SAVE_CHAT_ARTIFACTS',
           chat_id: cid,
@@ -5995,8 +5998,11 @@
           const chat = extractChat();
           if (chat && chat.messages && chat.messages.length > 0 && window.location.href.includes(it.convoId)) {
             const resp = await sendMsgAsync({ action: 'SYNC_CHAT', payload: { ...chat, is_manual: false } });
-    if (chat && chat.id) { harvestVisibleChatImages(chat.id); }
             if (resp && resp.success) {
+              const savedCid = resp.chat_id || chat.id;
+              if (savedCid) {
+                await harvestVisibleChatImages(savedCid, { maxPerPass: 60 });
+              }
               syncedCount++;
               recordedSet.add(it.chatId);
               lastDomFingerprint = getDomFingerprint();
@@ -6190,7 +6196,16 @@
       : '';
     const filesHash = (chat.served_files || []).map(f => f.filename).join('|');
     const currentHash = chat.url + ':' + chat.messages.length + ':' + firstMsgSnippet + ':' + lastMsgSnippet + ':' + canvasHash + nlmHash + ':' + filesHash;
-    if (!isManual && currentHash === lastSentHash) return;
+    if (!isManual && currentHash === lastSentHash) {
+      if (chat && chat.id) {
+        const nowTs = Date.now();
+        if (nowTs - __ccLastPassiveHarvestTs > 6000) {
+          __ccLastPassiveHarvestTs = nowTs;
+          harvestVisibleChatImages(chat.id, { maxPerPass: 50 }).catch(() => {});
+        }
+      }
+      return;
+    }
 
     setStatus('syncing', 'Syncing...');
 
@@ -6212,6 +6227,22 @@
       } else {
         lastSentHash = currentHash;
         lastDomFingerprint = getDomFingerprint();
+        const savedChatId = response.chat_id || chat.id;
+        if (savedChatId) {
+          harvestVisibleChatImages(savedChatId, { maxPerPass: 50, manual: isManual }).then((hRes) => {
+            if (isManual && hRes && (hRes.saved > 0 || hRes.failed > 0)) {
+              const parts = [];
+              if (hRes.saved > 0) parts.push(`+${hRes.saved} img`);
+              if (hRes.failed > 0) parts.push(`${hRes.failed} img fail`);
+              setStatus(hRes.failed > 0 && hRes.saved === 0 ? 'error' : 'synced', `Synced (${chat.messages.length}, ${parts.join(', ')})`);
+            }
+            if (hRes && (hRes.pending || hRes.remaining > 0)) {
+              setTimeout(() => {
+                harvestVisibleChatImages(savedChatId, { maxPerPass: 50 }).catch(() => {});
+              }, 2500);
+            }
+          }).catch(() => {});
+        }
         if (chat.source === 'notebooklm') {
           const srcC = (chat.notebook_sources || []).length;
           const stC = (chat.notebook_studio || []).length;
@@ -6371,6 +6402,9 @@
       _geminiNetArtifacts.clear();
       _geminiMonacoModels.clear();
       _cachedArtifactFrames = [];
+      if (dbArtifactsByChat.size > 40) dbArtifactsByChat.clear();
+      if (__ccHarvestedImgKeys.size > 500) __ccHarvestedImgKeys.clear();
+      if (__ccFailedImgRetries.size > 200) __ccFailedImgRetries.clear();
       clearPendingTrapReqs();
       clearTransientTimers();
       clearTimeout(debounceTimer);
@@ -6431,6 +6465,8 @@
     _cleanedUp = true;
     try { observer.disconnect(); } catch (_) {}
     if (routePollInterval) { clearInterval(routePollInterval); routePollInterval = null; }
+    if (_annotationScanInterval) { clearInterval(_annotationScanInterval); _annotationScanInterval = null; }
+    if (_organizeStampInterval) { clearInterval(_organizeStampInterval); _organizeStampInterval = null; }
     clearTimeout(debounceTimer);
     clearTimeout(searchDebounceTimer);
     clearTimeout(_geminiSyncTimer);
@@ -6479,8 +6515,9 @@
 
   // Auto-refresh open Side Drawer whenever an AI saves a summary/tag via MCP
   let _ctxLastOrganizeStamp = '';
-  setInterval(() => {
+  let _organizeStampInterval = setInterval(() => {
     try {
+      if (document.visibilityState === 'hidden') return;
       if (!drawerEl || !drawerEl.classList.contains('open')) return;
       if (currentTab !== 'canvases' && currentTab !== 'related' && currentTab !== 'search') return;
       safeSendMessage({ action: 'GET_ORGANIZE_STAMP' }, (resp) => {
@@ -6502,16 +6539,30 @@
     } catch (e) {}
   }, 8000);
 
-})();
-
-
-// ── Chat Image Harvester (original format by default, respects /api/storage/settings) ──
+// ── Chat Image Harvester (inside IIFE so sendMsgAsync is in scope; original format by default) ──
 const __ccHarvestedImgKeys = new Set();
+const __ccHarvestingInFlight = new Set();
+const __ccFailedImgRetries = new Map();
+let _isHarvestingImages = false;
 let __ccStorageSettingsCache = { ts: 0, settings: null };
+let __ccLastPassiveHarvestTs = 0;
 
-async function __ccGetStorageSettings() {
+function __ccFastHash(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return ((h1 >>> 0).toString(16).padStart(8, '0')) + ((h2 >>> 0).toString(16).padStart(8, '0'));
+}
+
+async function __ccGetStorageSettings(force = false) {
   const now = Date.now();
-  if (__ccStorageSettingsCache.settings && now - __ccStorageSettingsCache.ts < 60000) {
+  if (!force && __ccStorageSettingsCache.settings && now - __ccStorageSettingsCache.ts < 30000) {
     return __ccStorageSettingsCache.settings;
   }
   try {
@@ -6520,73 +6571,176 @@ async function __ccGetStorageSettings() {
       __ccStorageSettingsCache = { ts: now, settings: resp.settings };
       return resp.settings;
     }
-  } catch (_) {}
-  return { store_user_images: true, store_ai_images: true };
+  } catch (err) {
+    console.warn('[Chat Context Media] Failed to fetch storage settings:', err?.message || err);
+  }
+  return { store_user_images: true, store_ai_images: true, max_image_mb: 15 };
 }
 
-async function __ccImgToBase64(imgEl) {
+async function __ccImgToBase64(imgEl, maxMb = 15) {
   const src = imgEl.currentSrc || imgEl.src || '';
-  if (!src) return null;
+  if (!src) return { ok: false, error: 'Empty src' };
   if (src.startsWith('data:image/')) {
-    return { data_b64: src, mime_type: src.slice(5, src.indexOf(';')) || 'image/png' };
+    const semi = src.indexOf(';');
+    return { ok: true, data_b64: src, mime_type: (semi > 5 ? src.slice(5, semi) : '') || 'image/png' };
   }
+  const maxBytes = Math.max(1, Math.min(100, Number(maxMb) || 15)) * 1024 * 1024;
   try {
     const res = await fetch(src, { credentials: 'include' });
     if (res.ok) {
       const blob = await res.blob();
-      if (blob.size > 0 && blob.size <= 15 * 1024 * 1024) {
+      if (blob.size > maxBytes) {
+        return { ok: false, skipped: true, error: `Exceeds max_image_mb (${Math.round(blob.size / 1048576)}MB)` };
+      }
+      if (blob.size > 0) {
         const dataUrl = await new Promise((resolve, reject) => {
           const fr = new FileReader();
           fr.onloadend = () => resolve(String(fr.result || ''));
           fr.onerror = reject;
           fr.readAsDataURL(blob);
         });
-        return { data_b64: dataUrl, mime_type: blob.type || 'image/png' };
+        return { ok: true, data_b64: dataUrl, mime_type: blob.type || 'image/png' };
       }
+    } else if (/^https?:\/\//i.test(src)) {
+      return { ok: false, retryInBg: true, error: `HTTP ${res.status}` };
     }
-  } catch (_) {}
-  return null;
+  } catch (err) {
+    if (/^https?:\/\//i.test(src)) {
+      return { ok: false, retryInBg: true, error: String(err?.message || err) };
+    }
+    // Canvas fallback for same-origin/blob images when fetch fails
+    try {
+      const w = imgEl.naturalWidth || 0;
+      const h = imgEl.naturalHeight || 0;
+      if (w > 0 && h > 0) {
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx2d = c.getContext('2d');
+        if (ctx2d) {
+          ctx2d.drawImage(imgEl, 0, 0);
+          const dataUrl = c.toDataURL('image/png');
+          return { ok: true, data_b64: dataUrl, mime_type: 'image/png' };
+        }
+      }
+    } catch (_) {}
+    return { ok: false, error: String(err?.message || err) };
+  }
+  return { ok: false, retryInBg: /^https?:\/\//i.test(src), error: 'Unable to read image bytes' };
 }
 
-async function harvestVisibleChatImages(chatId) {
-  if (!chatId) return;
+async function harvestVisibleChatImages(chatId, opts = {}) {
+  const result = { saved: 0, skipped: 0, failed: 0, remaining: 0, pending: false, lastError: '' };
+  if (!chatId || _isHarvestingImages) return result;
+  _isHarvestingImages = true;
+  const maxPerPass = Math.max(1, Math.min(120, Number(opts.maxPerPass) || 50));
+  const forceRefreshSettings = !!opts.manual;
   try {
-    const cfg = await __ccGetStorageSettings();
-    if (!cfg.store_user_images && !cfg.store_ai_images) return;
+    const cfg = await __ccGetStorageSettings(forceRefreshSettings);
+    if (!cfg.store_user_images && !cfg.store_ai_images) return result;
     const root = document.querySelector('main') || document.body;
-    if (!root) return;
+    if (!root) return result;
     const imgs = Array.from(root.querySelectorAll('img'));
-    let uploaded = 0;
+    const nowTs = Date.now();
+    let processed = 0;
+
     for (const img of imgs) {
-      if (uploaded >= 8) break;
+      if (img.closest('#chat-context-drawer, #chat-context-widget, bard-avatar, .avatar, [data-testid*="avatar"], header, nav')) {
+        continue;
+      }
       const src = img.currentSrc || img.src || '';
       if (!src || src.startsWith('chrome-extension://')) continue;
+      if (!img.complete) {
+        result.pending = true;
+        continue;
+      }
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
       if (w < 64 || h < 64) continue;
-      const key = `${chatId}::${src.slice(0, 240)}`;
-      if (__ccHarvestedImgKeys.has(key)) continue;
-      __ccHarvestedImgKeys.add(key);
+
+      const fullHash = __ccFastHash(src);
+      const key = `${chatId}::${fullHash}::${src.length}`;
+      if (__ccHarvestedImgKeys.has(key) || __ccHarvestingInFlight.has(key)) continue;
+      const retryInfo = __ccFailedImgRetries.get(key);
+      if (retryInfo && !opts.manual) {
+        if (retryInfo.count >= 3 || nowTs < retryInfo.nextTryTs) continue;
+      }
 
       const userWrap = img.closest('[data-message-author-role="user"], user-query, [data-testid*="user"]');
       const role = userWrap ? 'user' : 'assistant';
       if (role === 'user' && !cfg.store_user_images) continue;
       if (role === 'assistant' && !cfg.store_ai_images) continue;
 
-      const encoded = await __ccImgToBase64(img);
-      if (!encoded || !encoded.data_b64) continue;
-      await sendMsgAsync({
-        action: 'UPLOAD_MEDIA',
-        payload: {
-          chat_id: chatId,
-          role,
-          source_url: src.startsWith('data:') ? '' : src.slice(0, 900),
-          mime_type: encoded.mime_type,
-          alt_text: (img.alt || '').slice(0, 300),
-          data_b64: encoded.data_b64,
-        },
-      });
-      uploaded++;
+      if (processed >= maxPerPass) {
+        result.remaining++;
+        continue;
+      }
+      processed++;
+      __ccHarvestingInFlight.add(key);
+
+      try {
+        const altText = (img.alt || '').slice(0, 300);
+        const safeSourceUrl = src.startsWith('data:') ? '' : src.slice(0, 1000);
+        let resp = null;
+        const encoded = await __ccImgToBase64(img, cfg.max_image_mb || 15);
+        if (encoded && encoded.ok && encoded.data_b64) {
+          resp = await sendMsgAsync({
+            action: 'UPLOAD_MEDIA',
+            payload: {
+              chat_id: chatId,
+              role,
+              source_url: safeSourceUrl,
+              mime_type: encoded.mime_type,
+              alt_text: altText,
+              data_b64: encoded.data_b64,
+            },
+          });
+        } else if (encoded && encoded.retryInBg && /^https?:\/\//i.test(src)) {
+          resp = await sendMsgAsync({
+            action: 'FETCH_AND_UPLOAD_MEDIA',
+            payload: {
+              chat_id: chatId,
+              role,
+              source_url: src,
+              alt_text: altText,
+              max_image_mb: cfg.max_image_mb || 15,
+            },
+          });
+        } else if (encoded && encoded.skipped) {
+          __ccHarvestedImgKeys.add(key);
+          result.skipped++;
+          continue;
+        } else {
+          resp = { ok: false, error: encoded?.error || 'Image read failed' };
+        }
+
+        if (resp && (resp.ok || resp.skipped)) {
+          __ccHarvestedImgKeys.add(key);
+          __ccFailedImgRetries.delete(key);
+          if (resp.skipped) result.skipped++;
+          else result.saved++;
+        } else {
+          const errText = resp?.error || 'Upload failed';
+          const prev = __ccFailedImgRetries.get(key) || { count: 0, nextTryTs: 0 };
+          const nextCount = prev.count + 1;
+          __ccFailedImgRetries.set(key, { count: nextCount, nextTryTs: Date.now() + 4000 * nextCount });
+          result.failed++;
+          result.lastError = errText;
+          console.warn(`[Chat Context Media] Image harvest failed (${nextCount}/3):`, errText, src.slice(0, 120));
+        }
+      } finally {
+        __ccHarvestingInFlight.delete(key);
+      }
     }
-  } catch (_) {}
+  } catch (err) {
+    result.failed++;
+    result.lastError = String(err?.message || err);
+    console.warn('[Chat Context Media] Harvester error:', result.lastError);
+  } finally {
+    _isHarvestingImages = false;
+  }
+  return result;
 }
+window.__ccHarvestVisibleChatImages = harvestVisibleChatImages;
+
+})();

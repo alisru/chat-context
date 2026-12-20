@@ -2097,8 +2097,8 @@ class ProductionSearchEngine:
                 degraded = "lexical_only"
                 dense_by_cid = {}
 
-        # Graceful lexical-only fallback when dense arm is unavailable or errored
-        if degraded == "lexical_only" or not dense_by_cid:
+        # Graceful lexical-only fallback when dense arm is unavailable, errored, or all-zero degenerate
+        if degraded == "lexical_only" or not dense_by_cid or max((abs(v) for v in dense_by_cid.values()), default=0.0) <= 1e-8:
             if not lex_scores:
                 return _finalize([], {}, 1.0, degraded or "lexical_only", True)
             ranked_lex = sorted(lex_scores.items(), key=lambda x: -x[1])

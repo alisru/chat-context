@@ -248,13 +248,14 @@ async function getBaseUrl(forceRefresh = false) {
 }
 
 async function apiFetch(path, opts = {}, timeoutMs = 12000) {
+  const { skipPortProbe = false, ...restOpts } = opts || {};
   const baseUrl = await getBaseUrl(false);
   const token = await getApiToken();
-  const headers = { ...(opts.headers || {}) };
+  const headers = { ...(restOpts.headers || {}) };
   if (token && !headers.Authorization && !headers.authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const fetchOpts = { ...opts, headers };
+  const fetchOpts = { ...restOpts, headers };
 
   try {
     const res = await fetchWithTimeout(baseUrl + path, fetchOpts, timeoutMs);
@@ -266,7 +267,7 @@ async function apiFetch(path, opts = {}, timeoutMs = 12000) {
     if (err && (err.name === 'AbortError' || err.isTimeout)) {
       throw err;
     }
-    if (isNetworkFailure(err)) {
+    if (!skipPortProbe && isNetworkFailure(err)) {
       activeBaseUrlVerifiedAt = 0;
       chrome.storage?.session?.set({ activeBaseUrlVerifiedAt: 0 })?.catch?.(() => {});
       const newUrl = await getBaseUrl(true);
@@ -1010,15 +1011,17 @@ async function _loadCanvasPatchSeq() {
   return _canvasPatchLastSeq;
 }
 
+let _canvasPatchOfflineUntil = 0;
 async function pollPendingCanvasPatches() {
-  if (_canvasPatchPolling) return;
+  if (_canvasPatchPolling || Date.now() < _canvasPatchOfflineUntil) return;
   _canvasPatchPolling = true;
   try {
     const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
     if (!tabs || tabs.length === 0) return;
     await _loadCanvasPatchSeq();
-    const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, {}, 4000);
+    const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, { skipPortProbe: true }, 4000);
     if (!r.ok) return;
+    _canvasPatchOfflineUntil = 0;
     const d = await r.json();
     const patches = Array.isArray(d.patches) ? d.patches : [];
     if (typeof d.latest_seq === 'number' && d.latest_seq > _canvasPatchLastSeq) {
@@ -1043,7 +1046,8 @@ async function pollPendingCanvasPatches() {
       }
     }
   } catch (_) {
-    // Local server offline or sleeping; ignore silently
+    // Local server offline or sleeping; back off for 20s to avoid polling storms
+    _canvasPatchOfflineUntil = Date.now() + 20000;
   } finally {
     _canvasPatchPolling = false;
   }
@@ -1080,9 +1084,66 @@ try {
 setInterval(() => { pollPendingCanvasPatches().catch(() => {}); }, 2500);
 
 
-// ── Media Harvesting Relay (content.js -> local /api/media/upload) ──
+// ── Media Harvesting Relay (content.js -> background fetch -> local /api/media/upload) ──
+function _arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
+}
+
+async function _fetchAndUploadMedia(payload) {
+  const src = String(payload?.source_url || '');
+  if (!/^https?:\/\//i.test(src)) {
+    return { ok: false, error: 'Unsupported source_url for background fetch' };
+  }
+  const maxMb = Math.max(1, Math.min(100, Number(payload?.max_image_mb) || 15));
+  const maxBytes = maxMb * 1024 * 1024;
+  let resp = null;
+  try {
+    resp = await fetchWithTimeout(src, { credentials: 'include' }, 20000);
+    if (!resp.ok) {
+      resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+    }
+  } catch (_) {
+    resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+  }
+  if (!resp || !resp.ok) {
+    return { ok: false, error: `Image fetch failed (HTTP ${resp ? resp.status : 0})` };
+  }
+  const mime = (resp.headers.get('content-type') || payload?.mime_type || 'image/png').split(';')[0].trim();
+  const buf = await resp.arrayBuffer();
+  if (!buf || buf.byteLength === 0) {
+    return { ok: false, error: 'Fetched image was empty' };
+  }
+  if (buf.byteLength > maxBytes) {
+    return { ok: true, skipped: true, reason: `Image exceeds max_image_mb (${maxMb} MB)` };
+  }
+  const b64 = _arrayBufferToBase64(buf);
+  const upResp = await apiFetch('/api/media/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: payload?.chat_id || '',
+      role: payload?.role || 'unknown',
+      source_url: src.slice(0, 1000),
+      mime_type: mime,
+      alt_text: String(payload?.alt_text || '').slice(0, 300),
+      data_b64: `data:${mime};base64,${b64}`,
+    }),
+  }, 30000);
+  if (!upResp.ok) {
+    const txt = await upResp.text().catch(() => '');
+    return { ok: false, status: upResp.status, error: formatHttpError(upResp.status, upResp.statusText, txt) };
+  }
+  return upResp.json();
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || (msg.action !== 'UPLOAD_MEDIA' && msg.action !== 'GET_STORAGE_SETTINGS')) return false;
+  if (!msg || (msg.action !== 'UPLOAD_MEDIA' && msg.action !== 'GET_STORAGE_SETTINGS' && msg.action !== 'FETCH_AND_UPLOAD_MEDIA')) return false;
   if (msg.action === 'GET_STORAGE_SETTINGS') {
     apiFetch('/api/storage/settings', {}, 8000)
       .then(async (r) => {
@@ -1096,11 +1157,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch((err) => sendResponse(makeErrorResponse(err)));
     return true;
   }
+  if (msg.action === 'FETCH_AND_UPLOAD_MEDIA') {
+    _fetchAndUploadMedia(msg.payload || {})
+      .then((data) => sendResponse(data))
+      .catch((err) => sendResponse(makeErrorResponse(err)));
+    return true;
+  }
   apiFetch('/api/media/upload', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(msg.payload || {}),
-  }, 20000)
+  }, 30000)
     .then(async (r) => {
       if (!r.ok) {
         const txt = await r.text().catch(() => '');

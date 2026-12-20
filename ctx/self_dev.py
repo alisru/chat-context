@@ -1151,14 +1151,57 @@ def patch_local_file(
                 return {"ok": False, "error": "Do not combine edits with old_text or start_line/end_line"}
             updated_opt, edit_err = _apply_multi_hunk_edits(original, edits)
             if edit_err or updated_opt is None:
-                return {"ok": False, "error": edit_err or "Multi-hunk edit failed", "current_sha256": old_hash}
+                # Quote-normalization fallback for over-escaped JSON string edits
+                norm_edits = []
+                for ed in edits:
+                    if isinstance(ed, dict):
+                        ed_copy = dict(ed)
+                        if isinstance(ed_copy.get("old_text"), str) and '\\"' in ed_copy["old_text"]:
+                            ed_copy["old_text"] = ed_copy["old_text"].replace('\\"', '"')
+                        if isinstance(ed_copy.get("new_text"), str) and '\\"' in ed_copy["new_text"]:
+                            ed_copy["new_text"] = ed_copy["new_text"].replace('\\"', '"')
+                        norm_edits.append(ed_copy)
+                    else:
+                        norm_edits.append(ed)
+                norm_opt, norm_err = _apply_multi_hunk_edits(original, norm_edits)
+                if not norm_err and norm_opt is not None:
+                    updated_opt, edit_err = norm_opt, None
+            if edit_err or updated_opt is None:
+                hint_line = 0
+                first_old = next((str(e.get("old_text") or "") for e in edits if isinstance(e, dict) and e.get("old_text")), "")
+                if first_old:
+                    anchor = first_old.splitlines()[0].strip()[:40]
+                    if anchor:
+                        for i, ln in enumerate(original.splitlines(), 1):
+                            if anchor in ln:
+                                hint_line = i
+                                break
+                return {
+                    "ok": False,
+                    "error": edit_err or "Multi-hunk edit failed",
+                    "current_sha256": old_hash,
+                    **({"nearest_line_hint": hint_line} if hint_line else {}),
+                }
             updated = updated_opt
             edit_mode = "multi_hunk"
             hunk_count = len(edits)
         elif old_text:
             count = original.count(old_text)
+            if count == 0 and '\\"' in old_text:
+                norm_old = old_text.replace('\\"', '"')
+                if original.count(norm_old) == 1:
+                    old_text = norm_old
+                    new_text = new_text.replace('\\"', '"') if '\\"' in new_text else new_text
+                    count = 1
             if count == 0:
-                return {"ok": False, "error": "old_text not found in file", "current_sha256": old_hash}
+                anchor = old_text.splitlines()[0].strip()[:40]
+                hint_line = next((i for i, ln in enumerate(original.splitlines(), 1) if anchor and anchor in ln), 0)
+                return {
+                    "ok": False,
+                    "error": "old_text not found in file",
+                    "current_sha256": old_hash,
+                    **({"nearest_line_hint": hint_line} if hint_line else {}),
+                }
             if count > 1:
                 return {
                     "ok": False,

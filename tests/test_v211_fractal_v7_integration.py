@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,7 +42,7 @@ class TestFractalV7Integration(unittest.TestCase):
         self.assertIn(17, ids_simd.tolist())
 
         # Save and reload via mmap — both C-SIMD and pure-NumPy fallback must match
-        with tempfile.TemporaryDirectory(prefix="ctx_v7_pdx_") as td:
+        with tempfile.TemporaryDirectory(prefix="ctx_v7_pdx_", ignore_cleanup_errors=True) as td:
             idx_simd.save_mmap(td)
             reloaded_simd = FractalV7PDX74SIMDIndex.load_mmap(td, use_c_simd=True)
             reloaded_np = FractalV7PDX74SIMDIndex.load_mmap(td, use_c_simd=False)
@@ -50,6 +51,8 @@ class TestFractalV7Integration(unittest.TestCase):
             ids_np, _, _ = reloaded_np.search(q, top_k=10)
             self.assertEqual(ids_simd.tolist(), ids_r.tolist())
             self.assertEqual(ids_r.tolist(), ids_np.tolist())
+            del reloaded_simd, reloaded_np
+            gc.collect()
 
     def test_iongates_body_and_tombstone_live_delete(self) -> None:
         vecs, _ = _make_clustered_corpus(n=1000, d=384, seed=11)
@@ -120,12 +123,14 @@ class TestFractalV7Integration(unittest.TestCase):
         self.assertEqual(n_del, 1)
         self.assertEqual(adapter.active_count, 999)
 
-        with tempfile.TemporaryDirectory(prefix="ctx_v7_adapter_") as td:
+        with tempfile.TemporaryDirectory(prefix="ctx_v7_adapter_", ignore_cleanup_errors=True) as td:
             adapter.save_mmap(td)
             reloaded = FractalV7PDXAdapter.load_mmap(td, use_c_simd=True)
             self.assertEqual(reloaded.active_count, 999)
             cids2, _, _, _ = reloaded.search(q, top_k=5, workspace="alpha")
             self.assertNotIn(10010, cids2.tolist())
+            del reloaded
+            gc.collect()
 
 
 if __name__ == "__main__":

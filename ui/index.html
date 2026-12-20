@@ -8,7 +8,64 @@
 <style>
   :root { --bg:#0b0f17; --panel:#101624; --line:#243047; --text:#e5edf7; --dim:#8b9bb4; --acc:#38bdf8; }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; height:100vh; display:grid; grid-template-rows:auto auto 1fr auto; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; height:100vh; display:grid; grid-template-rows:auto 1fr; overflow:hidden; }
+  .app-shell { display:grid; grid-template-columns:108px 1fr; min-height:0; height:100%; overflow:hidden; }
+  .app-rail { display:flex; flex-direction:column; gap:4px; padding:10px 6px; background:#0c111d; border-right:1px solid var(--line); overflow-y:auto; }
+  .rail-btn { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; padding:9px 4px; border-radius:8px; background:transparent; border:1px solid transparent; color:#94a3b8; font-size:11px; font-weight:600; cursor:pointer; text-align:center; }
+  .rail-btn:hover { background:#151d2e; color:#e2e8f0; border-color:#26344d; }
+  .rail-btn.active { background:#16243d; color:#7dd3fc; border-color:rgba(56,189,248,0.45); }
+  .rail-ico { font-size:16px; line-height:1.1; }
+  .rail-sep { height:1px; background:#1e293b; margin:6px 4px; }
+  .app-views { min-width:0; min-height:0; height:100%; position:relative; overflow:hidden; }
+  .shell-view { display:none; flex-direction:column; height:100%; min-height:0; overflow:hidden; }
+  .shell-view.active { display:flex; }
+  #view-chats.active { display:grid; grid-template-rows:auto 1fr auto; }
+  .sv-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 14px; background:#101624; border-bottom:1px solid var(--line); flex-shrink:0; }
+  .sv-bar strong { font-size:14px; color:#f1f5f9; }
+  .sv-tabs { display:flex; flex-wrap:wrap; gap:4px; }
+  .sv-tab { background:#0b0f17; border:1px solid var(--line); color:#94a3b8; padding:5px 10px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer; }
+  .sv-tab:hover { color:#fff; border-color:var(--acc); }
+  .sv-tab.active { background:#162c46; color:#7dd3fc; border-color:rgba(56,189,248,0.55); }
+  .sv-pane { display:none; flex:1; min-height:0; overflow:auto; }
+  .sv-pane.active { display:flex; flex-direction:column; }
+  .sv-iframe { width:100%; height:100%; border:0; background:#0b0f17; flex:1; min-height:0; }
+  .sv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:12px; padding:16px; }
+  .sv-card { background:#101624; border:1px solid var(--line); border-radius:10px; padding:14px; display:flex; flex-direction:column; gap:8px; }
+  .sv-card-title { font-weight:700; font-size:13.5px; color:#f8fafc; }
+  .sv-card-desc { font-size:12px; color:#94a3b8; line-height:1.4; }
+  .sv-stat-val { font-size:20px; font-weight:800; color:#38bdf8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .cv-split { display:grid; grid-template-columns:300px 1fr; flex:1; min-height:0; overflow:hidden; }
+  .cv-side { display:flex; flex-direction:column; border-right:1px solid var(--line); background:#0f1523; min-height:0; overflow:hidden; }
+  .cv-side-head { padding:8px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:6px; }
+  .cv-list { flex:1; overflow-y:auto; padding:6px; display:flex; flex-direction:column; gap:4px; }
+  .cv-row { background:#141c2c; border:1px solid #222e46; border-radius:7px; padding:7px 9px; cursor:pointer; display:flex; flex-direction:column; gap:2px; text-align:left; color:#e2e8f0; }
+  .cv-row:hover { border-color:var(--acc); }
+  .cv-row.active { background:#1a2b44; border-color:#38bdf8; }
+  .cv-act-box { max-height:130px; overflow-y:auto; border-top:1px solid var(--line); padding:7px 8px; background:#0b101b; font-size:11px; color:#94a3b8; }
+  .cv-act-row { padding:2px 0; border-bottom:1px solid #151d2e; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .cv-create-bar { display:none; padding:10px 14px; background:#12192a; border-bottom:1px solid var(--line); gap:8px; flex-wrap:wrap; align-items:flex-end; }
+  .cv-create-bar.open { display:flex; }
+  .scribe-split { display:grid; grid-template-columns:310px 1fr; flex:1; min-height:0; overflow:hidden; }
+  .scribe-side { display:flex; flex-direction:column; border-right:1px solid var(--line); background:#0f1523; min-height:0; overflow:hidden; }
+  .scribe-list { flex:1; overflow-y:auto; padding:8px; display:flex; flex-direction:column; gap:4px; }
+  .scribe-reader { flex:1; overflow-y:auto; padding:16px 22px; min-height:0; }
+  .triage-list { display:flex; flex-direction:column; gap:8px; padding:14px; }
+  .triage-card { background:#121929; border:1px solid var(--line); border-radius:9px; padding:11px 13px; display:flex; flex-direction:column; gap:6px; }
+  .triage-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .docked-inline { display:flex !important; position:static !important; inset:auto !important; background:transparent !important; backdrop-filter:none !important; padding:0 !important; width:100% !important; height:100% !important; z-index:auto !important; align-items:stretch !important; justify-content:stretch !important; }
+  .docked-inline > div { width:100% !important; max-width:none !important; max-height:none !important; height:100% !important; border:none !important; border-radius:0 !important; box-shadow:none !important; background:transparent !important; }
+  .docked-inline #pm-btn-close, .docked-inline #setup-close, .docked-inline #pe-btn-close { display:none !important; }
+  .chat-media-box { margin:10px 0 12px; padding:10px 12px; background:#121926; border:1px solid #26354d; border-radius:8px; }
+  .chat-media-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:8px; margin-top:8px; }
+  .chat-media-card { background:#0b0f17; border:1px solid #243047; border-radius:7px; overflow:hidden; display:flex; flex-direction:column; }
+  .chat-media-thumb { width:100%; height:110px; object-fit:contain; background:#05080f; cursor:zoom-in; display:block; }
+  .chat-media-meta { padding:5px 7px; font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between; gap:4px; }
+  .chat-media-dl { padding:0 6px 6px; display:flex; gap:4px; flex-wrap:wrap; }
+  #img-lightbox { display:none; position:fixed; inset:0; z-index:11000; background:rgba(4,7,13,0.92); align-items:center; justify-content:center; flex-direction:column; gap:10px; padding:24px; }
+  #img-lightbox.open { display:flex; }
+  #img-lightbox img { max-width:92vw; max-height:76vh; object-fit:contain; border-radius:8px; border:1px solid #334155; background:#000; }
+  .sys-setup-wrap { flex:1; min-height:0; overflow:hidden; display:flex; }
+  .brief-card { background:#121a2a; border:1px solid #263855; border-radius:9px; padding:12px 14px; margin-bottom:10px; }
   .runtime-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; padding:7px 12px; background:#0d1320; border-bottom:1px solid var(--line); font-size:12px; }
   .rt-group { display:inline-flex; flex-wrap:wrap; align-items:center; gap:5px; padding:3px 7px; background:#131b2c; border:1px solid #25324a; border-radius:8px; }
   .rt-pill { font-size:11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; padding:2px 7px; border-radius:5px; background:#101520; border:1px solid #263042; color:#cbd5e1; white-space:nowrap; }
@@ -174,7 +231,7 @@
   <div class="rt-group">
     <span class="rt-pill" id="rt-counts-pill">… chats · … canvases</span>
     <span class="rt-pill warn" id="rt-disk-pill">Disk: …</span>
-    <a class="rt-btn amber" href="/media" title="Open Media Gallery, Image Converter &amp; Disk Storage (/media)">🖼️ Media &amp; Size</a>
+    <button class="rt-btn amber" id="rt-media-btn" type="button" title="Open Media Gallery, Image Harvester Controls &amp; Disk Storage">🖼️ Media &amp; Size</button>
   </div>
   <!-- Group 3: MCP Tunnel + Copy MCP URL + Start/Stop Tunnel + MCP Safety (MCP Safety next to MCP) -->
   <div class="rt-group">
@@ -205,77 +262,349 @@
     </div>
   </div>
 </div>
-<header>
-  <a href="/" title="Chat Context" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:var(--text);font-weight:600;flex-shrink:0;margin-right:2px;">
-    <img src="/icon.svg" alt="Chat Context" style="width:26px;height:26px;display:block;border-radius:6px;">
-  </a>
-  <input id="q" placeholder="Search all chats by meaning, press Enter">
-  <button id="btn-search" title="Search all chats">🔍 Search</button>
-  <button id="sync">Sync</button>
-  <a href="/apps" style="background:var(--bg);border:1px solid var(--line);color:#34d399;padding:5px 10px;border-radius:6px;text-decoration:none;display:inline-flex;align-items:center;" title="Open Local App &amp; Canvas Harness (/apps)">🚀 Apps</a>
-  <a href="/api/command-center" style="background:var(--bg);border:1px solid var(--line);color:var(--acc);padding:5px 10px;border-radius:6px;text-decoration:none;display:inline-flex;align-items:center;" title="Open Chat Context v2.0 Command Center">Command Center</a>
-  <div class="export-dropdown-wrap">
-    <button id="btn-export-all" title="Export all conversations">📥 Export All ▾</button>
-    <div id="export-all-menu" class="export-menu">
-      <div class="export-menu-item" data-fmt="zip" data-group="topic">📦 All Chats (ZIP, by Topic)</div>
-      <div class="export-menu-item" data-fmt="zip" data-group="flat">📦 All Chats (ZIP, Flat)</div>
-      <div class="export-menu-item" data-fmt="json">📄 All Chats (JSON Bundle)</div>
-      <div class="export-menu-item" id="btn-export-notebooklm">📓 NotebookLM Source Pack (ZIP)</div>
-      <div class="export-menu-item" id="btn-export-my-prompts">💬 Export My Prompts (Verbatim + Counts)...</div>
-      <div style="height:1px;background:#2a2b36;margin:4px 0;"></div>
-      <div class="export-menu-item" id="btn-sync-gdrive">☁️ Sync All to Google Drive</div>
-      <div class="export-menu-item" id="btn-hydrate-gdrive">🔄 Hydrate Drive Stub Canvases</div>
-      <div class="export-menu-item" id="btn-add-gdrive-account">➕ Add Google Drive Account (Multi-Account)</div>
-      <div class="export-menu-item" id="btn-sync-git">🐙 Push All to Git Repository</div>
+<div class="app-shell" id="app-shell">
+  <nav class="app-rail" id="app-rail" aria-label="Chat Context Sections">
+    <button type="button" class="rail-btn active" data-nav="chats" title="Chats, Search, Continuation Brief &amp; Context Packs">
+      <span class="rail-ico">💬</span><span>Chats</span>
+    </button>
+    <button type="button" class="rail-btn" data-nav="canvases" title="Canvases, Hosted HTML Apps &amp; Live MCP Activity">
+      <span class="rail-ico">🎨</span><span>Canvases</span>
+    </button>
+    <button type="button" class="rail-btn" id="btn-projects-board" data-nav="projects" title="Kanban Board, Open Loops Queue &amp; Orphan Canvases">
+      <span class="rail-ico">📋</span><span>Projects</span>
+    </button>
+    <button type="button" class="rail-btn" data-nav="analytics" title="Thought Seismograph, VFT Timeline, Doctor &amp; Multi-AI Compare">
+      <span class="rail-ico">📊</span><span>Analytics</span>
+    </button>
+    <button type="button" class="rail-btn" data-nav="scribe" title="Auto-Scribe Web &amp; Forum Drafts">
+      <span class="rail-ico">✍️</span><span>Scribe</span>
+    </button>
+    <div class="rail-sep"></div>
+    <button type="button" class="rail-btn" data-nav="system" title="Server, Media Storage, Setup, Skills &amp; Exports">
+      <span class="rail-ico">⚙️</span><span>System</span>
+    </button>
+    <button type="button" id="btn-skills-drawer" style="display:none;" aria-hidden="true">Skills</button>
+    <button type="button" id="btn-setup-drawer" style="display:none;" aria-hidden="true">Setup</button>
+  </nav>
+
+  <div class="app-views">
+    <!-- 1. CHATS (Explorer + Active Tab Resume Brief) -->
+    <div class="shell-view active" id="view-chats">
+      <header>
+        <a href="/" title="Chat Context" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:var(--text);font-weight:600;flex-shrink:0;margin-right:2px;">
+          <img src="/icon.svg" alt="Chat Context" style="width:26px;height:26px;display:block;border-radius:6px;">
+        </a>
+        <input id="q" placeholder="Search all chats by meaning, press Enter">
+        <button id="btn-search" title="Search all chats">🔍 Search</button>
+        <button id="btn-resume-tab" type="button" title="Load continuation brief from your active AI browser tab">⚡ Resume Tab</button>
+        <button id="sync">Sync</button>
+        <div class="export-dropdown-wrap">
+          <button id="btn-export-all" title="Export all conversations">📥 Export All ▾</button>
+          <div id="export-all-menu" class="export-menu">
+            <div class="export-menu-item" data-fmt="zip" data-group="topic">📦 All Chats (ZIP, by Topic)</div>
+            <div class="export-menu-item" data-fmt="zip" data-group="flat">📦 All Chats (ZIP, Flat)</div>
+            <div class="export-menu-item" data-fmt="json">📄 All Chats (JSON Bundle)</div>
+            <div class="export-menu-item" id="btn-export-notebooklm">📓 NotebookLM Source Pack (ZIP)</div>
+            <div class="export-menu-item" id="btn-export-my-prompts">💬 Export My Prompts (Verbatim + Counts)...</div>
+            <div style="height:1px;background:#2a2b36;margin:4px 0;"></div>
+            <div class="export-menu-item" id="btn-sync-gdrive">☁️ Sync All to Google Drive</div>
+            <div class="export-menu-item" id="btn-hydrate-gdrive">🔄 Hydrate Drive Stub Canvases</div>
+            <div class="export-menu-item" id="btn-add-gdrive-account">➕ Add Google Drive Account (Multi-Account)</div>
+            <div class="export-menu-item" id="btn-sync-git">🐙 Push All to Git Repository</div>
+          </div>
+        </div>
+        <select id="ws-filter" title="Filter by Workspace" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 8px;border-radius:6px;font-size:12px;">
+          <option value="">All Workspaces</option>
+        </select>
+        <span id="status" class="dim" style="align-self:center"></span>
+      </header>
+      <main>
+        <aside id="side">
+          <div class="side-mode-tabs" style="display:none;">
+            <button id="side-mode-chats" class="on" title="Browse Chats">💬 Chats</button>
+            <button id="side-mode-canvases" title="Browse Canvases &amp; Hosted Apps">🎨 Canvases</button>
+            <button id="side-mode-scribe" title="Browse Auto-Scribe Drafts &amp; Posts">✍️ Scribe</button>
+          </div>
+          <label class="auto-popup-row" title="Automatically pop up a Canvas window when AI creates or edits a Canvas">
+            <input type="checkbox" id="rt-auto-popup-chk"> Auto-Popup Canvases on AI Edit
+          </label>
+          <div class="tabs" id="chat-subtabs">
+            <button data-v="recent">Recent</button>
+            <button data-v="all">All</button>
+            <button data-v="topics" class="on">Topics</button>
+          </div>
+          <div id="canvas-filter-wrap" style="display:none;margin-bottom:8px;">
+            <input id="canvas-side-filter" placeholder="Filter canvases..." style="width:100%;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 8px;border-radius:6px;font-size:12px;">
+          </div>
+          <div id="topic-sort-bar" class="topic-sort-bar" style="display:none;">
+            <span class="dim" style="font-size:11px;">Sort:</span>
+            <div style="display:flex;gap:3px;">
+              <button class="sort-btn on" data-sort="recent" title="Topics with newest caught chats first">Recent</button>
+              <button class="sort-btn" data-sort="name" title="Alphabetical A-Z">Name</button>
+              <button class="sort-btn" data-sort="count" title="Topics with most chats first">Count</button>
+            </div>
+          </div>
+          <div id="list"></div>
+        </aside>
+        <section id="main"><p class="dim">Pick a chat, search, or click Resume Tab.</p></section>
+        <aside id="related"><h3>Related</h3><div id="rel"></div></aside>
+      </main>
+      <footer>
+        <span id="count" class="dim">0 chats selected</span>
+        <input id="pq" placeholder="Optional: focus the pack on a question (picks the best excerpts)">
+        <button id="pack">Copy context pack</button>
+        <button id="pack-file" title="Generate and download a Markdown context pack file (.md)">📄 Pack as File (.md)</button>
+        <button id="export-selected" style="display:none;background:#2563eb;color:#fff;" title="Export checked chats as a ZIP archive">📦 Export Selected (<span id="sel-count">0</span>)</button>
+        <button id="clear">Clear</button>
+      </footer>
     </div>
-  </div>
-  <select id="ws-filter" title="Filter by Workspace" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 8px;border-radius:6px;font-size:12px;">
-    <option value="">All Workspaces</option>
-  </select>
-  <button id="btn-projects-board" title="Trello + Semantic Gluon Project &amp; Sub-Project Board (/api/tasks/board)" style="border-color:rgba(99,102,241,0.45);color:#c7d2fe;">📋 Projects</button>
-  <button id="btn-skills-drawer" title="Cross-AI Skills Library (/api/skills)">🧰 Skills</button>
-  <button id="btn-setup-drawer" title="MCP Setup, Watchers, Git Backup &amp; Reranker Settings">⚙️ Setup</button>
-  <span id="status" class="dim" style="align-self:center"></span>
-</header>
-<main>
-  <aside id="side">
-    <div class="side-mode-tabs">
-      <button id="side-mode-chats" class="on" title="Browse Chats">💬 Chats</button>
-      <button id="side-mode-canvases" title="Browse Canvases &amp; Hosted Apps">🎨 Canvases</button>
-      <button id="side-mode-scribe" title="Browse Auto-Scribe Drafts &amp; Posts">✍️ Scribe</button>
-    </div>
-    <label class="auto-popup-row" title="Automatically pop up a Canvas window when AI creates or edits a Canvas">
-      <input type="checkbox" id="rt-auto-popup-chk"> Auto-Popup Canvases on AI Edit
-    </label>
-    <div class="tabs" id="chat-subtabs">
-      <button data-v="recent">Recent</button>
-      <button data-v="all">All</button>
-      <button data-v="topics" class="on">Topics</button>
-    </div>
-    <div id="canvas-filter-wrap" style="display:none;margin-bottom:8px;">
-      <input id="canvas-side-filter" placeholder="Filter canvases..." style="width:100%;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 8px;border-radius:6px;font-size:12px;">
-    </div>
-    <div id="topic-sort-bar" class="topic-sort-bar" style="display:none;">
-      <span class="dim" style="font-size:11px;">Sort:</span>
-      <div style="display:flex;gap:3px;">
-        <button class="sort-btn on" data-sort="recent" title="Topics with newest caught chats first">Recent</button>
-        <button class="sort-btn" data-sort="name" title="Alphabetical A-Z">Name</button>
-        <button class="sort-btn" data-sort="count" title="Topics with most chats first">Count</button>
+
+    <!-- 2. CANVASES & APPS (Merges /control-panel + /apps + /app/{id}) -->
+    <div class="shell-view" id="view-canvases">
+      <div class="sv-bar">
+        <strong>🎨 Canvases &amp; Hosted Apps</strong>
+        <input id="cv-shell-filter" placeholder="Filter canvases, HTML apps, MD, code..." style="flex:1 1 200px;min-width:140px;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;">
+        <div class="sv-tabs" id="cv-shell-types">
+          <button type="button" class="sv-tab active" data-cvtype="all">All</button>
+          <button type="button" class="sv-tab" data-cvtype="html">HTML</button>
+          <button type="button" class="sv-tab" data-cvtype="markdown">MD</button>
+          <button type="button" class="sv-tab" data-cvtype="code">Code</button>
+        </div>
+        <label class="rt-check" title="Switch inline viewer when AI creates or edits a Canvas" style="font-size:11.5px;color:#cbd5e1;">
+          <input type="checkbox" id="cv-shell-autofollow" checked> Auto-Follow
+        </label>
+        <label class="rt-check" title="Open floating native popup window when AI edits a Canvas" style="font-size:11.5px;color:#93c5fd;">
+          <input type="checkbox" id="cv-shell-autopopup"> Auto-Popout
+        </label>
+        <button type="button" class="rt-btn green" id="cv-shell-new-btn">+ New App / Canvas</button>
+        <button type="button" class="rt-btn blue" id="cv-shell-popout-btn" disabled>Pop Out ↗</button>
+        <button type="button" class="rt-btn" id="cv-shell-refresh-btn">↻</button>
+      </div>
+      <div class="cv-create-bar" id="cv-shell-create-bar">
+        <div class="pm-field" style="flex:2;min-width:180px;">
+          <label>Title (e.g. Budget.html or Notes.md)</label>
+          <input id="cv-new-title" placeholder="My Tool.html">
+        </div>
+        <div class="pm-field" style="min-width:130px;">
+          <label>Type</label>
+          <select id="cv-new-type">
+            <option value="">Auto-detect</option>
+            <option value="html">HTML Web App</option>
+            <option value="markdown">Markdown Doc</option>
+            <option value="code">Code</option>
+            <option value="text">Plain Text</option>
+          </select>
+        </div>
+        <div class="pm-field" style="flex:3;min-width:220px;">
+          <label>Content</label>
+          <input id="cv-new-content" placeholder="Paste HTML, Markdown, or code...">
+        </div>
+        <button type="button" class="pm-btn primary" id="cv-new-save-btn">Save &amp; Open</button>
+        <button type="button" class="pm-btn" id="cv-new-cancel-btn">Cancel</button>
+      </div>
+      <div class="cv-split">
+        <div class="cv-side">
+          <div class="cv-list" id="cv-shell-list"><p class="dim" style="padding:8px;font-size:12px;">Loading canvases...</p></div>
+          <div class="cv-act-box">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:4px;">Live MCP Canvas Activity</div>
+            <div id="cv-shell-activity">Waiting for MCP save/patch...</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;min-height:0;min-width:0;position:relative;background:#090d16;">
+          <div id="cv-shell-empty" style="padding:32px;color:#94a3b8;font-size:13px;">
+            <strong style="color:#f1f5f9;font-size:15px;">Pick a Canvas or HTML App on the left</strong>
+            <p style="margin-top:6px;">Every Canvas, Live HTML App, Markdown spec, and MCP-saved document renders directly inside this window with live auto-reload.</p>
+          </div>
+          <iframe id="cv-shell-frame" class="sv-iframe" style="display:none;"></iframe>
+        </div>
       </div>
     </div>
-    <div id="list"></div>
-  </aside>
-  <section id="main"><p class="dim">Pick a chat, or search.</p></section>
-  <aside id="related"><h3>Related</h3><div id="rel"></div></aside>
-</main>
-<footer>
-  <span id="count" class="dim">0 chats selected</span>
-  <input id="pq" placeholder="Optional: focus the pack on a question (picks the best excerpts)">
-  <button id="pack">Copy context pack</button>
-  <button id="pack-file" title="Generate and download a Markdown context pack file (.md)">📄 Pack as File (.md)</button>
-  <button id="export-selected" style="display:none;background:#2563eb;color:#fff;" title="Export checked chats as a ZIP archive">📦 Export Selected (<span id="sel-count">0</span>)</button>
-  <button id="clear">Clear</button>
-</footer>
+
+    <!-- 3. PROJECTS & TRIAGE (Kanban Board + Open Loops + Orphan Canvases) -->
+    <div class="shell-view" id="view-projects">
+      <div class="sv-bar">
+        <strong>📋 Projects &amp; Triage</strong>
+        <div class="sv-tabs" id="proj-subtabs">
+          <button type="button" class="sv-tab active" data-sub="board">Kanban Board</button>
+          <button type="button" class="sv-tab" data-sub="loops">Open Loops Queue</button>
+          <button type="button" class="sv-tab" data-sub="orphans">Orphan Canvases</button>
+        </div>
+        <button type="button" class="rt-btn" id="proj-triage-refresh" style="margin-left:auto;">↻ Refresh Triage</button>
+      </div>
+      <div class="sv-pane active" id="proj-pane-board" style="overflow:hidden;">
+        <div id="proj-board-mount" style="flex:1;min-height:0;display:flex;"></div>
+      </div>
+      <div class="sv-pane" id="proj-pane-loops">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line);background:#0f1523;">
+          <div id="triage-src-chips" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+          <input id="triage-filter" placeholder="Filter open loops..." style="margin-left:auto;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;width:220px;">
+        </div>
+        <div class="triage-list" id="triage-loops-list"><p class="dim">Loading open loops...</p></div>
+      </div>
+      <div class="sv-pane" id="proj-pane-orphans">
+        <div class="triage-list" id="triage-orphans-list"><p class="dim">Loading orphan canvases...</p></div>
+      </div>
+    </div>
+
+    <!-- 4. ANALYTICS (Seismograph + Rescued VFT Timeline + Doctor + Multi-AI Compare) -->
+    <div class="shell-view" id="view-analytics">
+      <div class="sv-bar">
+        <strong>📊 Analytics &amp; Diagnostics</strong>
+        <div class="sv-tabs" id="an-subtabs">
+          <button type="button" class="sv-tab active" data-sub="seismo">Seismograph</button>
+          <button type="button" class="sv-tab" data-sub="timeline">VFT Timeline</button>
+          <button type="button" class="sv-tab" data-sub="doctor">Doctor &amp; Health</button>
+          <button type="button" class="sv-tab" data-sub="council">Multi-AI Compare</button>
+        </div>
+      </div>
+      <div class="sv-pane active" id="an-pane-seismo" style="overflow:hidden;">
+        <iframe id="an-seismo-frame" class="sv-iframe" data-src="/api/seismograph/html?days=90"></iframe>
+      </div>
+      <div class="sv-pane" id="an-pane-timeline" style="overflow:hidden;">
+        <iframe id="an-timeline-frame" class="sv-iframe" data-src="/timeline"></iframe>
+      </div>
+      <div class="sv-pane" id="an-pane-doctor">
+        <div style="display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);">
+          <strong style="color:#f1f5f9;">System Health &amp; Archive Doctor</strong>
+          <span class="rt-pill" id="an-doc-badge">Pending</span>
+          <button type="button" class="rt-btn blue" id="an-doc-refresh">Run Check</button>
+          <button type="button" class="rt-btn green" id="an-doc-fix">Run Auto-Fix</button>
+        </div>
+        <div id="an-doc-body" style="padding:16px;"><p class="dim">Click Run Check or open this tab to inspect database, FTS5, embeddings, and extension health.</p></div>
+      </div>
+      <div class="sv-pane" id="an-pane-council">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line);">
+          <input id="an-council-q" placeholder="Optional topic or proposal to check across past AI threads..." style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:6px 10px;border-radius:6px;font-size:12px;">
+          <button type="button" class="rt-btn blue" id="an-council-run">Compare Multi-AI Threads</button>
+        </div>
+        <div id="an-council-body" style="padding:16px;"><p class="dim">Compare parallel Gemini, Claude, and ChatGPT discussions on the same topic.</p></div>
+      </div>
+    </div>
+
+    <!-- 5. SCRIBE (Auto-Scribe Drafts + Quick Capture Bar) -->
+    <div class="shell-view" id="view-scribe">
+      <div class="sv-bar">
+        <strong>✍️ Auto-Scribe</strong>
+        <label class="rt-check" style="font-size:12px;color:#cbd5e1;">
+          <input type="checkbox" id="sc-shell-enabled"> Capture Enabled
+        </label>
+        <select id="sc-shell-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:4px 8px;border-radius:6px;font-size:12px;">
+          <option value="all">Drafts + Posted</option>
+          <option value="posted_only">Posted Only</option>
+        </select>
+        <input id="sc-shell-filter" placeholder="Filter entries by title, site, or text..." style="flex:1;min-width:180px;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;">
+        <button type="button" class="rt-btn" id="sc-shell-refresh">↻ Refresh</button>
+      </div>
+      <div class="scribe-split">
+        <div class="scribe-side">
+          <div class="scribe-list" id="sc-shell-list"><p class="dim" style="font-size:12px;padding:8px;">Loading Auto-Scribe entries...</p></div>
+        </div>
+        <div class="scribe-reader" id="sc-shell-reader">
+          <p class="dim">Pick an Auto-Scribe draft or post on the left.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6. SYSTEM & MEDIA (Overview + Media Manager + Setup + Skills + Exports/Prompts) -->
+    <div class="shell-view" id="view-system">
+      <div class="sv-bar">
+        <strong>⚙️ System, Media &amp; Setup</strong>
+        <div class="sv-tabs" id="sys-subtabs">
+          <button type="button" class="sv-tab active" data-sub="overview">Overview</button>
+          <button type="button" class="sv-tab" data-sub="media">Media &amp; Storage</button>
+          <button type="button" class="sv-tab" data-sub="setup">Setup &amp; Sync</button>
+          <button type="button" class="sv-tab" data-sub="skills">Skills Library</button>
+          <button type="button" class="sv-tab" data-sub="exports">Exports &amp; Prompts</button>
+        </div>
+      </div>
+      <div class="sv-pane active" id="sys-pane-overview">
+        <div class="sv-grid" id="sys-overview-grid">
+          <div class="sv-card">
+            <div class="sv-card-title">Server &amp; Tunnel</div>
+            <div class="sv-stat-val" id="sys-ov-port">:8767</div>
+            <div class="sv-card-desc" id="sys-ov-tunnel">Checking status...</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="rt-btn green" onclick="document.getElementById('rt-start-btn')?.click()">Start</button>
+              <button type="button" class="rt-btn blue" onclick="document.getElementById('rt-restart-btn')?.click()">Restart</button>
+              <button type="button" class="rt-btn red" onclick="document.getElementById('rt-stop-btn')?.click()">Stop</button>
+              <button type="button" class="rt-btn" onclick="document.getElementById('rt-console-btn')?.click()">Console</button>
+            </div>
+          </div>
+          <div class="sv-card">
+            <div class="sv-card-title">Archive Size</div>
+            <div class="sv-stat-val" id="sys-ov-disk">--</div>
+            <div class="sv-card-desc" id="sys-ov-counts">--</div>
+            <button type="button" class="rt-btn amber" id="sys-jump-media">Open Full Media &amp; Converter</button>
+          </div>
+          <div class="sv-card" style="grid-column:span 2;min-width:260px;">
+            <div class="sv-card-title">Image Harvesting Quick Controls</div>
+            <div class="sv-card-desc">Live chat sync and backfill both save visible images when enabled. Reload the Chrome extension once after updating extension code.</div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:12px;">
+              <label class="rt-check"><input type="checkbox" id="sys-img-user"> User-Uploaded Images</label>
+              <label class="rt-check"><input type="checkbox" id="sys-img-ai"> AI-Generated Images</label>
+              <label style="color:#94a3b8;">Format:
+                <select id="sys-img-fmt" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:3px 7px;border-radius:5px;">
+                  <option value="original">Original (PNG/JPG/WebP)</option>
+                  <option value="webp">Compress to WebP</option>
+                </select>
+              </label>
+              <button type="button" class="rt-btn blue" id="sys-img-save">Save Media Settings</button>
+              <span id="sys-img-status" class="dim" style="font-size:11px;"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="sv-pane" id="sys-pane-media" style="overflow:hidden;">
+        <iframe id="sys-media-frame" class="sv-iframe" data-src="/media"></iframe>
+      </div>
+      <div class="sv-pane" id="sys-pane-setup" style="overflow:hidden;">
+        <div class="sys-setup-wrap" id="sys-setup-mount"></div>
+      </div>
+      <div class="sv-pane" id="sys-pane-skills">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);">
+          <strong style="color:#f1f5f9;">🧰 Cross-AI Skills Library</strong>
+          <input id="sys-skills-filter" placeholder="Filter skills..." style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;width:240px;">
+        </div>
+        <div id="sys-skills-list" style="display:flex;flex-direction:column;gap:8px;padding:14px 16px;"><p class="dim">Loading skills...</p></div>
+      </div>
+      <div class="sv-pane" id="sys-pane-exports">
+        <div class="sv-grid" style="padding-bottom:6px;">
+          <div class="sv-card">
+            <div class="sv-card-title">Full Chat Archives</div>
+            <div class="sv-card-desc">Download all recorded chats as ZIP or JSON bundles.</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="rt-btn" data-exp-click="zip-topic">ZIP (By Topic)</button>
+              <button type="button" class="rt-btn" data-exp-click="zip-flat">ZIP (Flat)</button>
+              <button type="button" class="rt-btn" data-exp-click="json">JSON Bundle</button>
+            </div>
+          </div>
+          <div class="sv-card">
+            <div class="sv-card-title">NotebookLM &amp; Cloud Sync</div>
+            <div class="sv-card-desc">Export source packs or sync canvases to Drive / Git.</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="rt-btn" id="sys-exp-nlm">NotebookLM ZIP</button>
+              <button type="button" class="rt-btn" id="sys-exp-gdrive">Sync Google Drive</button>
+              <button type="button" class="rt-btn" id="sys-exp-git">Push to Git</button>
+            </div>
+          </div>
+        </div>
+        <div id="sys-prompts-mount" style="padding:0 16px 16px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="img-lightbox" role="dialog" aria-modal="true" aria-label="Image Preview">
+  <img id="img-lb-el" src="" alt="">
+  <div id="img-lb-meta" style="color:#e2e8f0;font-size:12px;text-align:center;"></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a class="rt-btn" id="img-lb-orig" href="#">Original</a>
+    <a class="rt-btn" id="img-lb-png" href="#">PNG</a>
+    <a class="rt-btn" id="img-lb-jpg" href="#">JPG</a>
+    <a class="rt-btn" id="img-lb-webp" href="#">WebP</a>
+    <button type="button" class="rt-btn blue" id="img-lb-close">Close (Esc)</button>
+  </div>
+</div>
 <script>
 const $ = s => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -403,6 +732,9 @@ async function copyToClipboard(text) {
 async function api(path, opts = {}) {
   const { timeoutMs = 30000, signal: extSignal, ...fetchOpts } = opts || {};
   const headers = new Headers(fetchOpts.headers || {});
+  if (typeof FormData !== 'undefined' && fetchOpts.body instanceof FormData) {
+    headers.delete('Content-Type');
+  }
   const tok = getAuthToken();
   if (tok && !headers.has('Authorization')) {
     headers.set('Authorization', 'Bearer ' + tok);
@@ -1536,6 +1868,39 @@ async function renderChat(c, signal) {
     renderPagerButtons();
     void firstMsgAnchor;
   };
+
+  // Render Saved Images harvested for this chat (inline gallery + lightbox)
+  if (Array.isArray(c.media) && c.media.length > 0) {
+    const imgBox = el('div', 'chat-media-box');
+    const imgHdr = el('div');
+    imgHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;';
+    const imgTitle = el('h4', null, `🖼️ Saved Images (${c.media.length})`);
+    imgTitle.style.cssText = 'margin:0;color:#7dd3fc;font-size:13px;';
+    imgHdr.append(imgTitle);
+    const grid = el('div', 'chat-media-grid');
+    c.media.forEach(item => {
+      const card = el('div', 'chat-media-card');
+      const im = el('img', 'chat-media-thumb');
+      im.src = item.url;
+      im.loading = 'lazy';
+      im.alt = item.alt_text || item.id;
+      im.onclick = () => { if (typeof window.__ccOpenLightbox === 'function') window.__ccOpenLightbox(item, c.title || id); };
+      const metaRow = el('div', 'chat-media-meta');
+      const dims = (item.width && item.height) ? `${item.width}x${item.height}` : (item.ext || '').replace('.', '').toUpperCase();
+      metaRow.append(el('span', null, `${(item.role || 'ai').toUpperCase()} · ${item.size_human || ''}`), el('span', null, dims));
+      const dlRow = el('div', 'chat-media-dl');
+      [['Orig', '?download=1'], ['PNG', '?fmt=png&download=1'], ['JPG', '?fmt=jpg&download=1'], ['WebP', '?fmt=webp&download=1']].forEach(([lbl, qs]) => {
+        const a = el('a', 'rt-btn', lbl);
+        a.style.cssText = 'font-size:10px;padding:1px 6px;';
+        a.href = item.url + qs;
+        dlRow.append(a);
+      });
+      card.append(im, metaRow, dlRow);
+      grid.append(card);
+    });
+    imgBox.append(imgHdr, grid);
+    m.append(imgBox);
+  }
 
   // Render Served Files / ZIPs if present
   if (Array.isArray(c.served_files) && c.served_files.length > 0) {
@@ -2797,7 +3162,7 @@ if (expAllBtn && expAllMenu) {
           if (st) st.textContent = data.hydrated ? `✓ Hydrated ${data.hydrated} Drive canvas(es)` : '✓ Drive stub check complete';
           const msg = [data.message || 'Done.', data.hint || ''].filter(Boolean).join('\n\n');
           alert(msg);
-          if (data.hydrated && typeof loadAll === 'function') loadAll();
+          if (data.hydrated && typeof load === 'function') load();
         } catch (err) {
           if (st) st.textContent = '✗ ' + err.message;
           alert('Drive stub hydration failed: ' + err.message);
@@ -2911,7 +3276,7 @@ load().then(() => {
 <div id="setup-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:9999;align-items:center;justify-content:center;padding:16px;color-scheme:dark;">
   <div style="display:flex;flex-direction:column;background:#161b26;border:1px solid #2d3748;border-radius:10px;padding:0;width:580px;max-width:95vw;max-height:86vh;overflow:hidden;color:#e2e8f0;font-size:13px;box-shadow:0 12px 32px rgba(0,0,0,0.55);box-sizing:border-box;">
     <div style="flex-shrink:0;display:flex;justify-content:space-between;align-items:center;background:#161b26;padding:14px 20px 12px;border-bottom:1px solid #263042;z-index:2;">
-      <strong id="setup-modal-title" style="font-size:15px;">Chat Context v2.11.6 — Setup &amp; Tools</strong>
+      <strong id="setup-modal-title" style="font-size:15px;">Chat Context v2.11.7 — Setup &amp; Tools</strong>
       <button id="setup-close" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;">✕</button>
     </div>
     <div class="setup-modal-body" style="flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 20px 18px;display:flex;flex-direction:column;gap:12px;color-scheme:dark;">
@@ -3141,7 +3506,7 @@ load().then(() => {
             <span style="color:#cbd5e1;">Capture Mode</span>
             <select id="setup-scribe-mode" style="background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:4px 8px;border-radius:5px;font-size:12px;">
               <option value="all">All drafts &amp; posts</option>
-              <option value="posted">Posted only</option>
+              <option value="posted_only">Posted only</option>
             </select>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -4427,7 +4792,7 @@ load().then(() => {
       try {
         const ws = (typeof wsSel !== 'undefined' && wsSel?.value) ? wsSel.value : 'default';
         const r = await post('/api/import/archive', { path: p, workspace: ws, semantic_split: true }, { timeoutMs: 300000 });
-        renderExportIngestResult(r);
+        renderExportIngestResult(r && typeof r.json === 'function' ? await r.json() : r);
       } catch (e) {
         if (expOut) { expOut.style.color = '#fca5a5'; expOut.textContent = 'Error: ' + e.message; }
       } finally {
@@ -4442,7 +4807,7 @@ load().then(() => {
     if (expOut) { expOut.style.color = '#93c5fd'; expOut.textContent = `Uploading & ingesting ${fileList.length} file(s)...`; }
     try {
       const ws = (typeof wsSel !== 'undefined' && wsSel?.value) ? wsSel.value : 'default';
-      const resp = await fetch(`/api/import/upload?workspace=${encodeURIComponent(ws)}`, { method: 'POST', body: fd });
+      const resp = await api(`/api/import/upload?workspace=${encodeURIComponent(ws)}`, { method: 'POST', body: fd, timeoutMs: 300000 });
       const d = await resp.json();
       renderExportIngestResult(d);
     } catch (e) {
@@ -5210,7 +5575,7 @@ if (_skillsBtn) {
   let _sideCanvases = [];
 
   async function cpAction(action, extra = {}) {
-    const r = await fetch('/api/control-panel/action', {
+    const r = await api('/api/control-panel/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, ...extra }),
@@ -5219,8 +5584,9 @@ if (_skillsBtn) {
   }
 
   async function refreshRuntimeBar() {
+    if (document.hidden) return;
     try {
-      const r = await fetch('/api/control-panel/status', { cache: 'no-store' });
+      const r = await api('/api/control-panel/status', { cache: 'no-store', timeoutMs: 8000 });
       if (!r.ok) return;
       const st = await r.json();
       const counts = st.counts || {};
@@ -5498,7 +5864,7 @@ if (_skillsBtn) {
       row.onclick = async () => {
         const fallbackUrl = '/app/' + encodeURIComponent(c.id);
         try {
-          const res = await fetch('/api/app/' + encodeURIComponent(c.id) + '/open-popup', {
+          const res = await api('/api/app/' + encodeURIComponent(c.id) + '/open-popup', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: '{}'
@@ -5529,7 +5895,7 @@ if (_skillsBtn) {
       const box = document.getElementById('list');
       if (box) box.innerHTML = '<p class="dim" style="font-size:12px;">Loading canvases...</p>';
       try {
-        const res = await fetch('/api/canvases/recent?limit=150', { cache: 'no-store' });
+        const res = await api('/api/canvases/recent?limit=150', { cache: 'no-store' });
         const j = await res.json();
         _sideCanvases = j.canvases || j.items || (Array.isArray(j) ? j : []);
         renderSideCanvases();
@@ -5541,7 +5907,7 @@ if (_skillsBtn) {
       const box = document.getElementById('list');
       if (box) box.innerHTML = '<p class="dim" style="font-size:12px;">Loading Auto-Scribe entries...</p>';
       try {
-        const res = await fetch('/api/scribe/entries?limit=250', { cache: 'no-store' });
+        const res = await api('/api/scribe/entries?limit=250', { cache: 'no-store' });
         const j = await res.json();
         _sideScribe = j.entries || [];
         renderSideScribe();
@@ -5568,6 +5934,688 @@ if (_skillsBtn) {
   refreshRuntimeBar();
   loadDevSettingsUI();
   setInterval(refreshRuntimeBar, 5000);
+})();
+</script>
+
+<script>
+(function () {
+  // ── Unified Single-Window Shell Controller ──
+  const railBtns = document.querySelectorAll('#app-rail .rail-btn[data-nav]');
+  const views = {
+    chats: document.getElementById('view-chats'),
+    canvases: document.getElementById('view-canvases'),
+    projects: document.getElementById('view-projects'),
+    analytics: document.getElementById('view-analytics'),
+    scribe: document.getElementById('view-scribe'),
+    system: document.getElementById('view-system'),
+  };
+  let activeNav = 'chats';
+  let cvItems = [];
+  let cvTypeFilter = 'all';
+  let activeCvId = '';
+  let radarData = null;
+  let radarSrcFilter = 'all';
+  let scribeShellItems = [];
+  let allSkillsCache = [];
+  let pmDocked = false;
+  let setupDocked = false;
+  let promptsDocked = false;
+
+  const escH = s => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+
+  function setSubTab(groupSel, panePrefix, sub) {
+    document.querySelectorAll(`${groupSel} .sv-tab`).forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
+    document.querySelectorAll(`[id^="${panePrefix}-"]`).forEach(p => p.classList.toggle('active', p.id === `${panePrefix}-${sub}`));
+  }
+
+  function ensureLazyIframe(id) {
+    const fr = document.getElementById(id);
+    if (fr && !fr.getAttribute('src') && fr.dataset.src) {
+      fr.setAttribute('src', fr.dataset.src);
+    }
+  }
+
+  function dockPmBoard() {
+    if (pmDocked) return;
+    const pm = document.getElementById('pm-board-modal');
+    const mount = document.getElementById('proj-board-mount');
+    if (pm && mount) {
+      pm.classList.add('docked-inline', 'open');
+      mount.appendChild(pm);
+      pmDocked = true;
+    }
+  }
+
+  function dockSetupModal() {
+    if (setupDocked) return;
+    const sm = document.getElementById('setup-modal');
+    const mount = document.getElementById('sys-setup-mount');
+    if (sm && mount) {
+      sm.classList.add('docked-inline');
+      sm.style.display = 'flex';
+      mount.appendChild(sm);
+      setupDocked = true;
+    }
+  }
+
+  function dockPromptsModal() {
+    if (promptsDocked) return;
+    const pe = document.getElementById('prompt-export-modal');
+    const mount = document.getElementById('sys-prompts-mount');
+    if (pe && mount) {
+      pe.classList.add('docked-inline', 'open');
+      mount.appendChild(pe);
+      promptsDocked = true;
+    }
+  }
+
+  function switchAppView(nav, sub = '') {
+    activeNav = views[nav] ? nav : 'chats';
+    railBtns.forEach(b => b.classList.toggle('active', b.dataset.nav === activeNav));
+    Object.entries(views).forEach(([k, v]) => {
+      if (v) v.classList.toggle('active', k === activeNav);
+    });
+    if (activeNav === 'canvases') {
+      loadShellCanvases();
+      syncCanvasAutoPopoutToggle();
+    } else if (activeNav === 'projects') {
+      const targetSub = sub || 'board';
+      setSubTab('#proj-subtabs', 'proj-pane', targetSub);
+      if (targetSub === 'board') {
+        dockPmBoard();
+        document.getElementById('pm-btn-refresh')?.click();
+      } else {
+        loadTriage();
+      }
+    } else if (activeNav === 'analytics') {
+      const targetSub = sub || 'seismo';
+      setSubTab('#an-subtabs', 'an-pane', targetSub);
+      if (targetSub === 'seismo') ensureLazyIframe('an-seismo-frame');
+      else if (targetSub === 'timeline') ensureLazyIframe('an-timeline-frame');
+      else if (targetSub === 'doctor') runShellDoctor(false);
+      else if (targetSub === 'council') runShellCouncil();
+    } else if (activeNav === 'scribe') {
+      loadShellScribe();
+    } else if (activeNav === 'system') {
+      const targetSub = sub || 'overview';
+      setSubTab('#sys-subtabs', 'sys-pane', targetSub);
+      if (targetSub === 'overview') loadSystemOverview();
+      else if (targetSub === 'media') ensureLazyIframe('sys-media-frame');
+      else if (targetSub === 'setup') {
+        dockSetupModal();
+        document.getElementById('btn-setup-drawer')?.click();
+      } else if (targetSub === 'skills') {
+        loadShellSkills();
+      } else if (targetSub === 'exports') {
+        dockPromptsModal();
+      }
+    }
+  }
+
+  window.__ccSwitchAppView = switchAppView;
+  window.__ccOpenChatFromIframe = (cid) => {
+    switchAppView('chats');
+    if (cid && typeof openChat === 'function') openChat(cid);
+  };
+  window.__ccOpenCanvasFromIframe = (cid) => {
+    switchAppView('canvases');
+    if (cid) openShellCanvas(cid);
+  };
+
+  railBtns.forEach(b => {
+    b.addEventListener('click', () => switchAppView(b.dataset.nav));
+  });
+  document.getElementById('rt-media-btn')?.addEventListener('click', () => switchAppView('system', 'media'));
+  document.getElementById('sys-jump-media')?.addEventListener('click', () => switchAppView('system', 'media'));
+
+  document.querySelectorAll('#proj-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('projects', b.dataset.sub)));
+  document.querySelectorAll('#an-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('analytics', b.dataset.sub)));
+  document.querySelectorAll('#sys-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('system', b.dataset.sub)));
+
+  // Route Export My Prompts menu item cleanly to System -> Exports & Prompts
+  document.getElementById('btn-export-my-prompts')?.addEventListener('click', () => {
+    setTimeout(() => {
+      switchAppView('system', 'exports');
+      document.getElementById('pe-in-query')?.focus();
+    }, 0);
+  });
+
+  // ── Lightbox ──
+  const lb = document.getElementById('img-lightbox');
+  const lbClose = () => lb?.classList.remove('open');
+  window.__ccOpenLightbox = (item, chatLabel = '') => {
+    if (!lb || !item) return;
+    document.getElementById('img-lb-el').src = item.url;
+    const dims = (item.width && item.height) ? ` · ${item.width}x${item.height}` : '';
+    document.getElementById('img-lb-meta').textContent =
+      `${item.alt_text || item.id} (${(item.role || 'ai').toUpperCase()} · ${item.size_human || ''}${dims})${chatLabel ? ' · ' + chatLabel : ''}`;
+    document.getElementById('img-lb-orig').href = item.url + '?download=1';
+    document.getElementById('img-lb-png').href = item.url + '?fmt=png&download=1';
+    document.getElementById('img-lb-jpg').href = item.url + '?fmt=jpg&download=1';
+    document.getElementById('img-lb-webp').href = item.url + '?fmt=webp&download=1';
+    lb.classList.add('open');
+  };
+  document.getElementById('img-lb-close')?.addEventListener('click', lbClose);
+  lb?.addEventListener('click', (e) => { if (e.target === lb) lbClose(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && lb?.classList.contains('open')) lbClose(); });
+
+  // ── Resume Active Browser Tab Brief (inside Chats #main) ──
+  document.getElementById('btn-resume-tab')?.addEventListener('click', async () => {
+    const m = document.getElementById('main');
+    if (!m) return;
+    m.innerHTML = '<p class="dim">Checking active AI browser tab...</p>';
+    try {
+      const tabRes = await (await api('/api/active-tab')).json();
+      const ref = tabRes.url || tabRes.chat_id || '';
+      if (!ref) {
+        m.innerHTML = '<p class="dim">No active AI browser tab reported yet. Open Gemini, Claude, or ChatGPT with the extension running.</p>';
+        return;
+      }
+      const d = await (await api('/api/continue?chat_name=' + encodeURIComponent(ref))).json();
+      const brief = d.baton_prompt || d.handoff_prompt || d.continuation_prompt || '';
+      const ch = d.chat || {};
+      m.replaceChildren();
+      const wrap = document.createElement('div');
+      wrap.className = 'brief-card';
+      const hdr = document.createElement('div');
+      hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;';
+      const title = document.createElement('strong');
+      title.textContent = `⚡ Active Tab: ${ch.title || ref}`;
+      const btns = document.createElement('div');
+      btns.style.cssText = 'display:flex;gap:6px;';
+      if (ch.id) {
+        const openBtn = document.createElement('button');
+        openBtn.className = 'rt-btn blue';
+        openBtn.textContent = 'Open Full Chat';
+        openBtn.onclick = () => openChat(ch.id);
+        btns.append(openBtn);
+      }
+      if (brief) {
+        const cpBtn = document.createElement('button');
+        cpBtn.className = 'rt-btn green';
+        cpBtn.textContent = 'Copy Baton Prompt';
+        cpBtn.onclick = async () => {
+          await copyToClipboard(brief);
+          cpBtn.textContent = '✓ Copied!';
+          setTimeout(() => { cpBtn.textContent = 'Copy Baton Prompt'; }, 1500);
+        };
+        btns.append(cpBtn);
+      }
+      hdr.append(title, btns);
+      const goal = document.createElement('div');
+      goal.style.cssText = 'font-size:12.5px;color:#cbd5e1;margin-bottom:8px;';
+      goal.textContent = d.original_goal ? `Goal: ${d.original_goal}` : (d.summary || '');
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'white-space:pre-wrap;font-size:11.5px;color:#e2e8f0;background:#0b0f17;border:1px solid #243047;border-radius:7px;padding:10px;max-height:55vh;overflow:auto;';
+      pre.textContent = brief || JSON.stringify(d, null, 2).slice(0, 4000);
+      wrap.append(hdr, goal, pre);
+      m.append(wrap);
+    } catch (err) {
+      m.innerHTML = `<p class="dim">Failed to load active tab brief: ${escH(err?.message || err)}</p>`;
+    }
+  });
+
+  // ── 2. Canvases & Hosted Apps View ──
+  function renderShellCanvases() {
+    const listEl = document.getElementById('cv-shell-list');
+    if (!listEl) return;
+    const q = (document.getElementById('cv-shell-filter')?.value || '').trim().toLowerCase();
+    const filtered = cvItems.filter(it => {
+      if (cvTypeFilter !== 'all' && it.type !== cvTypeFilter) return false;
+      if (!q) return true;
+      return [it.title, it.id, it.type].some(v => String(v || '').toLowerCase().includes(q));
+    });
+    if (!filtered.length) {
+      listEl.innerHTML = '<p class="dim" style="padding:8px;font-size:12px;">No canvases match.</p>';
+      return;
+    }
+    listEl.innerHTML = filtered.map(it => `
+      <button type="button" class="cv-row ${it.id === activeCvId ? 'active' : ''}" data-cid="${escH(it.id)}">
+        <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escH(it.title || it.id)}</span>
+        <span style="font-size:10px;color:#7dd3fc;">${escH((it.type || 'doc').toUpperCase())} · ${it.line_count || 0}L · #${escH(String(it.content_hash || '').slice(0, 7))}</span>
+      </button>
+    `).join('');
+    listEl.querySelectorAll('.cv-row').forEach(btn => {
+      btn.addEventListener('click', () => openShellCanvas(btn.dataset.cid));
+    });
+  }
+
+  function openShellCanvas(cid) {
+    activeCvId = cid;
+    const fr = document.getElementById('cv-shell-frame');
+    const emp = document.getElementById('cv-shell-empty');
+    const popBtn = document.getElementById('cv-shell-popout-btn');
+    if (emp) emp.style.display = 'none';
+    if (fr) {
+      fr.style.display = 'block';
+      fr.src = '/app/' + encodeURIComponent(cid);
+    }
+    if (popBtn) popBtn.disabled = false;
+    renderShellCanvases();
+  }
+
+  let _lastSeenActSeq = 0;
+  async function loadShellCanvases() {
+    try {
+      const [appsR, stR] = await Promise.all([
+        api('/api/apps?limit=200').then(r => r.json()),
+        api('/api/control-panel/status').then(r => r.json()).catch(() => ({})),
+      ]);
+      cvItems = appsR.items || [];
+      renderShellCanvases();
+      const actEl = document.getElementById('cv-shell-activity');
+      const acts = stR.activity || [];
+      if (actEl) {
+        actEl.innerHTML = acts.length
+          ? acts.slice(0, 8).map(a => `<div class="cv-act-row"><strong style="color:#7dd3fc;">${escH(a.action || 'edit')}</strong> ${escH(a.title || a.canvas_id)}</div>`).join('')
+          : 'Waiting for MCP save/patch...';
+      }
+      const ev = stR.active_event;
+      const autoFollow = document.getElementById('cv-shell-autofollow')?.checked;
+      if (ev && ev.seq && ev.seq > _lastSeenActSeq) {
+        const hadPrev = _lastSeenActSeq > 0;
+        _lastSeenActSeq = ev.seq;
+        if (hadPrev && autoFollow && ev.canvas_id && activeNav === 'canvases') {
+          openShellCanvas(ev.canvas_id);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function syncCanvasAutoPopoutToggle() {
+    const mainChk = document.getElementById('rt-auto-popup-chk');
+    const cvChk = document.getElementById('cv-shell-autopopup');
+    if (mainChk && cvChk) cvChk.checked = !!mainChk.checked;
+  }
+  document.getElementById('cv-shell-autopopup')?.addEventListener('change', (e) => {
+    const mainChk = document.getElementById('rt-auto-popup-chk');
+    if (mainChk) {
+      mainChk.checked = e.target.checked;
+      mainChk.dispatchEvent(new Event('change'));
+    }
+  });
+  document.getElementById('cv-shell-filter')?.addEventListener('input', renderShellCanvases);
+  document.querySelectorAll('#cv-shell-types .sv-tab').forEach(b => {
+    b.addEventListener('click', () => {
+      cvTypeFilter = b.dataset.cvtype || 'all';
+      document.querySelectorAll('#cv-shell-types .sv-tab').forEach(x => x.classList.toggle('active', x === b));
+      renderShellCanvases();
+    });
+  });
+  document.getElementById('cv-shell-refresh-btn')?.addEventListener('click', loadShellCanvases);
+  document.getElementById('cv-shell-popout-btn')?.addEventListener('click', async () => {
+    if (!activeCvId) return;
+    try {
+      const r = await api('/api/app/' + encodeURIComponent(activeCvId) + '/open-popup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const j = await r.json();
+      if (!j.ok) window.open('/app/' + encodeURIComponent(activeCvId), '_blank');
+    } catch (_) {
+      window.open('/app/' + encodeURIComponent(activeCvId), '_blank');
+    }
+  });
+  document.getElementById('cv-shell-new-btn')?.addEventListener('click', () => {
+    document.getElementById('cv-shell-create-bar')?.classList.toggle('open');
+    document.getElementById('cv-new-title')?.focus();
+  });
+  document.getElementById('cv-new-cancel-btn')?.addEventListener('click', () => {
+    document.getElementById('cv-shell-create-bar')?.classList.remove('open');
+  });
+  document.getElementById('cv-new-save-btn')?.addEventListener('click', async () => {
+    const title = (document.getElementById('cv-new-title')?.value || '').trim();
+    const content = document.getElementById('cv-new-content')?.value || '';
+    const type = document.getElementById('cv-new-type')?.value || '';
+    if (!title || !content) return;
+    try {
+      const r = await api('/api/apps/save', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, content, artifact_type: type }),
+      });
+      const d = await r.json();
+      if (d.canvas_id) {
+        document.getElementById('cv-new-title').value = '';
+        document.getElementById('cv-new-content').value = '';
+        document.getElementById('cv-shell-create-bar')?.classList.remove('open');
+        await loadShellCanvases();
+        openShellCanvas(d.canvas_id);
+      }
+    } catch (_) {}
+  });
+  setInterval(() => { if (activeNav === 'canvases') loadShellCanvases(); }, 5000);
+
+  // ── 3. Projects Triage (Open Loops & Orphan Canvases) ──
+  function renderTriage() {
+    const loopsEl = document.getElementById('triage-loops-list');
+    const orphEl = document.getElementById('triage-orphans-list');
+    const chipsEl = document.getElementById('triage-src-chips');
+    const q = (document.getElementById('triage-filter')?.value || '').trim().toLowerCase();
+    const loops = (radarData?.open_loops || radarData?.loops || []);
+    const orphans = (radarData?.orphan_canvases || radarData?.orphans || []);
+
+    if (chipsEl) {
+      const counts = { all: loops.length };
+      loops.forEach(it => { const s = String(it.source || 'other').toLowerCase(); counts[s] = (counts[s] || 0) + 1; });
+      chipsEl.innerHTML = Object.entries(counts).map(([k, v]) =>
+        `<button type="button" class="sv-tab ${radarSrcFilter === k ? 'active' : ''}" data-src="${escH(k)}">${escH(k === 'all' ? 'All' : k)} (${v})</button>`
+      ).join('');
+      chipsEl.querySelectorAll('button').forEach(b => {
+        b.onclick = () => { radarSrcFilter = b.dataset.src || 'all'; renderTriage(); };
+      });
+    }
+
+    if (loopsEl) {
+      const filt = loops.filter(it => {
+        if (radarSrcFilter !== 'all' && String(it.source || '').toLowerCase() !== radarSrcFilter) return false;
+        if (!q) return true;
+        return [it.title, it.preview, it.last_turn, it.chat_id].some(v => String(v || '').toLowerCase().includes(q));
+      });
+      loopsEl.innerHTML = filt.length ? filt.map(it => {
+        const cid = it.chat_id || it.id || '';
+        const tkey = it.triage_key || it.item_key || cid;
+        return `<div class="triage-card">
+          <div class="triage-head">
+            <strong style="font-size:13px;color:#f8fafc;">${escH(it.title || cid)}</strong>
+            <span class="rt-pill">${escH((it.source || 'chat').toUpperCase())}</span>
+          </div>
+          <div style="font-size:12px;color:#94a3b8;">${escH((it.preview || it.summary || it.last_turn || '').slice(0, 220))}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${cid ? `<button type="button" class="rt-btn blue" data-open-chat="${escH(cid)}">Open in Chats</button>` : ''}
+            ${tkey ? `<button type="button" class="rt-btn green" data-triage-done="${escH(tkey)}">Done</button><button type="button" class="rt-btn" data-triage-snooze="${escH(tkey)}">Snooze 3d</button>` : ''}
+          </div>
+        </div>`;
+      }).join('') : '<p class="dim">No matching open loops.</p>';
+      loopsEl.querySelectorAll('[data-open-chat]').forEach(b => b.onclick = () => window.__ccOpenChatFromIframe(b.dataset.openChat));
+      loopsEl.querySelectorAll('[data-triage-done]').forEach(b => b.onclick = async () => {
+        await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: b.dataset.triageDone, state: 'done' }) });
+        loadTriage();
+      });
+      loopsEl.querySelectorAll('[data-triage-snooze]').forEach(b => b.onclick = async () => {
+        await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: b.dataset.triageSnooze, state: 'snooze', snooze_days: 3 }) });
+        loadTriage();
+      });
+    }
+
+    if (orphEl) {
+      orphEl.innerHTML = orphans.length ? orphans.map(o => {
+        const oid = o.id || o.canvas_id || '';
+        return `<div class="triage-card">
+          <div class="triage-head">
+            <strong style="font-size:13px;color:#f8fafc;">${escH(o.title || oid)}</strong>
+            <span class="rt-pill">${escH((o.type || 'canvas').toUpperCase())}</span>
+          </div>
+          <div style="font-size:12px;color:#94a3b8;">${escH((o.reason || o.preview || 'Missing parent chat link').slice(0, 180))}</div>
+          ${oid ? `<div><button type="button" class="rt-btn blue" data-open-cv="${escH(oid)}">Open in Canvases</button></div>` : ''}
+        </div>`;
+      }).join('') : '<p class="dim">No orphan canvases found.</p>';
+      orphEl.querySelectorAll('[data-open-cv]').forEach(b => b.onclick = () => window.__ccOpenCanvasFromIframe(b.dataset.openCv));
+    }
+  }
+
+  async function loadTriage() {
+    try {
+      const r = await api('/api/radar?limit=60');
+      radarData = await r.json();
+      renderTriage();
+    } catch (err) {
+      const loopsEl = document.getElementById('triage-loops-list');
+      if (loopsEl) loopsEl.innerHTML = `<p class="dim">Failed to load triage: ${escH(err?.message || err)}</p>`;
+    }
+  }
+  document.getElementById('proj-triage-refresh')?.addEventListener('click', loadTriage);
+  document.getElementById('triage-filter')?.addEventListener('input', renderTriage);
+
+  // ── 4. Analytics (Doctor & Multi-AI Compare) ──
+  async function runShellDoctor(fix = false) {
+    const body = document.getElementById('an-doc-body');
+    const badge = document.getElementById('an-doc-badge');
+    if (body) body.innerHTML = '<p class="dim">Running archive doctor...</p>';
+    try {
+      const d = await (await api(fix ? '/api/doctor?fix=true&dry_run=false' : '/api/doctor')).json();
+      if (badge) {
+        badge.textContent = (d.status || 'ok').toUpperCase();
+        badge.className = 'rt-pill ' + (d.status === 'ok' ? 'ok' : 'warn');
+      }
+      const checks = d.checks || d.items || [];
+      if (Array.isArray(checks) && checks.length) {
+        body.innerHTML = `<div class="sv-grid" style="padding:0;">${checks.map(c =>
+          `<div class="sv-card"><div class="sv-card-title">${escH(c.name || c.check || 'Check')}</div><div class="rt-pill ${c.ok || c.status === 'ok' ? 'ok' : 'warn'}">${escH(c.status || (c.ok ? 'ok' : 'warn'))}</div><div class="sv-card-desc">${escH(c.detail || c.message || '')}</div></div>`
+        ).join('')}</div>`;
+      } else {
+        body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2))}</pre>`;
+      }
+    } catch (err) {
+      if (body) body.innerHTML = `<p class="dim">Doctor error: ${escH(err?.message || err)}</p>`;
+    }
+  }
+  document.getElementById('an-doc-refresh')?.addEventListener('click', () => runShellDoctor(false));
+  document.getElementById('an-doc-fix')?.addEventListener('click', () => runShellDoctor(true));
+
+  async function runShellCouncil() {
+    const body = document.getElementById('an-council-body');
+    const q = (document.getElementById('an-council-q')?.value || '').trim();
+    if (body) body.innerHTML = '<p class="dim">Scanning parallel AI discussions...</p>';
+    try {
+      const d = await (await api('/api/council' + (q ? '?q=' + encodeURIComponent(q) : ''))).json();
+      const clusters = d.clusters || d.sessions || d.topics || [];
+      if (Array.isArray(clusters) && clusters.length) {
+        body.innerHTML = clusters.slice(0, 20).map(cl => {
+          const chats = cl.chats || [];
+          return `<div class="triage-card" style="margin-bottom:8px;">
+            <strong style="color:#f8fafc;">${escH(cl.topic || cl.label || 'Parallel Topic')}</strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${chats.map(ch => `<button type="button" class="rt-btn blue" data-ccid="${escH(ch.id || ch.chat_id || '')}">${escH((ch.source || 'ai').toUpperCase())}: ${escH((ch.title || ch.id || '').slice(0, 44))}</button>`).join('')}
+            </div>
+          </div>`;
+        }).join('');
+        body.querySelectorAll('[data-ccid]').forEach(b => b.onclick = () => { if (b.dataset.ccid) window.__ccOpenChatFromIframe(b.dataset.ccid); });
+      } else {
+        body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2).slice(0, 4000))}</pre>`;
+      }
+    } catch (err) {
+      if (body) body.innerHTML = `<p class="dim">Council error: ${escH(err?.message || err)}</p>`;
+    }
+  }
+  document.getElementById('an-council-run')?.addEventListener('click', runShellCouncil);
+
+  // ── 5. Scribe Workspace ──
+  function renderShellScribeList() {
+    const listEl = document.getElementById('sc-shell-list');
+    if (!listEl) return;
+    const q = (document.getElementById('sc-shell-filter')?.value || '').trim().toLowerCase();
+    const filt = scribeShellItems.filter(e => !q || [e.title, e.text, e.site, e.url].some(v => String(v || '').toLowerCase().includes(q)));
+    if (!filt.length) {
+      listEl.innerHTML = '<p class="dim" style="font-size:12px;padding:8px;">No Auto-Scribe entries found.</p>';
+      return;
+    }
+    listEl.innerHTML = filt.map((e, i) => `
+      <button type="button" class="cv-row" data-si="${i}">
+        <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escH(e.title || (e.text || '').slice(0, 46) || e.id)}</span>
+        <span style="font-size:10px;color:${e.status === 'posted' ? '#34d399' : '#c084fc'};">${escH((e.site || 'web').toUpperCase())} · ${escH((e.status || 'draft').toUpperCase())} · ${escH((e.updated || '').slice(0, 10))}</span>
+      </button>
+    `).join('');
+    listEl.querySelectorAll('[data-si]').forEach(b => {
+      b.onclick = () => {
+        const entry = filt[Number(b.dataset.si)];
+        const reader = document.getElementById('sc-shell-reader');
+        if (!entry || !reader) return;
+        reader.replaceChildren();
+        const h = document.createElement('h3');
+        h.textContent = entry.title || entry.url || entry.id;
+        const bar = document.createElement('div');
+        bar.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 12px;';
+        if (entry.url && /^https?:\/\//i.test(entry.url)) {
+          const a = document.createElement('a');
+          a.className = 'rt-btn blue';
+          a.href = entry.url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = 'Open Page ↗';
+          bar.append(a);
+        }
+        const cp = document.createElement('button');
+        cp.className = 'rt-btn';
+        cp.textContent = 'Copy Text';
+        cp.onclick = async () => { await copyToClipboard(entry.text || ''); cp.textContent = '✓ Copied'; setTimeout(() => { cp.textContent = 'Copy Text'; }, 1400); };
+        const del = document.createElement('button');
+        del.className = 'rt-btn red';
+        del.textContent = 'Delete';
+        del.onclick = async () => {
+          if (!confirm('Delete this Auto-Scribe entry?')) return;
+          await api('/api/scribe/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: entry.id }) });
+          loadShellScribe();
+          reader.innerHTML = '<p class="dim">Entry deleted.</p>';
+        };
+        bar.append(cp, del);
+        const body = document.createElement('div');
+        body.className = 'msg';
+        body.textContent = entry.text || '';
+        reader.append(h, bar, body);
+      };
+    });
+  }
+
+  async function loadShellScribe() {
+    try {
+      const [cfgR, entR] = await Promise.all([
+        api('/api/scribe/settings').then(r => r.json()).catch(() => ({})),
+        api('/api/scribe/entries?limit=250').then(r => r.json()).catch(() => ({ entries: [] })),
+      ]);
+      const s = cfgR.settings || cfgR || {};
+      const enEl = document.getElementById('sc-shell-enabled');
+      const mdEl = document.getElementById('sc-shell-mode');
+      if (enEl) enEl.checked = !!s.enabled;
+      if (mdEl && s.captureMode) mdEl.value = s.captureMode;
+      scribeShellItems = entR.entries || [];
+      renderShellScribeList();
+    } catch (_) {}
+  }
+  async function saveScribeQuick() {
+    const enabled = !!document.getElementById('sc-shell-enabled')?.checked;
+    const captureMode = document.getElementById('sc-shell-mode')?.value || 'all';
+    try {
+      await api('/api/scribe/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, captureMode }),
+      });
+    } catch (_) {}
+  }
+  document.getElementById('sc-shell-enabled')?.addEventListener('change', saveScribeQuick);
+  document.getElementById('sc-shell-mode')?.addEventListener('change', saveScribeQuick);
+  document.getElementById('sc-shell-filter')?.addEventListener('input', renderShellScribeList);
+  document.getElementById('sc-shell-refresh')?.addEventListener('click', loadShellScribe);
+
+  // ── 6. System Overview, Quick Image Settings, Skills & Exports ──
+  async function loadSystemOverview() {
+    try {
+      const [stR, cfgR] = await Promise.all([
+        api('/api/control-panel/status').then(r => r.json()).catch(() => ({})),
+        api('/api/storage/settings').then(r => r.json()).catch(() => ({})),
+      ]);
+      const c = stR.counts || {};
+      const s = stR.storage || {};
+      const portEl = document.getElementById('sys-ov-port');
+      const tunEl = document.getElementById('sys-ov-tunnel');
+      const dskEl = document.getElementById('sys-ov-disk');
+      const cntEl = document.getElementById('sys-ov-counts');
+      if (portEl) portEl.textContent = ':' + (stR.port || 8767);
+      if (tunEl) tunEl.textContent = stR.tunnel_detected ? `Tunnel live: ${stR.public_base_url}` : 'Local only (tunnel offline)';
+      if (dskEl) dskEl.textContent = s.total_human || '0 B';
+      if (cntEl) cntEl.textContent = `${c.chats || 0} chats · ${c.canvases || 0} canvases · ${s.media_files || 0} images (${s.media_human || '0 B'})`;
+      const cfg = cfgR.settings || {};
+      if (document.getElementById('sys-img-user')) document.getElementById('sys-img-user').checked = cfg.store_user_images !== false;
+      if (document.getElementById('sys-img-ai')) document.getElementById('sys-img-ai').checked = cfg.store_ai_images !== false;
+      if (document.getElementById('sys-img-fmt')) document.getElementById('sys-img-fmt').value = cfg.image_format_mode || 'original';
+    } catch (_) {}
+  }
+
+  document.getElementById('sys-img-save')?.addEventListener('click', async () => {
+    const msg = document.getElementById('sys-img-status');
+    try {
+      await api('/api/storage/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          store_user_images: !!document.getElementById('sys-img-user')?.checked,
+          store_ai_images: !!document.getElementById('sys-img-ai')?.checked,
+          image_format_mode: document.getElementById('sys-img-fmt')?.value || 'original',
+        }),
+      });
+      if (msg) { msg.textContent = '✓ Saved'; setTimeout(() => { msg.textContent = ''; }, 1800); }
+    } catch (err) {
+      if (msg) msg.textContent = 'Error saving';
+    }
+  });
+
+  function renderShellSkills() {
+    const listEl = document.getElementById('sys-skills-list');
+    if (!listEl) return;
+    const q = (document.getElementById('sys-skills-filter')?.value || '').trim().toLowerCase();
+    const items = allSkillsCache.filter(s => !q || String(s.name || '').toLowerCase().includes(q) || String(s.description || '').toLowerCase().includes(q));
+    if (!items.length) {
+      listEl.innerHTML = '<p class="dim">No skills found.</p>';
+      return;
+    }
+    listEl.replaceChildren();
+    items.forEach(s => {
+      const card = document.createElement('div');
+      card.className = 'sv-card';
+      const top = document.createElement('div');
+      top.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;';
+      const nm = document.createElement('strong');
+      nm.style.color = '#7dd3fc';
+      nm.textContent = s.name;
+      const btn = document.createElement('button');
+      btn.className = 'rt-btn blue';
+      btn.textContent = 'View / Copy SKILL.md';
+      const box = document.createElement('div');
+      box.style.display = 'none';
+      btn.onclick = async () => {
+        if (box.style.display === 'block') { box.style.display = 'none'; btn.textContent = 'View / Copy SKILL.md'; return; }
+        const detail = await (await api('/api/skills/' + encodeURIComponent(s.name))).json();
+        box.replaceChildren();
+        const cp = document.createElement('button');
+        cp.className = 'rt-btn green';
+        cp.style.marginBottom = '6px';
+        cp.textContent = 'Copy SKILL.md';
+        cp.onclick = async () => { await copyToClipboard(detail.content || ''); cp.textContent = '✓ Copied'; setTimeout(() => { cp.textContent = 'Copy SKILL.md'; }, 1400); };
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space:pre-wrap;font-size:11px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:300px;overflow:auto;';
+        pre.textContent = detail.content || '';
+        box.append(cp, pre);
+        box.style.display = 'block';
+        btn.textContent = 'Hide SKILL.md';
+      };
+      top.append(nm, btn);
+      card.append(top);
+      if (s.description) {
+        const d = document.createElement('div');
+        d.className = 'sv-card-desc';
+        d.textContent = s.description;
+        card.append(d);
+      }
+      card.append(box);
+      listEl.append(card);
+    });
+  }
+
+  async function loadShellSkills() {
+    try {
+      const resp = await (await api('/api/skills')).json();
+      allSkillsCache = resp.skills || [];
+      renderShellSkills();
+    } catch (_) {}
+  }
+  document.getElementById('sys-skills-filter')?.addEventListener('input', renderShellSkills);
+
+  document.querySelectorAll('[data-exp-click]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.expClick;
+      if (k === 'zip-topic') downloadUrl('/api/export/all?format=zip&group=topic');
+      else if (k === 'zip-flat') downloadUrl('/api/export/all?format=zip&group=flat');
+      else if (k === 'json') downloadUrl('/api/export/all?format=json');
+    });
+  });
+  document.getElementById('sys-exp-nlm')?.addEventListener('click', () => document.getElementById('btn-export-notebooklm')?.click());
+  document.getElementById('sys-exp-gdrive')?.addEventListener('click', () => document.getElementById('btn-sync-gdrive')?.click());
+  document.getElementById('sys-exp-git')?.addEventListener('click', () => document.getElementById('btn-sync-git')?.click());
 })();
 </script>
 

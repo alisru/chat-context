@@ -701,6 +701,52 @@ def _mcp_call_log_meta(payload: dict, request: Request, agent_id: Optional[str] 
     return (" " + " ".join(parts)) if parts else ""
 
 
+def _mcp_tool_tag(payload: dict) -> str:
+    """Return a compact tag like `canvases-patch_node` or `local_dev-read_file` for MCP log lines."""
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("method") != "tools/call":
+        return ""
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    tname = _clean_mcp_label(params.get("name")) or ""
+    tmode = _clean_mcp_label(args.get("mode")) or ""
+    if tname and tmode:
+        return f"{tname}-{tmode}"
+    return tname or tmode
+
+
+def _mcp_extract_error_text(resp: object) -> str:
+    """Extract a short single-line error description from an MCP JSON-RPC error or isError result."""
+    if not isinstance(resp, dict):
+        return ""
+    if isinstance(resp.get("error"), dict):
+        code = resp["error"].get("code")
+        msg = str(resp["error"].get("message") or "").replace("\n", " ").strip()
+        return f"err_code={code} err_msg={msg[:240]}"
+    res = resp.get("result")
+    if isinstance(res, dict) and res.get("isError"):
+        parts: list[str] = []
+        content = res.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    parts.append(str(item["text"]))
+        elif isinstance(content, str):
+            parts.append(content)
+        if not parts and res.get("message"):
+            parts.append(str(res["message"]))
+        msg = " ".join(parts).replace("\n", " ").strip()
+        if not msg:
+            msg = str(res)[:240].replace("\n", " ")
+        return f"isError=True err_msg={msg[:240]}"
+    return ""
+
+
+def _ts_prefix() -> str:
+    return datetime.datetime.now().strftime("[%H:%M:%S]")
+
+
 @app.post("/mcp")
 def mcp_http(request: Request, payload: dict = Body(...)):
     """Streamable HTTP MCP JSON-RPC 2.0 endpoint so any local or tunneled AI client can connect."""
@@ -709,16 +755,36 @@ def mcp_http(request: Request, payload: dict = Body(...)):
     method = payload.get("method", "")
     _record_mcp_client_info(payload, request)
     resolved_agent = resolve_mcp_agent_id(payload, request)
-    if share_key:
-        from .mcp_server import handle_readonly_jsonrpc
-        resp = handle_readonly_jsonrpc(payload, share_key)
-    else:
-        from .mcp_server import handle_jsonrpc
-        compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
-        resp = handle_jsonrpc(payload, compact=compact, default_agent_id=resolved_agent)
-    dt_ms = (time.perf_counter() - t0) * 1000.0
     meta = _mcp_call_log_meta(payload, request, agent_id=resolved_agent)
-    print(f"[mcp] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+    tag = _mcp_tool_tag(payload)
+    tag_suffix = f":{tag}" if tag else ""
+    if method == "tools/call":
+        print(f"{_ts_prefix()} [mcp:start{tag_suffix}] method={method}{meta} ro={bool(share_key)}", flush=True)
+    try:
+        if share_key:
+            from .mcp_server import handle_readonly_jsonrpc
+            resp = handle_readonly_jsonrpc(payload, share_key)
+        else:
+            from .mcp_server import handle_jsonrpc
+            compact = (request.query_params.get("mode") or "").strip().lower() == "compact"
+            resp = handle_jsonrpc(payload, compact=compact, default_agent_id=resolved_agent)
+    except Exception as exc:
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        import traceback as _tb
+        print(
+            f"{_ts_prefix()} [mcp:err{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms exc={type(exc).__name__}: {exc}\n{_tb.format_exc()}",
+            flush=True,
+        )
+        raise
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    err_info = _mcp_extract_error_text(resp)
+    is_err = bool(err_info)
+    err_part = f" {err_info}" if err_info else ""
+    print(f"{_ts_prefix()} [mcp{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+    if dt_ms >= 2000.0:
+        print(f"{_ts_prefix()} [mcp:slow{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms{err_part}", flush=True)
+    elif is_err:
+        print(f"{_ts_prefix()} [mcp:err{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms{err_part}", flush=True)
     sid = request.headers.get("mcp-session-id") or "chat-context-session-1"
     if resp is None:
         return Response(status_code=202, headers={"Mcp-Session-Id": sid})
@@ -915,6 +981,9 @@ async def mcp_dev_proxy(request: Request):
                 "error": "dev_runner_url must be a loopback http(s) URL (127.0.0.1, localhost, or ::1).",
             },
         )
+
+    if request.method == "HEAD":
+        return Response(status_code=200)
 
     body = await request.body() if request.method in ("POST", "PUT", "PATCH", "DELETE") else None
     max_proxy_bytes = 16 * 1024 * 1024
@@ -1730,11 +1799,19 @@ def chat(cid: str, con=Depends(get_con)):
             ]
             used_in_notebooks.append(nd)
 
+    media_items = []
+    try:
+        from .media_store import list_media_assets
+        media_items = list_media_assets(con, chat_id=cid, limit=200)
+    except Exception:
+        media_items = []
+
     c_dict = {k: v for k, v in dict(c).items() if k != "served_files_json"}
     return {
         **c_dict,
         "messages": msgs,
         "canvases": canvases,
+        "media": media_items,
         "served_files": served_files,
         "notebook_sources": notebook_sources,
         "notebook_studio_items": notebook_studio_items,

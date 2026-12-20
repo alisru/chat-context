@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .db import ROOT, connect
+from .db import DATA_ROOT, ROOT, connect
 
 try:
     from .storage_codec import decompress_text
@@ -626,7 +626,7 @@ def sync_chats_to_gdrive(source_dir: Optional[Path] = None) -> Dict[str, Any]:
 
     cfg = get_chat_gdrive_config()
     export_rel = cfg.get("export_dir", "exports/chats")
-    target_dir = source_dir or (ROOT / export_rel)
+    target_dir = source_dir or (DATA_ROOT / export_rel)
     count = export_all_to_directory(target_dir, by_topic=True)
 
     rclone_remote = str(cfg.get("rclone_remote", "gdrive") or "").strip().strip(":")
@@ -687,7 +687,7 @@ def sync_chats_to_git(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
 
     cfg = get_chat_git_config()
     export_rel = cfg.get("export_dir", "exports/chats")
-    target_dir = repo_dir or (ROOT / export_rel)
+    target_dir = repo_dir or (DATA_ROOT / export_rel)
     count = export_all_to_directory(target_dir, by_topic=True)
 
     git_remote = str(cfg.get("remote", "origin") or "").strip()

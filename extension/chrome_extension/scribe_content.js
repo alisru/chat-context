@@ -45,10 +45,13 @@
 
   // State
   let cleanedUp = false;
+  let listenersAttached = false;
+  let wysiwygObserving = false;
   let activeElement = null;
   let lastActiveElement = null;
   let lastActiveDraftId = null;
   let debounceTimer = null;
+  let activeObserverDebounceTimer = null;
   let submitCheckTimer = null;
   let currentWorkingTextMap = new WeakMap();
   let lastSaveTimeMap = new WeakMap();
@@ -92,7 +95,7 @@
       }
       if (res && res.settings) {
         config = { ...config, ...res.settings };
-        if (isCaptureAllowed()) scanAndBridgeWysiwygIframes();
+        syncCaptureAttachment();
       }
     });
   } catch (e) {
@@ -105,9 +108,8 @@
       config = { ...config, ...changes.cc_autoscribe_settings.newValue };
       if (!isCaptureAllowed()) {
         hideIndicator();
-      } else {
-        scanAndBridgeWysiwygIframes();
       }
+      syncCaptureAttachment();
     }
   };
   try {
@@ -351,7 +353,13 @@
       if (isOurIndicator) return;
 
       if (activeElement) {
-        evaluateTextChange(activeElement);
+        clearTimeout(activeObserverDebounceTimer);
+        activeObserverDebounceTimer = setTimeout(() => {
+          activeObserverDebounceTimer = null;
+          if (!cleanedUp && isCaptureAllowed() && activeElement) {
+            evaluateTextChange(activeElement);
+          }
+        }, 250);
       }
     });
 
@@ -383,7 +391,7 @@
    */
   function persistDraft(el, text, statusOverride = null) {
     if (!isCaptureAllowed()) return;
-    if (config.captureMode === 'posted_only' && statusOverride !== 'posted') return;
+    if ((config.captureMode === 'posted_only' || config.captureMode === 'posted') && statusOverride !== 'posted') return;
     if (!text || text.length < config.minChars) return;
 
     const draftId = getSessionId(el);
@@ -704,33 +712,38 @@
 
   // Event Listeners
   const onDocInput = (e) => {
+    if (!isCaptureAllowed()) return;
     const root = getEditableRoot(getDeepTarget(e));
     if (root && !isSensitiveElement(root)) {
-      if (isCaptureAllowed()) observeElement(root);
+      observeElement(root);
       evaluateTextChange(root);
     }
   };
   const onDocKeyup = (e) => {
+    if (!isCaptureAllowed()) return;
     const root = getEditableRoot(getDeepTarget(e));
     if (root && !isSensitiveElement(root)) {
       evaluateTextChange(root);
     }
   };
   const onDocCompositionEnd = (e) => {
+    if (!isCaptureAllowed()) return;
     const root = getEditableRoot(getDeepTarget(e));
     if (root && !isSensitiveElement(root)) {
       evaluateTextChange(root);
     }
   };
   const onDocFocusin = (e) => {
+    if (!isCaptureAllowed()) return;
     const root = getEditableRoot(getDeepTarget(e));
     if (root && !isSensitiveElement(root)) {
       activeElement = root;
       lastActiveElement = root;
-      if (isCaptureAllowed()) observeElement(root);
+      observeElement(root);
     }
   };
   const onDocKeydown = (e) => {
+    if (!isCaptureAllowed()) return;
     if (e.key === 'Enter') {
       if (e.shiftKey) return; // Shift+Enter is newline
       const deep = getDeepTarget(e);
@@ -749,23 +762,50 @@
     }
   };
   const onDocSubmit = (e) => {
+    if (!isCaptureAllowed()) return;
     triggerPotentialSubmit('form-submit', getDeepTarget(e));
   };
   const onDocVisibilityChange = () => {
     if (document.visibilityState === 'hidden') handleFlush();
   };
 
-  document.addEventListener('input', onDocInput, true);
-  document.addEventListener('keyup', onDocKeyup, true);
-  document.addEventListener('compositionend', onDocCompositionEnd, true);
-  document.addEventListener('focusin', onDocFocusin, true);
-  document.addEventListener('keydown', onDocKeydown, true);
-  document.addEventListener('pointerdown', onDocPointerdown, true);
-  document.addEventListener('click', onDocClick, true);
-  document.addEventListener('submit', onDocSubmit, true);
-  document.addEventListener('blur', handleFlush, true);
-  window.addEventListener('beforeunload', handleFlush);
-  document.addEventListener('visibilitychange', onDocVisibilityChange);
+  function attachCaptureListeners() {
+    if (cleanedUp || listenersAttached) return;
+    listenersAttached = true;
+    document.addEventListener('input', onDocInput, true);
+    document.addEventListener('keyup', onDocKeyup, true);
+    document.addEventListener('compositionend', onDocCompositionEnd, true);
+    document.addEventListener('focusin', onDocFocusin, true);
+    document.addEventListener('keydown', onDocKeydown, true);
+    document.addEventListener('pointerdown', onDocPointerdown, true);
+    document.addEventListener('click', onDocClick, true);
+    document.addEventListener('submit', onDocSubmit, true);
+    document.addEventListener('blur', handleFlush, true);
+    window.addEventListener('beforeunload', handleFlush);
+    document.addEventListener('visibilitychange', onDocVisibilityChange);
+  }
+
+  function detachCaptureListeners() {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    clearTimeout(activeObserverDebounceTimer);
+    activeObserverDebounceTimer = null;
+    if (activeObserver) {
+      try { activeObserver.disconnect(); } catch (_) {}
+      activeObserver = null;
+    }
+    document.removeEventListener('input', onDocInput, true);
+    document.removeEventListener('keyup', onDocKeyup, true);
+    document.removeEventListener('compositionend', onDocCompositionEnd, true);
+    document.removeEventListener('focusin', onDocFocusin, true);
+    document.removeEventListener('keydown', onDocKeydown, true);
+    document.removeEventListener('pointerdown', onDocPointerdown, true);
+    document.removeEventListener('click', onDocClick, true);
+    document.removeEventListener('submit', onDocSubmit, true);
+    document.removeEventListener('blur', handleFlush, true);
+    window.removeEventListener('beforeunload', handleFlush);
+    document.removeEventListener('visibilitychange', onDocVisibilityChange);
+  }
 
   // -----------------------------------------------------------------
   // WYSIWYG Iframe Bridge (CKEditor, TinyMCE, Drupal wysiwyg-processed)
@@ -841,8 +881,6 @@
     });
   }
 
-  // Scan on start and watch for dynamically loaded editors
-  if (isCaptureAllowed()) scanAndBridgeWysiwygIframes();
   const wysiwygObserver = new MutationObserver((mutations) => {
     if (!isCaptureAllowed()) return;
     let hasIframe = false;
@@ -860,10 +898,26 @@
       scanAndBridgeWysiwygIframes();
     }
   });
-  const wysiwygRoot = document.documentElement || document.body || document;
-  if (wysiwygRoot) {
-    wysiwygObserver.observe(wysiwygRoot, { childList: true, subtree: true });
+  function syncCaptureAttachment() {
+    if (isCaptureAllowed()) {
+      attachCaptureListeners();
+      scanAndBridgeWysiwygIframes();
+      if (!wysiwygObserving) {
+        const wysiwygRoot = document.documentElement || document.body || document;
+        if (wysiwygRoot) {
+          wysiwygObserver.observe(wysiwygRoot, { childList: true, subtree: true });
+          wysiwygObserving = true;
+        }
+      }
+    } else {
+      detachCaptureListeners();
+      if (wysiwygObserving) {
+        try { wysiwygObserver.disconnect(); } catch (_) {}
+        wysiwygObserving = false;
+      }
+    }
   }
+  syncCaptureAttachment();
 
   // -----------------------------------------------------------------
   // In-Input Status Indicator (Bottom-Left of active text entry box)
@@ -1049,26 +1103,15 @@
     cleanedUp = true;
     clearTimeout(debounceTimer);
     debounceTimer = null;
+    clearTimeout(activeObserverDebounceTimer);
+    activeObserverDebounceTimer = null;
     clearTimeout(submitCheckTimer);
     submitCheckTimer = null;
     clearTimeout(fadeTimeout);
     fadeTimeout = null;
-    if (activeObserver) {
-      try { activeObserver.disconnect(); } catch (_) {}
-      activeObserver = null;
-    }
+    detachCaptureListeners();
     try { wysiwygObserver.disconnect(); } catch (_) {}
-    document.removeEventListener('input', onDocInput, true);
-    document.removeEventListener('keyup', onDocKeyup, true);
-    document.removeEventListener('compositionend', onDocCompositionEnd, true);
-    document.removeEventListener('focusin', onDocFocusin, true);
-    document.removeEventListener('keydown', onDocKeydown, true);
-    document.removeEventListener('pointerdown', onDocPointerdown, true);
-    document.removeEventListener('click', onDocClick, true);
-    document.removeEventListener('submit', onDocSubmit, true);
-    document.removeEventListener('blur', handleFlush, true);
-    window.removeEventListener('beforeunload', handleFlush);
-    document.removeEventListener('visibilitychange', onDocVisibilityChange);
+    wysiwygObserving = false;
     window.removeEventListener('scroll', onWinScroll, { capture: true });
     window.removeEventListener('resize', onWinResize);
     window.removeEventListener('pagehide', cleanup);

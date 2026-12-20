@@ -20,6 +20,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -290,57 +291,91 @@ def save_hosted_canvas(
     cid = (canvas_id or "").strip()
     created = False
 
-    if cid:
-        existing = con.execute("SELECT id, chat_id, type, workspace FROM canvases WHERE id = ?", (cid,)).fetchone()
-        if existing:
-            host_chat_id = existing["chat_id"] or _ensure_host_chat(con, chat_id, ws)
-            if not artifact_type and existing["type"]:
-                resolved_type = existing["type"]
+    t_start = time.perf_counter()
+    timings: dict[str, float] = {}
+    stage = "init"
+    try:
+        t0 = time.perf_counter()
+        if cid:
+            stage = "lookup_existing"
+            existing = con.execute("SELECT id, chat_id, type, workspace FROM canvases WHERE id = ?", (cid,)).fetchone()
+            if existing:
+                host_chat_id = existing["chat_id"] or _ensure_host_chat(con, chat_id, ws)
+                if not artifact_type and existing["type"]:
+                    resolved_type = existing["type"]
+                else:
+                    resolved_type = detect_artifact_type(text, title_clean, artifact_type)
+                ws = existing["workspace"] or ws
             else:
+                host_chat_id = _ensure_host_chat(con, chat_id, ws)
                 resolved_type = detect_artifact_type(text, title_clean, artifact_type)
-            ws = existing["workspace"] or ws
+                created = True
         else:
+            stage = "ensure_chat"
+            cid = f"app-{_slugify(title_clean)}-{secrets.token_hex(3)}"
             host_chat_id = _ensure_host_chat(con, chat_id, ws)
             resolved_type = detect_artifact_type(text, title_clean, artifact_type)
             created = True
-    else:
-        cid = f"app-{_slugify(title_clean)}-{secrets.token_hex(3)}"
-        host_chat_id = _ensure_host_chat(con, chat_id, ws)
-        resolved_type = detect_artifact_type(text, title_clean, artifact_type)
-        created = True
+        timings["ensure_chat"] = (time.perf_counter() - t0) * 1000.0
 
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    con.execute(
-        """
-        INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
-        VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            title = excluded.title,
-            content = excluded.content,
-            type = excluded.type,
-            workspace = excluded.workspace,
-            updated = excluded.updated
-        """,
-        (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
-    )
-    con.commit()
+        stage = "db_commit"
+        t0 = time.perf_counter()
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con.execute(
+            """
+            INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                content = excluded.content,
+                type = excluded.type,
+                workspace = excluded.workspace,
+                updated = excluded.updated
+            """,
+            (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
+        )
+        con.commit()
+        timings["db_commit"] = (time.perf_counter() - t0) * 1000.0
 
-    chash = compute_content_hash(text)
-    vnum = record_canvas_version(
-        con,
-        canvas_id=cid,
-        title=title_clean,
-        content=text,
-        note="created" if created else "saved",
-    )
-    record_canvas_activity(
-        canvas_id=cid,
-        title=title_clean,
-        artifact_type=resolved_type,
-        action="created" if created else "updated",
-        content_hash=chash,
-    )
-    urls = _resolve_urls_for_canvas(cid)
+        stage = "record_version"
+        t0 = time.perf_counter()
+        chash = compute_content_hash(text)
+        vnum = record_canvas_version(
+            con,
+            canvas_id=cid,
+            title=title_clean,
+            content=text,
+            note="created" if created else "saved",
+        )
+        timings["version"] = (time.perf_counter() - t0) * 1000.0
+
+        stage = "record_activity"
+        t0 = time.perf_counter()
+        record_canvas_activity(
+            canvas_id=cid,
+            title=title_clean,
+            artifact_type=resolved_type,
+            action="created" if created else "updated",
+            content_hash=chash,
+        )
+        timings["activity"] = (time.perf_counter() - t0) * 1000.0
+
+        stage = "resolve_urls"
+        t0 = time.perf_counter()
+        urls = _resolve_urls_for_canvas(cid)
+        timings["urls"] = (time.perf_counter() - t0) * 1000.0
+
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        if total_ms >= 500.0:
+            parts = " ".join(f"{k}={v:.1f}ms" for k, v in timings.items())
+            print(f"[canvas:save] slow id={cid} total={total_ms:.1f}ms {parts}", flush=True)
+    except Exception as exc:
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        print(
+            f"[canvas:save:err] stage={stage} id={cid or '(new)'} total={total_ms:.1f}ms err={type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        raise
     return {
         "ok": True,
         "created": created,
@@ -1665,9 +1700,9 @@ def render_control_panel_html() -> str:
         <span>Auto-Popout Window</span>
       </label>
       <button class="btn btn-primary" id="popout-btn">Pop Out Canvas &#8599;</button>
-      <a class="btn" href="/apps" target="_blank">Apps Shelf</a>
-      <a class="btn" href="/" target="_blank">Dashboard</a>
-      <a class="btn" href="/api/command-center" target="_blank">Command Center</a>
+      <a class="btn" href="/apps">Apps Shelf</a>
+      <a class="btn" href="/">Main Workspace</a>
+      <a class="btn" href="/api/command-center">Command Center</a>
     </div>
   </div>
 

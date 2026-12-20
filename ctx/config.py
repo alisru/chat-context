@@ -13,9 +13,9 @@ import threading
 from pathlib import Path
 from typing import Any, Dict
 
-from .db import ROOT
+from .db import DATA_ROOT, ROOT, get_data_root
 
-CONFIG_PATH = ROOT / "config.json"
+CONFIG_PATH = DATA_ROOT / "config.json"
 EXAMPLE_CONFIG_PATH = ROOT / "config.example.json"
 _CONFIG_LOCK = threading.Lock()
 

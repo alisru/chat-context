@@ -23,7 +23,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+try:
+    from .db import DATA_ROOT as ROOT_DIR
+except Exception:
+    ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_STORAGE_SETTINGS: dict[str, Any] = {
     "store_canvases": True,
@@ -163,6 +166,19 @@ def ensure_media_schema(con) -> None:
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_media_chat ON media_assets(chat_id)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_media_sha ON media_assets(sha256)")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS media_chat_links (
+            media_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            role TEXT DEFAULT 'unknown',
+            alt_text TEXT DEFAULT '',
+            created TEXT NOT NULL,
+            PRIMARY KEY (media_id, chat_id)
+        )
+        """
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_media_chat_links_chat ON media_chat_links(chat_id)")
     con.commit()
 
 
@@ -334,6 +350,16 @@ def save_media_asset(
             now,
         ),
     )
+    if chat_id:
+        con.execute(
+            """
+            INSERT INTO media_chat_links (media_id, chat_id, role, alt_text, created)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(media_id, chat_id) DO UPDATE SET
+                alt_text = CASE WHEN media_chat_links.alt_text = '' THEN excluded.alt_text ELSE media_chat_links.alt_text END
+            """,
+            (media_id, chat_id, role_norm, (alt_text or "")[:500], now),
+        )
     con.commit()
     return {
         "ok": True,
@@ -362,23 +388,39 @@ def list_media_assets(
     clauses = []
     params: list[Any] = []
     if chat_id:
-        clauses.append("chat_id = ?")
-        params.append(chat_id)
+        clauses.append("(m.chat_id = ? OR m.id IN (SELECT media_id FROM media_chat_links WHERE chat_id = ?))")
+        params.extend([chat_id, chat_id])
     if role and role != "all":
-        clauses.append("role = ?")
+        clauses.append("m.role = ?")
         params.append(role)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = con.execute(
-        f"""
-        SELECT id, chat_id, role, source_url, mime_type, original_mime, ext, width, height,
-               byte_size, sha256, rel_path, alt_text, workspace, created
-        FROM media_assets
-        {where}
-        ORDER BY created DESC
-        LIMIT ?
-        """,
-        (*params, max(1, min(int(limit or 120), 500))),
-    ).fetchall()
+    try:
+        rows = con.execute(
+            f"""
+            SELECT m.id, m.chat_id, m.role, m.source_url, m.mime_type, m.original_mime, m.ext, m.width, m.height,
+                   m.byte_size, m.sha256, m.rel_path, m.alt_text, m.workspace, m.created,
+                   COALESCE(c.title, '') AS chat_title
+            FROM media_assets m
+            LEFT JOIN chats c ON c.id = m.chat_id
+            {where}
+            ORDER BY m.created DESC
+            LIMIT ?
+            """,
+            (*params, max(1, min(int(limit or 120), 500))),
+        ).fetchall()
+    except Exception:
+        rows = con.execute(
+            f"""
+            SELECT m.id, m.chat_id, m.role, m.source_url, m.mime_type, m.original_mime, m.ext, m.width, m.height,
+                   m.byte_size, m.sha256, m.rel_path, m.alt_text, m.workspace, m.created,
+                   '' AS chat_title
+            FROM media_assets m
+            {where}
+            ORDER BY m.created DESC
+            LIMIT ?
+            """,
+            (*params, max(1, min(int(limit or 120), 500))),
+        ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -477,6 +519,7 @@ def delete_media_asset(con, media_id: str, root_dir: Path | None = None) -> bool
     if not row:
         return False
     rel_path = row["rel_path"]
+    con.execute("DELETE FROM media_chat_links WHERE media_id = ?", (media_id,))
     con.execute("DELETE FROM media_assets WHERE id = ?", (media_id,))
     con.commit()
     still_used = con.execute("SELECT COUNT(*) FROM media_assets WHERE rel_path = ?", (rel_path,)).fetchone()[0]
@@ -498,6 +541,7 @@ def prune_all_media(con, root_dir: Path | None = None) -> dict[str, Any]:
             freed_bytes += fp.stat().st_size
             fp.unlink(missing_ok=True)
             removed_files += 1
+    con.execute("DELETE FROM media_chat_links")
     con.execute("DELETE FROM media_assets")
     con.commit()
     return {
@@ -713,6 +757,12 @@ def render_media_manager_html() -> str:
     <h2>
       <span>In-App Image Converter &amp; Harvested Gallery</span>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input type="search" id="gal-filter" placeholder="Filter chat / alt text..." style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 9px;font-size:12px;" />
+        <select id="gal-role">
+          <option value="all">All Roles</option>
+          <option value="assistant">AI Generated</option>
+          <option value="user">User Uploaded</option>
+        </select>
         <select id="batch-fmt">
           <option value="webp">WebP (smallest)</option>
           <option value="png">PNG (lossless)</option>
@@ -724,10 +774,21 @@ def render_media_manager_html() -> str:
     </h2>
     <div id="gallery" class="gallery"></div>
     <div id="gallery-empty" style="display:none;color:var(--muted);font-size:12px;padding:18px 0;">
-      No harvested images yet. As you browse Gemini, Claude, or ChatGPT with the extension active (or upload via <code>/api/media/upload</code>), images will appear here.
+      No harvested images yet. Normal chat sync and backfill automatically capture visible images when enabled above (reload the Chrome extension once after updates).
     </div>
   </section>
 </main>
+<div id="media-lightbox" style="display:none;position:fixed;inset:0;background:rgba(5,8,14,0.92);z-index:100;align-items:center;justify-content:center;padding:24px;flex-direction:column;gap:12px;">
+  <img id="lb-img" src="" alt="" style="max-width:92vw;max-height:76vh;object-fit:contain;border-radius:8px;border:1px solid var(--border);background:#000;" />
+  <div id="lb-meta" style="color:var(--text);font-size:12px;text-align:center;"></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a class="btn" id="lb-dl-orig" href="#">Original</a>
+    <a class="btn" id="lb-dl-png" href="#">PNG</a>
+    <a class="btn" id="lb-dl-jpg" href="#">JPG</a>
+    <a class="btn" id="lb-dl-webp" href="#">WebP</a>
+    <button class="btn btn-primary" id="lb-close">Close (Esc)</button>
+  </div>
+</div>
 <div id="toast" class="toast"></div>
 
 <script>
@@ -741,11 +802,98 @@ function toast(msg) {
 function esc(s) {
   return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
+let __allMediaItems = [];
+function openMediaLightbox(it) {
+  const lb = document.getElementById("media-lightbox");
+  document.getElementById("lb-img").src = it.url;
+  const dims = (it.width && it.height) ? ` &bull; ${it.width}x${it.height}` : "";
+  const chatTxt = it.chat_title || it.chat_id || "unlinked";
+  document.getElementById("lb-meta").innerHTML = `<strong>${esc(it.alt_text || it.id)}</strong><br>${esc((it.role || "unknown").toUpperCase())} &bull; ${esc(it.size_human)}${dims} &bull; Chat: ${esc(chatTxt)}`;
+  document.getElementById("lb-dl-orig").href = `${it.url}?download=1`;
+  document.getElementById("lb-dl-png").href = `${it.url}?fmt=png&download=1`;
+  document.getElementById("lb-dl-jpg").href = `${it.url}?fmt=jpg&download=1`;
+  document.getElementById("lb-dl-webp").href = `${it.url}?fmt=webp&download=1`;
+  lb.style.display = "flex";
+}
+function closeMediaLightbox() {
+  document.getElementById("media-lightbox").style.display = "none";
+}
+document.getElementById("lb-close").addEventListener("click", closeMediaLightbox);
+document.getElementById("media-lightbox").addEventListener("click", (e) => {
+  if (e.target.id === "media-lightbox") closeMediaLightbox();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMediaLightbox();
+});
+
+function renderGallery() {
+  const q = (document.getElementById("gal-filter")?.value || "").trim().toLowerCase();
+  const role = document.getElementById("gal-role")?.value || "all";
+  const items = __allMediaItems.filter(it => {
+    if (role !== "all" && it.role !== role) return false;
+    if (!q) return true;
+    return [it.alt_text, it.chat_title, it.chat_id, it.id].some(v => String(v || "").toLowerCase().includes(q));
+  });
+  const gal = document.getElementById("gallery");
+  const emp = document.getElementById("gallery-empty");
+  if (!items.length) {
+    gal.innerHTML = "";
+    emp.style.display = "block";
+    return;
+  }
+  emp.style.display = "none";
+  gal.innerHTML = items.map((it, i) => `
+    <div class="img-card">
+      <button type="button" class="lb-open-btn" data-idx="${i}" style="all:unset;cursor:zoom-in;display:block;">
+        <img class="img-thumb" src="${esc(it.url)}" loading="lazy" alt="${esc(it.alt_text || it.id)}" />
+      </button>
+      <div class="img-body">
+        <div class="img-meta">
+          <span>${esc((it.ext || "").replace(".", "").toUpperCase())} &bull; ${esc(it.size_human)}</span>
+          <span>${esc((it.role || "unknown").toUpperCase())}</span>
+        </div>
+        <div style="color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(it.alt_text || it.id)}</div>
+        ${it.chat_id ? `<a class="chat-jump" data-cid="${esc(it.chat_id)}" href="/?chat=${encodeURIComponent(it.chat_id)}" style="color:var(--cyan);font-size:10.5px;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">💬 ${esc(it.chat_title || it.chat_id)}</a>` : ""}
+        <div class="img-actions">
+          <a class="btn mini" href="${esc(it.url)}?download=1">Original</a>
+          <a class="btn mini" href="${esc(it.url)}?fmt=png&download=1">PNG</a>
+          <a class="btn mini" href="${esc(it.url)}?fmt=jpg&download=1">JPG</a>
+          <a class="btn mini" href="${esc(it.url)}?fmt=webp&download=1">WebP</a>
+          <button class="btn btn-danger mini del-btn" data-id="${esc(it.id)}">Del</button>
+        </div>
+      </div>
+    </div>
+  `).join("");
+
+  gal.querySelectorAll(".lb-open-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-idx"));
+      if (items[idx]) openMediaLightbox(items[idx]);
+    });
+  });
+  gal.querySelectorAll(".chat-jump").forEach(a => {
+    a.addEventListener("click", (e) => {
+      const cid = a.getAttribute("data-cid");
+      if (cid && window.parent && window.parent !== window && typeof window.parent.__ccOpenChatFromIframe === "function") {
+        e.preventDefault();
+        window.parent.__ccOpenChatFromIframe(cid);
+      }
+    });
+  });
+  gal.querySelectorAll(".del-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-id");
+      await fetch("/api/media/" + encodeURIComponent(id), { method: "DELETE" });
+      toast("Deleted " + id);
+      loadAll();
+    });
+  });
+}
 
 async function loadAll() {
   const [sRes, mRes] = await Promise.all([
     fetch("/api/storage/stats", { cache: "no-store" }),
-    fetch("/api/media?limit=120", { cache: "no-store" })
+    fetch("/api/media?limit=300", { cache: "no-store" })
   ]);
   const stats = await sRes.json();
   const media = await mRes.json();
@@ -771,44 +919,12 @@ async function loadAll() {
   document.getElementById("opt-q").value = cfg.image_webp_quality || 85;
   document.getElementById("opt-maxmb").value = cfg.max_image_mb || 15;
 
-  const items = media.items || [];
-  const gal = document.getElementById("gallery");
-  const emp = document.getElementById("gallery-empty");
-  if (!items.length) {
-    gal.innerHTML = "";
-    emp.style.display = "block";
-    return;
-  }
-  emp.style.display = "none";
-  gal.innerHTML = items.map(it => `
-    <div class="img-card">
-      <a href="${esc(it.url)}" target="_blank"><img class="img-thumb" src="${esc(it.url)}" loading="lazy" alt="${esc(it.alt_text || it.id)}" /></a>
-      <div class="img-body">
-        <div class="img-meta">
-          <span>${esc((it.ext || "").replace(".", "").toUpperCase())} &bull; ${esc(it.size_human)}</span>
-          <span>${esc((it.role || "unknown").toUpperCase())}</span>
-        </div>
-        <div style="color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(it.alt_text || it.id)}</div>
-        <div class="img-actions">
-          <a class="btn mini" href="${esc(it.url)}?download=1">Original</a>
-          <a class="btn mini" href="${esc(it.url)}?fmt=png&download=1">PNG</a>
-          <a class="btn mini" href="${esc(it.url)}?fmt=jpg&download=1">JPG</a>
-          <a class="btn mini" href="${esc(it.url)}?fmt=webp&download=1">WebP</a>
-          <button class="btn btn-danger mini del-btn" data-id="${esc(it.id)}">Del</button>
-        </div>
-      </div>
-    </div>
-  `).join("");
-
-  gal.querySelectorAll(".del-btn").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-id");
-      await fetch("/api/media/" + encodeURIComponent(id), { method: "DELETE" });
-      toast("Deleted " + id);
-      loadAll();
-    });
-  });
+  __allMediaItems = media.items || [];
+  renderGallery();
 }
+
+document.getElementById("gal-filter")?.addEventListener("input", renderGallery);
+document.getElementById("gal-role")?.addEventListener("change", renderGallery);
 
 document.getElementById("refresh-btn").addEventListener("click", loadAll);
 

@@ -265,7 +265,12 @@
     const res = await origFetch(...args);
     if (NET_TARGET.test(url) && res && typeof res.clone === 'function') {
       try {
-        res.clone().text().then((t) => parseGoogleEnvelope(t, hintId)).catch(() => {});
+        const cl = Number(res.headers?.get?.('content-length') || 0);
+        if (!cl || cl <= 2000000) {
+          res.clone().text().then((t) => {
+            if (t && t.length <= 2000000) parseGoogleEnvelope(t, hintId);
+          }).catch(() => {});
+        }
       } catch (_) {}
     }
     return res;

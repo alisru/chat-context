@@ -134,6 +134,17 @@ class TestDevRunnerProxy(unittest.TestCase):
             loaded = server._load_dev_runner_config(root=Path(td))
             self.assertTrue(loaded["dev_runner_enabled"])
 
+    def test_head_returns_200_when_enabled(self):
+        cfg = {
+            "dev_runner_enabled": True,
+            "dev_runner_url": "http://127.0.0.1:8770/mcp",
+            "dev_runner_dir": "",
+            "dev_runner_token_file": "",
+        }
+        with patch.object(server, "_load_dev_runner_config", return_value=cfg):
+            r = self.client.head("/mcp/dev")
+        self.assertEqual(r.status_code, 200)
+
     def test_api_status_returns_200(self):
         r = self.client.get("/api/status")
         self.assertEqual(r.status_code, 200)

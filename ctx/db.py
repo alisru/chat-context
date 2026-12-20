@@ -9,11 +9,25 @@ from typing import Any
 from .storage_codec import TEXT_ZLIB_MAGIC, decompress_text
 
 ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT / "data" / "chats.sqlite"
 
-CANVASES_DIR = ROOT / "canvases"
-DRAFTS_DIR = ROOT / "drafts"
-WORKSPACES_DIR = ROOT / "workspaces"
+
+def get_data_root() -> Path:
+    """Return writable runtime data directory (env override > ~/.chat_context when installed in site-packages > repo ROOT)."""
+    env_dir = (os.environ.get("CHAT_CONTEXT_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    parts_low = {p.lower() for p in ROOT.parts}
+    if "site-packages" in parts_low or "dist-packages" in parts_low:
+        return (Path.home() / ".chat_context").resolve()
+    return ROOT
+
+
+DATA_ROOT = get_data_root()
+DB_PATH = DATA_ROOT / "data" / "chats.sqlite"
+
+CANVASES_DIR = DATA_ROOT / "canvases"
+DRAFTS_DIR = DATA_ROOT / "drafts"
+WORKSPACES_DIR = DATA_ROOT / "workspaces"
 
 FTS_TOKENIZER = "porter unicode61 remove_diacritics 1"
 
