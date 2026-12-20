@@ -1839,56 +1839,83 @@ async function renderChat(c, signal) {
     d.append(el('div', 'r', x.role || ''), renderMessageContent(x.text || '', c.canvases, referencedCanvases));
     return d;
   };
-  let msgStart = Math.max(0, msgsList.length - CHAT_MSG_CHUNK);
-  const msgElements = msgsList.slice(msgStart).map(buildMsgEl);
   let expandCanvasesTo = null;
+  let chatMsgOrder = (localStorage.getItem('cc_chat_msg_order') === 'newest') ? 'newest' : 'oldest';
+  // Pre-scan latest slice so inline canvas badges populate consistently
+  msgsList.slice(Math.max(0, msgsList.length - CHAT_MSG_CHUNK)).forEach(x => buildMsgEl(x));
+
   const mountChunkedMessages = (target) => {
-    if (msgStart <= 0) {
-      msgElements.forEach(d => target.append(d));
-      return;
-    }
-    const pager = el('div', 'chunk-pager');
-    const firstMsgAnchor = msgElements[0] || null;
-    const renderPagerButtons = () => {
-      pager.replaceChildren();
-      if (msgStart <= 0) {
-        pager.remove();
-        return;
+    const msgWrap = el('div', 'chat-msgs-wrap');
+    target.append(msgWrap);
+
+    const renderOrderView = () => {
+      msgWrap.replaceChildren();
+      const ordered = (chatMsgOrder === 'newest') ? msgsList.slice().reverse() : msgsList;
+      let shownCount = Math.min(ordered.length, CHAT_MSG_CHUNK);
+
+      const topBar = el('div', 'chunk-pager');
+      topBar.style.justifyContent = 'space-between';
+
+      const statusSpan = el('span', null, '');
+      const controls = el('div');
+      controls.style.cssText = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;';
+
+      const orderBtn = el(
+        'button',
+        'sec',
+        chatMsgOrder === 'newest' ? '⬇ Newest first' : '⬆ Oldest first'
+      );
+      orderBtn.title = 'Switch message reading order between oldest first and newest first';
+      orderBtn.onclick = () => {
+        chatMsgOrder = (chatMsgOrder === 'newest') ? 'oldest' : 'newest';
+        try { localStorage.setItem('cc_chat_msg_order', chatMsgOrder); } catch (_) {}
+        renderOrderView();
+      };
+
+      const moreBtn = el('button', null, '');
+      const allBtn = el('button', 'sec', '');
+      const listHost = el('div', 'chat-msgs-list');
+
+      const updateControls = () => {
+        const rem = ordered.length - shownCount;
+        statusSpan.textContent = `Showing ${shownCount} of ${ordered.length} messages (${chatMsgOrder === 'newest' ? 'newest first' : 'oldest first'})`;
+        controls.replaceChildren(orderBtn);
+        if (rem > 0) {
+          const step = Math.min(CHAT_MSG_CHUNK, rem);
+          moreBtn.textContent = chatMsgOrder === 'newest'
+            ? `Load ${step} older messages (${rem} remaining)`
+            : `Load ${step} later messages (${rem} remaining)`;
+          allBtn.textContent = `Show all (${rem})`;
+          controls.append(moreBtn, allBtn);
+        }
+      };
+
+      const appendBatch = (nextCount) => {
+        const limit = Math.min(ordered.length, nextCount);
+        const frag = document.createDocumentFragment();
+        for (let i = shownCount; i < limit; i++) {
+          frag.append(buildMsgEl(ordered[i]));
+        }
+        shownCount = limit;
+        listHost.append(frag);
+        updateControls();
+      };
+
+      moreBtn.onclick = () => appendBatch(shownCount + CHAT_MSG_CHUNK);
+      allBtn.onclick = () => appendBatch(ordered.length);
+
+      topBar.append(statusSpan, controls);
+      msgWrap.append(topBar, listHost);
+
+      const initFrag = document.createDocumentFragment();
+      for (let i = 0; i < shownCount; i++) {
+        initFrag.append(buildMsgEl(ordered[i]));
       }
-      const step = Math.min(CHAT_MSG_CHUNK, msgStart);
-      const loadBtn = el('button', null, `Load ${step} earlier messages (${msgStart} remaining)`);
-      loadBtn.onclick = () => {
-        const prevH = target === m ? m.scrollHeight : 0;
-        const newStart = Math.max(0, msgStart - CHAT_MSG_CHUNK);
-        const frag = document.createDocumentFragment();
-        for (let i = newStart; i < msgStart; i++) {
-          frag.append(buildMsgEl(msgsList[i]));
-        }
-        msgStart = newStart;
-        pager.after(frag);
-        if (target === m) m.scrollTop += (m.scrollHeight - prevH);
-        renderPagerButtons();
-      };
-      const allBtn = el('button', 'sec', `Show all (${msgStart})`);
-      allBtn.onclick = () => {
-        const prevH = target === m ? m.scrollHeight : 0;
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < msgStart; i++) {
-          frag.append(buildMsgEl(msgsList[i]));
-        }
-        msgStart = 0;
-        pager.after(frag);
-        if (target === m) m.scrollTop += (m.scrollHeight - prevH);
-        renderPagerButtons();
-      };
-      pager.append(el('span', null, `Showing ${msgsList.length - msgStart} of ${msgsList.length} messages`), loadBtn, allBtn);
+      listHost.append(initFrag);
+      updateControls();
     };
-    target.append(pager);
-    const initFrag = document.createDocumentFragment();
-    msgElements.forEach(d => initFrag.append(d));
-    target.append(initFrag);
-    renderPagerButtons();
-    void firstMsgAnchor;
+
+    renderOrderView();
   };
 
   // Render Saved Images harvested for this chat (inline gallery + lightbox)
@@ -3416,9 +3443,21 @@ load().then(() => {
           <label><input type="checkbox" id="chk-scope-chats" /> Chats</label>
           <label><input type="checkbox" id="chk-scope-memory" /> Memory</label>
           <label><input type="checkbox" id="chk-scope-skills" /> Skills</label>
+          <button id="btn-toggle-share-picker" type="button" style="margin-left:auto;background:#1e293b;color:#93c5fd;border:1px solid #334155;padding:3px 9px;border-radius:5px;cursor:pointer;font-size:11px;">🎯 Pick specific items…</button>
         </div>
-        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
-          <input id="inp-share-canvas-ids" placeholder="Optional: specific canvas IDs (comma-separated, blank = all)" style="flex:1;min-width:180px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:11.5px;" />
+        <div id="share-picker-panel" style="display:none;margin-bottom:8px;padding:8px;background:#0a0e16;border:1px solid #263042;border-radius:6px;">
+          <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+            <button type="button" class="share-picker-tab" data-tab="canvases" style="background:#1e3a5f;color:#e0f2fe;border:1px solid #2563eb;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Canvases</button>
+            <button type="button" class="share-picker-tab" data-tab="chats" style="background:#161b26;color:#94a3b8;border:1px solid #2d3748;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Chats</button>
+            <button type="button" class="share-picker-tab" data-tab="memory" style="background:#161b26;color:#94a3b8;border:1px solid #2d3748;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Memory</button>
+            <button type="button" class="share-picker-tab" data-tab="skills" style="background:#161b26;color:#94a3b8;border:1px solid #2d3748;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Skills</button>
+            <button type="button" id="btn-share-picker-clear" style="margin-left:auto;background:#1f2937;color:#fca5a5;border:1px solid #374151;padding:2px 7px;border-radius:4px;cursor:pointer;font-size:10.5px;">Clear picks</button>
+          </div>
+          <input id="inp-share-picker-filter" placeholder="Search items to share (leave none picked = all in scope)..." style="width:100%;box-sizing:border-box;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:4px 8px;border-radius:5px;font-size:11.5px;margin-bottom:6px;" />
+          <div id="share-picker-list" style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;font-size:11.5px;"></div>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;align-items:center;">
+          <div id="share-picker-summary" style="flex:1;min-width:180px;font-size:11.5px;color:#94a3b8;">No specific items picked (shares all items in checked scopes)</div>
           <button id="btn-create-share-key" style="background:#059669;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap;">➕ Create Read-Only Key</button>
         </div>
         <div id="share-keys-tunnel-status" style="font-size:11px;color:#94a3b8;margin-bottom:6px;"></div>
@@ -3510,6 +3549,21 @@ load().then(() => {
               <option value="this_tab">This Tab</option>
             </select>
           </label>
+          <div style="border-top:1px solid #1e293b;margin-top:4px;padding-top:8px;display:flex;flex-direction:column;gap:6px;">
+            <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Main Workspace Window:</span>
+              <select id="pref-ui-window-mode" style="background:#161b26;color:#e2e8f0;border:1px solid #2d3748;border-radius:4px;padding:3px 6px;">
+                <option value="webview2">WebView2 (Standalone — high RAM)</option>
+                <option value="app_shared">App Window (Shared Browser — low RAM)</option>
+                <option value="app_isolated">App Window (Isolated Profile)</option>
+                <option value="browser">Browser Tab (lowest RAM)</option>
+              </select>
+            </label>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span id="pref-ui-window-status" style="font-size:11px;color:#94a3b8;">Applies to Main Workspace &amp; startup.</span>
+              <button type="button" id="btn-ui-window-apply" class="rt-btn blue" style="padding:3px 10px;font-size:11px;">Switch Window Now</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -4533,9 +4587,52 @@ load().then(() => {
     } catch (_) {}
   }
   refreshCanvasesDbMode();
+  const selUiMode = document.getElementById('pref-ui-window-mode');
+  const btnUiApply = document.getElementById('btn-ui-window-apply');
+  const lblUiStatus = document.getElementById('pref-ui-window-status');
+  async function refreshUiWindowMode() {
+    if (!selUiMode) return;
+    try {
+      const d = await api('/api/ui/window-mode').then(r => r.json());
+      if (d && d.mode) selUiMode.value = d.mode;
+    } catch (_) {}
+  }
+  refreshUiWindowMode();
+  if (selUiMode) {
+    selUiMode.onchange = async () => {
+      try {
+        const d = await api('/api/ui/window-mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: selUiMode.value, relaunch: false }),
+        }).then(r => r.json());
+        if (lblUiStatus && d.ok) lblUiStatus.textContent = `Saved: ${d.label}. Click "Switch Window Now" to swap immediately.`;
+      } catch (_) {
+        if (lblUiStatus) lblUiStatus.textContent = 'Failed to save window mode.';
+      }
+    };
+  }
+  if (btnUiApply && selUiMode) {
+    btnUiApply.onclick = async () => {
+      btnUiApply.disabled = true;
+      if (lblUiStatus) lblUiStatus.textContent = 'Switching Main Workspace window...';
+      try {
+        const d = await api('/api/ui/window-mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: selUiMode.value, relaunch: true }),
+        }).then(r => r.json());
+        if (lblUiStatus && d.ok) lblUiStatus.textContent = `Switching to ${d.label}...`;
+      } catch (_) {
+        if (lblUiStatus) lblUiStatus.textContent = 'Failed to switch window.';
+      } finally {
+        setTimeout(() => { btnUiApply.disabled = false; }, 1200);
+      }
+    };
+  }
   if (openBtn) {
     const _origOpenClick = openBtn.onclick;
-    openBtn.onclick = () => { if (_origOpenClick) _origOpenClick(); refreshCanvasesDbMode(); };
+    openBtn.onclick = () => { if (_origOpenClick) _origOpenClick(); refreshCanvasesDbMode(); refreshUiWindowMode(); };
   }
   if (chkSepCanvases) {
     chkSepCanvases.onchange = async () => {
@@ -4876,7 +4973,12 @@ load().then(() => {
         const statusTxt = k.revoked ? 'REVOKED' : (k.active ? 'ACTIVE' : 'EXPIRED');
         const statusCol = k.active ? '#6ee7b7' : '#fca5a5';
         const scopesTxt = (k.scopes || []).join(', ');
-        const cLimit = (k.canvas_ids && k.canvas_ids.length) ? ` · ${k.canvas_ids.length} specific canvas(es)` : ' · all canvases';
+        const limitParts = [];
+        if (k.canvas_ids && k.canvas_ids.length) limitParts.push(`${k.canvas_ids.length} canvas(es)`);
+        if (k.chat_ids && k.chat_ids.length) limitParts.push(`${k.chat_ids.length} chat(s)`);
+        if (k.memory_ids && k.memory_ids.length) limitParts.push(`${k.memory_ids.length} memory note(s)`);
+        if (k.skill_names && k.skill_names.length) limitParts.push(`${k.skill_names.length} skill(s)`);
+        const cLimit = limitParts.length ? ` · ${limitParts.join(', ')}` : ' · all in scope';
         const safeLabel = escapeDashboardHtml(k.label || k.id);
         const safeStatus = escapeDashboardHtml(statusTxt);
         const safeScopes = escapeDashboardHtml(scopesTxt);
@@ -4923,6 +5025,146 @@ load().then(() => {
       shareKeysListEl.innerHTML = '<div style="font-size:11.5px;color:#fca5a5;">Could not load share keys.</div>';
     }
   }
+  const sharePickerState = {
+    open: false,
+    tab: 'canvases',
+    loadedWs: '',
+    options: { canvases: [], chats: [], memory: [], skills: [] },
+    selected: { canvases: new Set(), chats: new Set(), memory: new Set(), skills: new Set() },
+  };
+  const btnToggleSharePicker = document.getElementById('btn-toggle-share-picker');
+  const sharePickerPanel = document.getElementById('share-picker-panel');
+  const sharePickerList = document.getElementById('share-picker-list');
+  const sharePickerFilter = document.getElementById('inp-share-picker-filter');
+  const sharePickerSummary = document.getElementById('share-picker-summary');
+  const btnSharePickerClear = document.getElementById('btn-share-picker-clear');
+
+  function updateSharePickerSummary() {
+    const parts = [];
+    if (sharePickerState.selected.canvases.size) parts.push(`${sharePickerState.selected.canvases.size} canvas(es)`);
+    if (sharePickerState.selected.chats.size) parts.push(`${sharePickerState.selected.chats.size} chat(s)`);
+    if (sharePickerState.selected.memory.size) parts.push(`${sharePickerState.selected.memory.size} memory note(s)`);
+    if (sharePickerState.selected.skills.size) parts.push(`${sharePickerState.selected.skills.size} skill(s)`);
+    if (sharePickerSummary) {
+      sharePickerSummary.textContent = parts.length
+        ? `Picked: ${parts.join(' · ')}`
+        : 'No specific items picked (shares all items in checked scopes)';
+      sharePickerSummary.style.color = parts.length ? '#7dd3fc' : '#94a3b8';
+    }
+    document.querySelectorAll('.share-picker-tab').forEach((btn) => {
+      const t = btn.dataset.tab;
+      const cnt = sharePickerState.selected[t]?.size || 0;
+      const lbl = t.charAt(0).toUpperCase() + t.slice(1);
+      btn.textContent = cnt ? `${lbl} (${cnt})` : lbl;
+      const active = t === sharePickerState.tab;
+      btn.style.background = active ? '#1e3a5f' : '#161b26';
+      btn.style.color = active ? '#e0f2fe' : '#94a3b8';
+      btn.style.borderColor = active ? '#2563eb' : '#2d3748';
+    });
+  }
+
+  function renderSharePickerList() {
+    if (!sharePickerList) return;
+    const tab = sharePickerState.tab;
+    const q = (sharePickerFilter?.value || '').trim().toLowerCase();
+    const items = sharePickerState.options[tab] || [];
+    const sel = sharePickerState.selected[tab];
+    const filtered = q
+      ? items.filter((it) => {
+          const hay = `${it.title || ''} ${it.name || ''} ${it.id || ''} ${it.source || ''} ${it.category || ''} ${it.description || ''}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : items;
+    sharePickerList.replaceChildren();
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'color:#64748b;padding:6px;font-size:11px;';
+      empty.textContent = items.length ? 'No matching items.' : `No ${tab} found in this workspace.`;
+      sharePickerList.append(empty);
+      return;
+    }
+    const scopeChkId = `chk-scope-${tab}`;
+    for (const it of filtered.slice(0, 150)) {
+      const val = tab === 'skills' ? String(it.name) : String(it.id);
+      const row = document.createElement('label');
+      row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:4px;background:#131823;cursor:pointer;color:#e2e8f0;';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = sel.has(val);
+      cb.onchange = () => {
+        if (cb.checked) {
+          sel.add(val);
+          const sc = document.getElementById(scopeChkId);
+          if (sc) sc.checked = true;
+        } else {
+          sel.delete(val);
+        }
+        updateSharePickerSummary();
+      };
+      const titleSpan = document.createElement('span');
+      titleSpan.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+      titleSpan.textContent = tab === 'skills' ? it.name : (it.title || val);
+      const metaSpan = document.createElement('span');
+      metaSpan.style.cssText = 'color:#64748b;font-size:10px;white-space:nowrap;';
+      if (tab === 'canvases') metaSpan.textContent = it.type || '';
+      else if (tab === 'chats') metaSpan.textContent = `${it.source || ''} · ${it.n_msgs || 0} msgs`;
+      else if (tab === 'memory') metaSpan.textContent = it.category || `#${it.id}`;
+      else metaSpan.textContent = (it.description || '').slice(0, 36);
+      row.append(cb, titleSpan, metaSpan);
+      sharePickerList.append(row);
+    }
+  }
+
+  async function loadSharePickerOptions(force = false) {
+    const ws = (typeof wsSel !== 'undefined' && wsSel?.value) ? wsSel.value : 'default';
+    if (!force && sharePickerState.loadedWs === ws) {
+      renderSharePickerList();
+      return;
+    }
+    if (sharePickerList) sharePickerList.innerHTML = '<div style="color:#94a3b8;padding:6px;font-size:11px;">Loading items…</div>';
+    try {
+      const r = await api(`/api/share-keys/picker-options?workspace=${encodeURIComponent(ws)}&limit=300`);
+      const d = await r.json();
+      if (d && d.ok) {
+        sharePickerState.options = {
+          canvases: d.canvases || [],
+          chats: d.chats || [],
+          memory: d.memory || [],
+          skills: d.skills || [],
+        };
+        sharePickerState.loadedWs = ws;
+      }
+    } catch (_) {}
+    renderSharePickerList();
+    updateSharePickerSummary();
+  }
+
+  if (btnToggleSharePicker && sharePickerPanel) {
+    btnToggleSharePicker.onclick = () => {
+      sharePickerState.open = !sharePickerState.open;
+      sharePickerPanel.style.display = sharePickerState.open ? 'block' : 'none';
+      btnToggleSharePicker.textContent = sharePickerState.open ? '▲ Hide item picker' : '🎯 Pick specific items…';
+      if (sharePickerState.open) loadSharePickerOptions(false);
+    };
+  }
+  document.querySelectorAll('.share-picker-tab').forEach((btn) => {
+    btn.onclick = () => {
+      sharePickerState.tab = btn.dataset.tab || 'canvases';
+      updateSharePickerSummary();
+      renderSharePickerList();
+    };
+  });
+  if (sharePickerFilter) {
+    sharePickerFilter.oninput = () => renderSharePickerList();
+  }
+  if (btnSharePickerClear) {
+    btnSharePickerClear.onclick = () => {
+      Object.values(sharePickerState.selected).forEach((s) => s.clear());
+      updateSharePickerSummary();
+      renderSharePickerList();
+    };
+  }
+
   if (btnCreateShareKey) {
     btnCreateShareKey.onclick = async () => {
       const scopes = [];
@@ -4930,22 +5172,30 @@ load().then(() => {
       if (document.getElementById('chk-scope-chats')?.checked) scopes.push('chats');
       if (document.getElementById('chk-scope-memory')?.checked) scopes.push('memory');
       if (document.getElementById('chk-scope-skills')?.checked) scopes.push('skills');
-      const rawIds = (document.getElementById('inp-share-canvas-ids')?.value || '').trim();
-      const canvas_ids = rawIds ? rawIds.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const canvas_ids = Array.from(sharePickerState.selected.canvases);
+      const chat_ids = Array.from(sharePickerState.selected.chats);
+      const memory_ids = Array.from(sharePickerState.selected.memory).map((x) => Number(x)).filter((n) => Number.isFinite(n));
+      const skill_names = Array.from(sharePickerState.selected.skills);
       const expRaw = (document.getElementById('inp-share-expires')?.value || '').trim();
       const ws = (typeof wsSel !== 'undefined' && wsSel?.value) ? wsSel.value : 'default';
       await api('/api/share-keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          label: (document.getElementById('inp-share-label')?.value || '').trim() || 'Shared Canvases (Read-Only)',
+          label: (document.getElementById('inp-share-label')?.value || '').trim() || 'Shared Items (Read-Only)',
           scopes: scopes.length ? scopes : ['canvases'],
           canvas_ids,
+          chat_ids,
+          memory_ids,
+          skill_names,
           workspace: ws,
           expires_days: expRaw ? Number(expRaw) : null,
         }),
       });
       if (document.getElementById('inp-share-label')) document.getElementById('inp-share-label').value = '';
+      Object.values(sharePickerState.selected).forEach((s) => s.clear());
+      updateSharePickerSummary();
+      if (sharePickerState.open) renderSharePickerList();
       loadShareKeys();
     };
     loadShareKeys();

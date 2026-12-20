@@ -156,6 +156,51 @@ class TestReadOnlyShareKeys(unittest.TestCase):
             self.assertIsNotNone(verified)
             self.assertEqual(verified["label"], "Env Isolated Key")
 
+    def test_scoped_chat_memory_and_picker_options(self):
+        self.con.execute(
+            "INSERT INTO chats (id, source, title, started, updated, n_msgs, workspace) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("chat-2", "claude", "Private Thread", "2026-12-16T00:00:00Z", "2026-12-16T01:00:00Z", 1, "default"),
+        )
+        self.con.execute(
+            "INSERT INTO memory_notes (id, title, content, category, status, workspace, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (101, "Public Note", "Allowed memory", "general", "active", "default", "2026-12-16T01:00:00Z", "2026-12-16T01:00:00Z"),
+        )
+        self.con.execute(
+            "INSERT INTO memory_notes (id, title, content, category, status, workspace, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (102, "Secret Note", "Hidden memory", "general", "active", "default", "2026-12-16T01:05:00Z", "2026-12-16T01:05:00Z"),
+        )
+        self.con.commit()
+
+        # Picker options endpoint returns selectable canvases, chats, and memory notes
+        r_opts = self.client.get("/api/share-keys/picker-options?workspace=default")
+        self.assertEqual(r_opts.status_code, 200, r_opts.text)
+        opts = r_opts.json()
+        self.assertTrue(opts["ok"])
+        self.assertIn("chat-1", {c["id"] for c in opts["chats"]})
+        self.assertIn(101, {m["id"] for m in opts["memory"]})
+
+        # Create a key scoped specifically to chat-1 and memory note 101
+        key = share_keys.create_share_key(
+            label="Scoped Chat + Memory",
+            scopes=["chats", "memory"],
+            chat_ids=["chat-1"],
+            memory_ids=[101],
+            workspace="default",
+            store_path=self.keys_path,
+        )
+        tok = key["token"]
+
+        r_chats = self.client.get(f"/api/public/chats?token={tok}")
+        self.assertEqual(r_chats.status_code, 200)
+        self.assertEqual([c["id"] for c in r_chats.json()["chats"]], ["chat-1"])
+
+        self.assertEqual(self.client.get(f"/api/public/chats/chat-1?token={tok}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/public/chats/chat-2?token={tok}").status_code, 404)
+
+        r_mem = self.client.get(f"/api/public/memory?token={tok}")
+        self.assertEqual(r_mem.status_code, 200)
+        self.assertEqual([n["id"] for n in r_mem.json()["notes"]], [101])
+
 
 if __name__ == "__main__":
     unittest.main()

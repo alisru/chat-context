@@ -167,6 +167,9 @@ def create_share_key(
     label: str = "Shared Canvases (Read-Only)",
     scopes: Optional[list[str]] = None,
     canvas_ids: Optional[list[str]] = None,
+    chat_ids: Optional[list[str]] = None,
+    memory_ids: Optional[list[int]] = None,
+    skill_names: Optional[list[str]] = None,
     topic_ids: Optional[list[int]] = None,
     workspace: str = "default",
     expires_days: Optional[int] = None,
@@ -175,6 +178,14 @@ def create_share_key(
     path = _store_path(store_path)
     clean_scopes = normalize_scopes(scopes)
     clean_canvas_ids = [str(c).strip() for c in (canvas_ids or []) if str(c).strip()]
+    clean_chat_ids = [str(c).strip() for c in (chat_ids or []) if str(c).strip()]
+    clean_memory_ids: list[int] = []
+    for mid in (memory_ids or []):
+        try:
+            clean_memory_ids.append(int(mid))
+        except (TypeError, ValueError):
+            pass
+    clean_skill_names = [str(s).strip() for s in (skill_names or []) if str(s).strip()]
     clean_topic_ids: list[int] = []
     for tid in (topic_ids or []):
         try:
@@ -198,6 +209,9 @@ def create_share_key(
         "token": "ctx_ro_" + secrets.token_urlsafe(24),
         "scopes": clean_scopes,
         "canvas_ids": clean_canvas_ids,
+        "chat_ids": clean_chat_ids,
+        "memory_ids": clean_memory_ids,
+        "skill_names": clean_skill_names,
         "topic_ids": clean_topic_ids,
         "workspace": ws,
         "readonly": True,

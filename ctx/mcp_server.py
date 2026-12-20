@@ -4447,6 +4447,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
             return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
         from . import skills_library
         listing = skills_library.list_skills(include_local_agents=False)
+        ro_skills = {str(s).strip().lower() for s in ((key_rec or {}).get("skill_names") or []) if str(s).strip()}
         resources = [
             {
                 "uri": s["uri"],
@@ -4455,6 +4456,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 "mimeType": "text/markdown",
             }
             for s in listing.get("skills", [])
+            if not ro_skills or str(s.get("name") or "").strip().lower() in ro_skills
         ]
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": resources}}
     if method == "resources/read":
@@ -4463,6 +4465,9 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
         from . import skills_library
         uri = str(params.get("uri") or "")
         slug = uri[len("skill://"):] if uri.startswith("skill://") else uri
+        ro_skills = {str(s).strip().lower() for s in ((key_rec or {}).get("skill_names") or []) if str(s).strip()}
+        if ro_skills and slug.strip().lower() not in ro_skills:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Skill outside share key scope"}}
         res = skills_library.get_skill(slug, include_resources=False, include_local_agents=False)
         if not res.get("ok"):
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": res.get("error", "Skill not found")}}
@@ -4515,19 +4520,27 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 if tname == "get_skill":
                     targs["include_local_agents"] = False
                 ro_topics = [int(t) for t in ((key_rec or {}).get("topic_ids") or []) if str(t).isdigit()]
+                ro_chats = {str(c).strip() for c in ((key_rec or {}).get("chat_ids") or []) if str(c).strip()}
+                ro_memory = {int(m) for m in ((key_rec or {}).get("memory_ids") or []) if str(m).isdigit()}
+                ro_skills = {str(s).strip().lower() for s in ((key_rec or {}).get("skill_names") or []) if str(s).strip()}
                 ro_ws = str((key_rec or {}).get("workspace") or "").strip()
-                if tname == "get_chat":
-                    mode_val = str(targs.get("mode") or "single").strip().lower()
-                    if mode_val not in {"", "single", "recent_turns", "turns"}:
-                        return {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32003,
-                                "message": f"Read-only share key does not permit get_chat mode '{mode_val}'",
-                            },
-                        }
-                    if ro_ws or ro_topics:
+                if tname == "get_skill" and ro_skills:
+                    req_skill = str(targs.get("name") or "").strip().lower()
+                    if req_skill not in ro_skills:
+                        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Skill outside share key scope"}}
+                if tname in ("get_chat", "get_digest"):
+                    if tname == "get_chat":
+                        mode_val = str(targs.get("mode") or "single").strip().lower()
+                        if mode_val not in {"", "single", "recent_turns", "turns"}:
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32003,
+                                    "message": f"Read-only share key does not permit get_chat mode '{mode_val}'",
+                                },
+                            }
+                    if ro_ws or ro_topics or ro_chats:
                         chk_con = con_override if con_override is not None else connect(workspace=targs["workspace"])
                         try:
                             target_cid, _ = _resolve_chat_id(
@@ -4536,6 +4549,8 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                                 url=str(targs.get("url") or ""),
                                 chat_name=str(targs.get("chat_name") or targs.get("title") or ""),
                             )
+                            if ro_chats and (not target_cid or target_cid not in ro_chats):
+                                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Chat outside share key chat_ids scope"}}
                             if target_cid:
                                 crow = chk_con.execute(
                                     "SELECT COALESCE(workspace, 'default'), topic_id FROM chats WHERE id = ?",
@@ -4552,14 +4567,37 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 if tname in ("search_chats", "list_recent") and len(ro_topics) == 1:
                     targs["topic_id"] = ro_topics[0]
                 out = _call_tool(tname, targs)
-                if tname in ("search_chats", "list_recent") and ro_topics and isinstance(out, dict):
+                if tname in ("search_chats", "list_recent") and (ro_topics or ro_chats) and isinstance(out, dict):
                     allowed_tset = set(ro_topics)
                     for lk in ("results", "chats", "items"):
                         if isinstance(out.get(lk), list):
+                            filtered_items = []
+                            for item in out[lk]:
+                                if not isinstance(item, dict):
+                                    continue
+                                item_cid = str(item.get("chat_id") or item.get("id") or "").strip()
+                                if ro_chats and item_cid not in ro_chats:
+                                    continue
+                                if allowed_tset and (item.get("topic_id") is None or int(item["topic_id"]) not in allowed_tset):
+                                    continue
+                                filtered_items.append(item)
+                            out[lk] = filtered_items
+                if tname == "list_memory_notes" and ro_memory and isinstance(out, dict):
+                    for lk in ("notes", "items", "results"):
+                        if isinstance(out.get(lk), list):
                             out[lk] = [
                                 item for item in out[lk]
-                                if isinstance(item, dict) and item.get("topic_id") is not None and int(item["topic_id"]) in allowed_tset
+                                if isinstance(item, dict) and str(item.get("id") or "").isdigit() and int(item["id"]) in ro_memory
                             ]
+                            if "count" in out:
+                                out["count"] = len(out[lk])
+                if tname == "list_skills" and ro_skills and isinstance(out, dict) and isinstance(out.get("skills"), list):
+                    out["skills"] = [
+                        s for s in out["skills"]
+                        if isinstance(s, dict) and str(s.get("name") or "").strip().lower() in ro_skills
+                    ]
+                    if "count" in out:
+                        out["count"] = len(out["skills"])
             res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
             if isinstance(out, dict) and out.get("error"):
                 res_payload["isError"] = True

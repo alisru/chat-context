@@ -1161,6 +1161,70 @@ def api_list_share_keys(request: Request):
     }
 
 
+@app.get("/api/share-keys/picker-options")
+def api_share_keys_picker_options(workspace: str = "default", q: str = "", limit: int = 200, con=Depends(get_con)):
+    """Return selectable canvases, chats, memory notes, and skills for the Share Key picker UI."""
+    from . import skills_library
+    ws = (workspace or "default").strip() or "default"
+    q_clean = (q or "").strip()
+    lim = max(1, min(int(limit or 200), 500))
+    like = f"%{q_clean}%"
+
+    cv_clauses = ["COALESCE(workspace, 'default') = ?"]
+    cv_params: list = [ws]
+    if q_clean:
+        cv_clauses.append("(title LIKE ? OR id LIKE ?)")
+        cv_params.extend([like, like])
+    canvases = [
+        dict(r)
+        for r in con.execute(
+            f"SELECT id, title, type, updated FROM canvases WHERE {' AND '.join(cv_clauses)} ORDER BY updated DESC LIMIT ?",
+            tuple(cv_params) + (lim,),
+        ).fetchall()
+    ]
+
+    ch_clauses = ["COALESCE(workspace, 'default') = ?"]
+    ch_params: list = [ws]
+    if q_clean:
+        ch_clauses.append("(title LIKE ? OR id LIKE ?)")
+        ch_params.extend([like, like])
+    chats = [
+        dict(r)
+        for r in con.execute(
+            f"SELECT id, title, source, updated, n_msgs FROM chats WHERE {' AND '.join(ch_clauses)} ORDER BY updated DESC LIMIT ?",
+            tuple(ch_params) + (lim,),
+        ).fetchall()
+    ]
+
+    mem_clauses = ["COALESCE(workspace, 'default') = ?", "COALESCE(status, 'active') = 'active'"]
+    mem_params: list = [ws]
+    if q_clean:
+        mem_clauses.append("(title LIKE ? OR content LIKE ? OR category LIKE ?)")
+        mem_params.extend([like, like, like])
+    memory = [
+        dict(r)
+        for r in con.execute(
+            f"SELECT id, title, category, updated FROM memory_notes WHERE {' AND '.join(mem_clauses)} ORDER BY updated DESC LIMIT ?",
+            tuple(mem_params) + (lim,),
+        ).fetchall()
+    ]
+
+    raw_skills = skills_library.list_skills(query=q_clean, include_local_agents=False).get("skills", [])
+    skills = [
+        {"name": str(s.get("name") or ""), "description": str(s.get("description") or "")[:120]}
+        for s in raw_skills[:lim]
+        if s.get("name")
+    ]
+    return {
+        "ok": True,
+        "workspace": ws,
+        "canvases": canvases,
+        "chats": chats,
+        "memory": memory,
+        "skills": skills,
+    }
+
+
 @app.post("/api/share-keys")
 def api_create_share_key(request: Request, body: dict = Body(default={})):
     from .share_keys import create_share_key
@@ -1169,6 +1233,9 @@ def api_create_share_key(request: Request, body: dict = Body(default={})):
         label=str(b.get("label") or "Shared Canvases (Read-Only)"),
         scopes=b.get("scopes") or ["canvases"],
         canvas_ids=b.get("canvas_ids") or [],
+        chat_ids=b.get("chat_ids") or [],
+        memory_ids=b.get("memory_ids") or [],
+        skill_names=b.get("skill_names") or [],
         topic_ids=b.get("topic_ids") or [],
         workspace=str(b.get("workspace") or "default"),
         expires_days=b.get("expires_days"),
@@ -1255,6 +1322,11 @@ def api_public_chats(request: Request, q: str = "", limit: int = 30, con=Depends
     limit = max(1, min(int(limit or 30), 100))
     clauses = ["COALESCE(workspace, 'default') = ?"]
     params: list = [str(key_rec.get("workspace") or "default")]
+    chat_ids = [str(c).strip() for c in (key_rec.get("chat_ids") or []) if str(c).strip()]
+    if chat_ids:
+        ph = ",".join("?" for _ in chat_ids)
+        clauses.append(f"id IN ({ph})")
+        params.extend(chat_ids)
     topic_ids = [int(t) for t in (key_rec.get("topic_ids") or []) if str(t).strip().isdigit()]
     if topic_ids:
         ph = ",".join("?" for _ in topic_ids)
@@ -1273,6 +1345,9 @@ def api_public_chats(request: Request, q: str = "", limit: int = 30, con=Depends
 @app.get("/api/public/chats/{chat_id}")
 def api_public_chat_detail(chat_id: str, request: Request, con=Depends(get_con)):
     key_rec = _require_share_key(request, "chats")
+    chat_ids = [str(c).strip() for c in (key_rec.get("chat_ids") or []) if str(c).strip()]
+    if chat_ids and chat_id not in set(chat_ids):
+        raise HTTPException(404, "Chat not found or not permitted by this share key")
     clauses = ["id = ?", "COALESCE(workspace, 'default') = ?"]
     params: list = [chat_id, str(key_rec.get("workspace") or "default")]
     topic_ids = [int(t) for t in (key_rec.get("topic_ids") or []) if str(t).strip().isdigit()]
@@ -1304,26 +1379,40 @@ def api_public_chat_detail(chat_id: str, request: Request, con=Depends(get_con))
 def api_public_memory(request: Request, limit: int = 50, con=Depends(get_con)):
     key_rec = _require_share_key(request, "memory")
     limit = max(1, min(int(limit or 50), 200))
+    clauses = ["COALESCE(workspace, 'default') = ?", "COALESCE(status, 'active') = 'active'"]
+    params: list = [str(key_rec.get("workspace") or "default")]
+    memory_ids = [int(m) for m in (key_rec.get("memory_ids") or []) if str(m).strip().isdigit()]
+    if memory_ids:
+        ph = ",".join("?" for _ in memory_ids)
+        clauses.append(f"id IN ({ph})")
+        params.extend(memory_ids)
     rows = con.execute(
-        "SELECT id, title, content, tags, category, status, updated FROM memory_notes "
-        "WHERE COALESCE(workspace, 'default') = ? AND COALESCE(status, 'active') = 'active' "
-        "ORDER BY updated DESC LIMIT ?",
-        (str(key_rec.get("workspace") or "default"), limit),
+        f"SELECT id, title, content, tags, category, status, updated FROM memory_notes "
+        f"WHERE {' AND '.join(clauses)} "
+        f"ORDER BY updated DESC LIMIT ?",
+        tuple(params) + (limit,),
     ).fetchall()
     return {"readonly": True, "count": len(rows), "notes": [dict(r) for r in rows]}
 
 
 @app.get("/api/public/skills")
 def api_public_skills(request: Request):
-    _require_share_key(request, "skills")
+    key_rec = _require_share_key(request, "skills")
     from . import skills_library
     listing = skills_library.list_skills(include_local_agents=False)
-    return {"readonly": True, "skills": listing.get("skills", [])}
+    skills = listing.get("skills", [])
+    allowed_skills = {str(s).strip().lower() for s in (key_rec.get("skill_names") or []) if str(s).strip()}
+    if allowed_skills:
+        skills = [s for s in skills if str(s.get("name") or "").strip().lower() in allowed_skills]
+    return {"readonly": True, "skills": skills}
 
 
 @app.get("/api/public/skills/{skill_name}")
 def api_public_skill_detail(skill_name: str, request: Request):
-    _require_share_key(request, "skills")
+    key_rec = _require_share_key(request, "skills")
+    allowed_skills = {str(s).strip().lower() for s in (key_rec.get("skill_names") or []) if str(s).strip()}
+    if allowed_skills and skill_name.strip().lower() not in allowed_skills:
+        raise HTTPException(404, "Skill not found or not permitted by this share key")
     from . import skills_library
     res = skills_library.get_skill(skill_name, include_resources=False, include_local_agents=False)
     if not res.get("ok"):
@@ -3126,6 +3215,46 @@ def api_sync_push(body: dict = Body(default={}), con=Depends(get_con)):
         url=str(body.get("url") or ""),
         device=str(body.get("device") or "mobile"),
     )
+
+
+@app.get("/api/ui/window-mode")
+def api_get_ui_window_mode():
+    """Return the configured desktop UI window mode from config.json."""
+    import json
+    from .control_panel import _UI_WINDOW_MODES, get_ui_window_mode
+    root_dir = Path(__file__).resolve().parent.parent
+    mode = get_ui_window_mode(root_dir)
+    return {
+        "ok": True,
+        "mode": mode,
+        "modes": [{"id": k, "label": v} for k, v in _UI_WINDOW_MODES.items()],
+    }
+
+
+@app.post("/api/ui/window-mode")
+def api_set_ui_window_mode(body: dict = Body(default={})):
+    """Save ui_window_mode to config.json and optionally switch the live Main Workspace window."""
+    import json
+    from .control_panel import _UI_WINDOW_MODES, set_ui_window_mode
+    root_dir = Path(__file__).resolve().parent.parent
+    mode = str(body.get("mode") or "").strip().lower()
+    if mode not in _UI_WINDOW_MODES:
+        raise HTTPException(status_code=400, detail=f"Invalid mode: {mode}")
+    saved = set_ui_window_mode(root_dir, mode)
+    relaunch = bool(body.get("relaunch", False))
+    if relaunch:
+        cmd_path = root_dir / "data" / "supervisor_cmd.json"
+        cmd_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd_path.write_text(
+            json.dumps({"action": "relaunch_workspace", "mode": saved, "ts": time.time()}, indent=2),
+            encoding="utf-8",
+        )
+    return {
+        "ok": True,
+        "mode": saved,
+        "label": _UI_WINDOW_MODES[saved],
+        "relaunched": relaunch,
+    }
 
 
 @app.post("/api/control-panel/action")

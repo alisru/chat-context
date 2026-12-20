@@ -401,6 +401,54 @@ def stop_dev_runner_process(proc: subprocess.Popen | None, log_cb: Callable[[str
     return True
 
 
+_UI_WINDOW_MODES: dict[str, str] = {
+    "webview2": "WebView2 (Standalone)",
+    "app_shared": "App Window (Shared Browser)",
+    "app_isolated": "App Window (Isolated Profile)",
+    "browser": "Browser Tab",
+}
+_UI_MODE_LABELS: dict[str, str] = {v: k for k, v in _UI_WINDOW_MODES.items()}
+
+
+def get_ui_window_mode(root_dir: Path | None = None) -> str:
+    """Return configured UI window mode from env or config.json (default 'webview2')."""
+    env_mode = os.environ.get("CHAT_CONTEXT_UI_MODE", "").strip().lower()
+    if env_mode in _UI_WINDOW_MODES:
+        return env_mode
+    base = root_dir or ROOT_DIR
+    cfg_path = base / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                raw = str(cfg.get("ui_window_mode") or "").strip().lower()
+                if raw in _UI_WINDOW_MODES:
+                    return raw
+        except Exception:
+            pass
+    return "webview2"
+
+
+def set_ui_window_mode(root_dir: Path | None, mode: str) -> str:
+    """Persist ``ui_window_mode`` into config.json and return the normalized mode."""
+    norm = str(mode or "").strip().lower()
+    if norm not in _UI_WINDOW_MODES:
+        norm = "webview2"
+    base = root_dir or ROOT_DIR
+    cfg_path = base / "config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+    cfg["ui_window_mode"] = norm
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return norm
+
+
 def open_app_popup(
     url: str,
     width: int = 1220,
@@ -408,13 +456,26 @@ def open_app_popup(
     profile_dir: Path | None = None,
     title: str = "Chat Context",
     prefer_pywebview: bool = True,
+    mode: str | None = None,
 ) -> subprocess.Popen | None:
-    """Open a specific Canvas/App URL in a clean standalone native window.
+    """Open a specific Canvas/App URL in a standalone window or browser tab.
 
-    Tries pywebview (Edge/WebView2 on Windows, zero browser chrome) first when
-    installed, and falls back to a Chromium ``--app=`` popup window or the
-    default system browser.
+    Modes (persisted as ``ui_window_mode`` in ``config.json``):
+      - ``webview2``: pywebview native WebView2 window (zero browser chrome).
+      - ``app_shared``: Chromium ``--app=`` window sharing your open browser profile (low RAM).
+      - ``app_isolated``: Chromium ``--app=`` window with its own ``--user-data-dir`` profile.
+      - ``browser``: Regular tab in your default system browser.
     """
+    eff_mode = (mode or get_ui_window_mode(ROOT_DIR)).strip().lower()
+    if eff_mode not in _UI_WINDOW_MODES:
+        eff_mode = "webview2"
+    if not prefer_pywebview and eff_mode == "webview2":
+        eff_mode = "app_shared"
+
+    if eff_mode == "browser":
+        webbrowser.open(url)
+        return None
+
     kwargs: dict[str, Any] = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -422,7 +483,7 @@ def open_app_popup(
     if platform.system().lower() == "windows":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    if prefer_pywebview and has_pywebview():
+    if eff_mode == "webview2" and has_pywebview():
         cmd = [
             _window_python_exe(),
             "-m",
@@ -442,14 +503,16 @@ def open_app_popup(
     browser = find_chromium_binary()
     if browser:
         cmd = [browser, f"--app={url}", f"--window-size={width},{height}", "--new-window"]
-        if profile_dir is not None:
-            profile_dir.mkdir(parents=True, exist_ok=True)
+        if eff_mode == "app_isolated":
+            import tempfile
+            eff_profile = profile_dir or (Path(tempfile.gettempdir()) / "chat_context_app_window_profile")
+            eff_profile.mkdir(parents=True, exist_ok=True)
             cmd.extend([
-                f"--user-data-dir={profile_dir}",
+                f"--user-data-dir={eff_profile}",
                 "--no-first-run",
                 "--no-default-browser-check",
             ])
-        return subprocess.Popen(cmd, **kwargs)
+        return subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
     else:
         webbrowser.open(url)
         return None
@@ -875,6 +938,23 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     right2 = tk.Frame(row2, bg=PANEL)
     right2.pack(side="right")
+    tk.Label(right2, text="UI:", bg=PANEL, fg=MUTED, font=("Consolas", 8)).pack(side="left", padx=(0, 3))
+    ui_mode_var = tk.StringVar(value=_UI_WINDOW_MODES.get(get_ui_window_mode(ctrl.root_dir), _UI_WINDOW_MODES["webview2"]))
+    ui_mode_combo = ttk.Combobox(
+        right2,
+        textvariable=ui_mode_var,
+        values=list(_UI_WINDOW_MODES.values()),
+        state="readonly",
+        width=26,
+    )
+    ui_mode_combo.pack(side="left", padx=(0, 6))
+
+    def _on_ui_mode_change(_ev: Any = None) -> None:
+        chosen = _UI_MODE_LABELS.get(ui_mode_var.get(), "webview2")
+        saved = set_ui_window_mode(ctrl.root_dir, chosen)
+        log_q.put(f"[ui] Window mode set to: {_UI_WINDOW_MODES[saved]} (applies on next open / launch)")
+
+    ui_mode_combo.bind("<<ComboboxSelected>>", _on_ui_mode_change)
     make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
 
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
@@ -1278,6 +1358,38 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     elif act_name == "shutdown_all":
                         root.after(0, lambda: shutdown_app(force=True))
                         return
+                    elif act_name == "relaunch_workspace":
+                        new_mode = str(raw_cmd.get("mode") or get_ui_window_mode(ctrl.root_dir)).strip().lower()
+                        if new_mode in _UI_WINDOW_MODES:
+                            set_ui_window_mode(ctrl.root_dir, new_mode)
+                        else:
+                            new_mode = get_ui_window_mode(ctrl.root_dir)
+                        log_q.put(f"[ui] Switching Main Workspace to: {_UI_WINDOW_MODES[new_mode]}")
+                        old_p = main_app_proc.get("proc")
+                        main_app_proc["proc"] = None
+                        if old_p is not None and old_p.poll() is None:
+                            try:
+                                if platform.system().lower() == "windows":
+                                    subprocess.run(
+                                        ["taskkill", "/F", "/T", "/PID", str(old_p.pid)],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=5,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                    )
+                                else:
+                                    old_p.terminate()
+                            except Exception:
+                                pass
+                        def _launch_new_ui(m: str = new_mode) -> None:
+                            try:
+                                if "ui_mode_var" in locals() or True:
+                                    ui_mode_var.set(_UI_WINDOW_MODES.get(m, _UI_WINDOW_MODES["webview2"]))
+                            except Exception:
+                                pass
+                            new_p = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, mode=m)
+                            main_app_proc["proc"] = new_p
+                        root.after(250, _launch_new_ui)
                     elif act_name == "show_console":
                         def _show_front() -> None:
                             root.deiconify()
@@ -1612,17 +1724,23 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             while time.time() < deadline and not is_port_open(port):
                 time.sleep(0.25)
             if is_port_open(port):
-                log_q.put(f"[ui] Opening Main Workspace window: {ctrl.base_url}/")
+                ui_mode = get_ui_window_mode(ctrl.root_dir)
+                log_q.put(f"[ui] Opening Main Workspace ({_UI_WINDOW_MODES[ui_mode]}): {ctrl.base_url}/")
                 import tempfile
-                prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile"
-                proc = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof)
+                prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile" if ui_mode == "app_isolated" else None
+                proc = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof, mode=ui_mode)
                 main_app_proc["proc"] = proc
-                if proc is not None:
+                if proc is not None and ui_mode in ("webview2", "app_isolated"):
                     proc.wait()
                     # Main Workspace closed — close Console and shut down server/tunnel
                     root.after(0, shutdown_app)
                 else:
-                    log_q.put("[ui] Main Workspace popup returned no process; showing Console.")
+                    # In shared-browser / tab mode, the launched process hands off to the browser
+                    # and exits immediately — keep Console alive so the server stays running.
+                    if proc is None:
+                        log_q.put("[ui] Opened in browser; keeping Console running.")
+                    else:
+                        log_q.put("[ui] Opened in shared browser app window; keeping Console running.")
                     root.after(0, _restore_console)
             else:
                 log_q.put(f"[ui] Server did not open port {port} in time; showing Console.")
