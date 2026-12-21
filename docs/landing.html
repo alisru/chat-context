@@ -764,9 +764,9 @@ python setup_sync.py --status</pre>
         },
         {
           icon: "cpu",
-          badge: "~60 MB RAM",
+          badge: "~80–225 MB (Shared)",
           title: "Zero Docker. Zero Cloud Lock-In.",
-          desc: "Runs on pure Python 3.10+ with portable chats.sqlite + optional separate scribe.sqlite (CHAT_CONTEXT_SCRIBE_DB / scribe_db_path) you can back up, grep, or move anywhere."
+          desc: "Server idles at ~80–110 MB WS (ONNX embed worker runs in a separate subprocess and exits when idle); ~200–225 MB WS with Control Panel, tunnel & Shared Browser app window, or ~645–750 MB WS with an isolated Edge/WebView2 window."
         },
         {
           icon: "key-round",
@@ -792,7 +792,7 @@ python setup_sync.py --status</pre>
       },
       {
         q: "Do I need Docker, Postgres, or an OpenAI embedding API key?",
-        a: "None of them. Chat Context runs on Python 3.10+ with just 5 lightweight packages (FastAPI, Uvicorn, FastEmbed, NumPy, BeautifulSoup4) + embedded SQLite WAL, sits at ~200–320 MB idle working set (~62 MB cold start, auto-unloading ONNX models after 30s idle; spikes ~0.9–1.2 GB during active embedding), and runs local hybrid FTS5 + semantic vector search with zero paid API keys."
+        a: "None of them. Chat Context runs on Python 3.10+ with lightweight packages + embedded SQLite WAL and zero paid API keys. Measured Windows idle RAM (working set): server alone ~80–110 MB (ONNX embeddings run in an isolated subprocess that exits after 60s idle); server + Control Panel + ngrok + Shared Browser app window ~200–225 MB; Isolated Edge profile ~645 MB; standalone WebView2 ~750 MB."
       },
       {
         q: "What is the difference between Core Default (12 tools) and Full Mode (63 tools)?",

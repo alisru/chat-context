@@ -811,8 +811,34 @@ def mcp_readonly_http(request: Request, payload: dict = Body(...)):
     share_key = getattr(request.state, "share_key", None)
     if not share_key:
         raise HTTPException(401, "Valid read-only share key required")
-    from .mcp_server import handle_readonly_jsonrpc
-    resp = handle_readonly_jsonrpc(payload, share_key)
+    t0 = time.perf_counter()
+    method = payload.get("method", "") if isinstance(payload, dict) else ""
+    _record_mcp_client_info(payload, request)
+    resolved_agent = resolve_mcp_agent_id(payload, request)
+    meta = _mcp_call_log_meta(payload, request, agent_id=resolved_agent)
+    tag = _mcp_tool_tag(payload)
+    tag_suffix = f":{tag}" if tag else ""
+    if method == "tools/call":
+        print(f"{_ts_prefix()} [mcp/ro:start{tag_suffix}] method={method}{meta} ro=True", flush=True)
+    try:
+        from .mcp_server import handle_readonly_jsonrpc
+        resp = handle_readonly_jsonrpc(payload, share_key)
+    except Exception as exc:
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        import traceback as _tb
+        print(
+            f"{_ts_prefix()} [mcp/ro:err{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms exc={type(exc).__name__}: {exc}\n{_tb.format_exc()}",
+            flush=True,
+        )
+        raise
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    err_info = _mcp_extract_error_text(resp)
+    err_part = f" {err_info}" if err_info else ""
+    print(f"{_ts_prefix()} [mcp/ro{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+    if dt_ms >= 2000.0:
+        print(f"{_ts_prefix()} [mcp/ro:slow{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms{err_part}", flush=True)
+    elif err_info:
+        print(f"{_ts_prefix()} [mcp/ro:err{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms{err_part}", flush=True)
     sid = request.headers.get("mcp-session-id") or "chat-context-ro-1"
     if resp is None:
         return Response(status_code=202, headers={"Mcp-Session-Id": sid})
@@ -866,10 +892,29 @@ def _register_scoped_mcp_routes(tier: str):
         method = payload.get("method", "") if isinstance(payload, dict) else ""
         _record_mcp_client_info(payload, request)
         resolved_agent = resolve_mcp_agent_id(payload, request)
-        resp = handle_scoped_jsonrpc(payload, tier, default_agent_id=resolved_agent)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
         meta = _mcp_call_log_meta(payload, request, agent_id=resolved_agent)
-        print(f"[mcp/{tier}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}", flush=True)
+        tag = _mcp_tool_tag(payload)
+        tag_suffix = f":{tag}" if tag else ""
+        if method == "tools/call":
+            print(f"{_ts_prefix()} [mcp/{tier}:start{tag_suffix}] method={method}{meta}", flush=True)
+        try:
+            resp = handle_scoped_jsonrpc(payload, tier, default_agent_id=resolved_agent)
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            import traceback as _tb
+            print(
+                f"{_ts_prefix()} [mcp/{tier}:err{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms exc={type(exc).__name__}: {exc}\n{_tb.format_exc()}",
+                flush=True,
+            )
+            raise
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        err_info = _mcp_extract_error_text(resp)
+        err_part = f" {err_info}" if err_info else ""
+        print(f"{_ts_prefix()} [mcp/{tier}{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+        if dt_ms >= 2000.0:
+            print(f"{_ts_prefix()} [mcp/{tier}:slow{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms{err_part}", flush=True)
+        elif err_info:
+            print(f"{_ts_prefix()} [mcp/{tier}:err{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms{err_part}", flush=True)
         sid = request.headers.get("mcp-session-id") or f"chat-context-{tier}-1"
         if resp is None:
             return Response(status_code=202, headers={"Mcp-Session-Id": sid})
@@ -1546,8 +1591,13 @@ def tree(include_canvas_containers: bool = False, con=Depends(get_con)):
         dict(r)
         for r in con.execute(
             f"""SELECT c.id, c.title, c.source, c.updated, c.n_msgs, c.topic_id, c.url,
-                      (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) as n_canvases
+                      COALESCE(cv_counts.n_canvases, 0) as n_canvases
                FROM chats c
+               LEFT JOIN (
+                   SELECT chat_id, COUNT(*) AS n_canvases
+                   FROM canvases
+                   GROUP BY chat_id
+               ) cv_counts ON cv_counts.chat_id = c.id
                {where_sql}
                ORDER BY COALESCE(c.updated, datetime(c.src_mtime, 'unixepoch'), c.started) DESC"""
         )
@@ -3215,6 +3265,71 @@ def api_sync_push(body: dict = Body(default={}), con=Depends(get_con)):
         url=str(body.get("url") or ""),
         device=str(body.get("device") or "mobile"),
     )
+
+
+_OPTIONAL_DEPS: dict[str, dict[str, str]] = {
+    "pystray": {
+        "pip": "pystray",
+        "module": "pystray",
+        "label": "System Tray Icon",
+        "desc": "Adds Chat Context to the Windows notification tray overflow menu.",
+    },
+    "pywebview": {
+        "pip": "pywebview",
+        "module": "webview",
+        "label": "Native WebView2 Window",
+        "desc": "Enables the standalone WebView2 desktop window mode.",
+    },
+}
+
+
+@app.get("/api/system/optional-deps")
+def api_get_optional_deps():
+    """Return install status for allowlisted optional desktop dependencies."""
+    import importlib.util
+    items = []
+    for key, meta in _OPTIONAL_DEPS.items():
+        installed = importlib.util.find_spec(meta["module"]) is not None
+        items.append({
+            "id": key,
+            "pip": meta["pip"],
+            "label": meta["label"],
+            "desc": meta["desc"],
+            "installed": installed,
+        })
+    return {"ok": True, "deps": items}
+
+
+@app.post("/api/system/optional-deps/install")
+def api_install_optional_dep(body: dict = Body(default={})):
+    """Install one allowlisted optional desktop dependency into the active venv."""
+    import importlib
+    import subprocess
+    import sys
+
+    key = str(body.get("id") or "").strip().lower()
+    meta = _OPTIONAL_DEPS.get(key)
+    if not meta:
+        raise HTTPException(status_code=400, detail=f"Unknown optional dependency: {key}")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", meta["pip"]],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        ok = proc.returncode == 0
+        importlib.invalidate_caches()
+        if not ok:
+            return {
+                "ok": False,
+                "id": key,
+                "error": (proc.stderr or proc.stdout or "pip install failed")[-600:],
+            }
+        return {"ok": True, "id": key, "label": meta["label"], "installed": True}
+    except Exception as exc:
+        return {"ok": False, "id": key, "error": str(exc)}
 
 
 @app.get("/api/ui/window-mode")

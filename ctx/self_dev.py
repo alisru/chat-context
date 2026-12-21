@@ -340,7 +340,7 @@ def load_self_dev_config(root_dir: Path | None = None) -> dict[str, Any]:
         "allow_local_write": False,
         "allow_mcp_restart": False,
         "auto_git_checkpoint": True,
-        "auto_popup_on_edit": False,
+        "auto_popup_on_edit": True,
         "writable_folders": [],
         "last_checkpoint_hash": "",
         "last_checkpoint_at": "",

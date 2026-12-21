@@ -209,7 +209,48 @@ def _norm_win_title(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
-def _focus_canvas_window_win32(title_hint: str = "") -> bool:
+_FOCUS_TITLE_EXCLUDES = (
+    "google gemini",
+    "console control panel",
+    "chat context control panel",
+    "visual studio code",
+    "powershell",
+    "cmd exe",
+)
+
+
+def _score_canvas_window_title(
+    raw_title: str,
+    *,
+    title_hints: list[str] | tuple[str, ...] = (),
+    pid_match: bool = False,
+) -> int:
+    """Score a top-level Win32 window title for canvas viewer matching (0 = ignore)."""
+    norm = _norm_win_title(raw_title)
+    if not pid_match and any(bad in norm for bad in _FOCUS_TITLE_EXCLUDES):
+        return 0
+    score = 0
+    if pid_match:
+        score += 200
+    for hint in title_hints:
+        h_norm = _norm_win_title(hint)
+        if h_norm and h_norm in norm:
+            score += 120
+            break
+    if "chat context harness" in norm:
+        score += 100
+    if "live showcase" in norm:
+        score += 40
+    return score
+
+
+def focus_canvas_window_win32(
+    title_hint: str = "",
+    *,
+    canvas_id: str = "",
+    pids: tuple[int, ...] | list[int] | set[int] | None = None,
+    bypass_throttle: bool = False,
+) -> bool:
     """Best-effort native Windows foreground focus for the Chat Context canvas viewer window."""
     import sys
     global _LAST_FOCUS_TS
@@ -218,7 +259,7 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
 
     now = time.monotonic()
     with _FOCUS_LOCK:
-        if (now - _LAST_FOCUS_TS) < 0.6:
+        if not bypass_throttle and (now - _LAST_FOCUS_TS) < 0.6:
             return False
         _LAST_FOCUS_TS = now
 
@@ -261,11 +302,15 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
         user32.SetWindowPos.restype = wintypes.BOOL
         user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
         user32.keybd_event.restype = None
+        has_switch = hasattr(user32, "SwitchToThisWindow")
+        if has_switch:
+            user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            user32.SwitchToThisWindow.restype = None
         kernel32.GetCurrentThreadId.argtypes = []
         kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
-        hint_norm = _norm_win_title(title_hint)
-        exclude = ("google gemini", "console control panel", "visual studio code", "powershell", "cmd exe")
+        hints = [h for h in (title_hint, canvas_id) if h]
+        pid_set = {int(p) for p in (pids or ()) if p}
         candidates: list[tuple[int, int, str]] = []
 
         @EnumWindowsProc
@@ -278,25 +323,19 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             raw = buf.value or ""
-            norm = _norm_win_title(raw)
-            if any(bad in norm for bad in exclude):
-                return True
-            score = 0
-            if "chat context harness" in norm:
-                score += 100
-            if hint_norm and hint_norm in norm:
-                score += 80
-            if "live showcase" in norm:
-                score += 40
-            if "chat context control panel" in norm:
-                score += 20
+            pid_match = False
+            if pid_set:
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                pid_match = int(win_pid.value) in pid_set
+            score = _score_canvas_window_title(raw, title_hints=hints, pid_match=pid_match)
             if score > 0:
                 candidates.append((score, int(hwnd or 0), raw))
             return True
 
         user32.EnumWindows(_enum_cb, 0)
         if not candidates:
-            print(f"[focus] no matching canvas window for hint={title_hint!r}", flush=True)
+            print(f"[focus] no matching canvas window for hint={title_hint!r} cid={canvas_id!r}", flush=True)
             return False
 
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -316,6 +355,7 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
         ok_top = False
         ok_notop = False
         ok_fg = False
+        used_switch = False
         try:
             ctypes.set_last_error(0)
             HWND_TOPMOST = wintypes.HWND(-1)
@@ -326,11 +366,15 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
             user32.BringWindowToTop(hwnd)
             ok_fg = bool(user32.SetForegroundWindow(hwnd))
             if not ok_fg or int(user32.GetForegroundWindow() or 0) != hwnd_val:
-                # Fallback: brief Alt press/release relaxes Windows foreground lock
+                # Fallback 1: brief Alt press/release relaxes Windows foreground lock
                 VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
                 user32.keybd_event(VK_MENU, 0, 0, 0)
                 ok_fg = bool(user32.SetForegroundWindow(hwnd))
                 user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            if int(user32.GetForegroundWindow() or 0) != hwnd_val and has_switch:
+                # Fallback 2: SwitchToThisWindow(hwnd, fAltTab=True)
+                user32.SwitchToThisWindow(hwnd, True)
+                used_switch = True
         finally:
             if attached_tgt:
                 user32.AttachThreadInput(tgt_tid, cur_tid, False)
@@ -340,14 +384,17 @@ def _focus_canvas_window_win32(title_hint: str = "") -> bool:
         after_fg_val = int(user32.GetForegroundWindow() or 0)
         print(
             f"[focus] score={score} hwnd={hwnd_val:#x} title={win_title!r} "
-            f"top={ok_top} notop={ok_notop} fg={ok_fg} active_after={after_fg_val:#x} "
-            f"err={ctypes.get_last_error()} candidates={len(candidates)}",
+            f"top={ok_top} notop={ok_notop} fg={ok_fg} switch={used_switch} "
+            f"active_after={after_fg_val:#x} err={ctypes.get_last_error()} candidates={len(candidates)}",
             flush=True,
         )
-        return after_fg_val == hwnd_val
+        return after_fg_val == hwnd_val or (ok_top and ok_notop)
     except Exception as exc:
         print(f"[focus] error hint={title_hint!r}: {exc}", flush=True)
         return False
+
+
+_focus_canvas_window_win32 = focus_canvas_window_win32
 
 
 def record_canvas_activity(
@@ -374,8 +421,9 @@ def record_canvas_activity(
         }
         _ACTIVITY_LOG.appendleft(evt)
     threading.Thread(
-        target=_focus_canvas_window_win32,
+        target=focus_canvas_window_win32,
         args=(title or canvas_id,),
+        kwargs={"canvas_id": canvas_id},
         daemon=True,
     ).start()
     return dict(evt)
@@ -482,8 +530,8 @@ def _resolve_urls_for_canvas(canvas_id: str) -> dict[str, str]:
         if base:
             public_base = base.rstrip("/")
             tunnel_detected = bool(is_tunnel)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[canvas:urls:warn] id={canvas_id} err={type(exc).__name__}: {exc}", flush=True)
     return {
         "local_url": f"{local_base}/app/{canvas_id}",
         "raw_url": f"{local_base}/app/{canvas_id}/raw",
@@ -1310,11 +1358,20 @@ def render_app_harness_html(
   .doc-wrap blockquote {{ border-left: 3px solid var(--cyan); margin: 12px 0; padding: 4px 14px; color: var(--muted); }}
   .doc-wrap a {{ color: var(--cyan); }}
   .doc-wrap hr {{ border: 0; border-top: 1px solid var(--border); margin: 22px 0; }}
-  .doc-wrap .md-table-wrap {{ overflow-x: auto; margin: 16px 0; border: 1px solid var(--border); border-radius: 8px; }}
-  .doc-wrap table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.5; }}
-  .doc-wrap th, .doc-wrap td {{ padding: 8px 12px; border: 1px solid var(--border); text-align: left; vertical-align: top; }}
-  .doc-wrap th {{ background: #141c2f; color: #f8fafc; font-weight: 600; }}
-  .doc-wrap tbody tr:nth-child(even) td {{ background: rgba(148, 163, 184, 0.04); }}
+  .doc-wrap .md-table-wrap {{ overflow-x: auto; margin: 18px 0; border: 1px solid #263248; border-radius: 10px; background: #0d1320; box-shadow: 0 2px 10px rgba(0,0,0,0.22); }}
+  .doc-wrap table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.55; }}
+  .doc-wrap th, .doc-wrap td {{ padding: 10px 14px; border-bottom: 1px solid #1e293b; border-right: 1px solid rgba(38,50,72,0.55); text-align: left; vertical-align: top; }}
+  .doc-wrap th:last-child, .doc-wrap td:last-child {{ border-right: 0; }}
+  .doc-wrap tbody tr:last-child td {{ border-bottom: 0; }}
+  .doc-wrap th {{ background: #141e33; color: #f8fafc; font-weight: 600; font-size: 12.5px; letter-spacing: 0.02em; white-space: nowrap; }}
+  .doc-wrap tbody tr:nth-child(even) td {{ background: rgba(148, 163, 184, 0.035); }}
+  .doc-wrap tbody tr:hover td {{ background: rgba(56, 189, 248, 0.06); }}
+  .doc-wrap ol, .doc-wrap ul {{ padding-left: 22px; margin: 10px 0; }}
+  .doc-wrap li {{ margin: 4px 0; }}
+  .doc-wrap li.task-item {{ list-style: none; margin-left: -18px; display: flex; align-items: flex-start; gap: 8px; }}
+  .doc-wrap li.task-item input {{ margin-top: 4px; accent-color: var(--cyan); }}
+  .doc-wrap img {{ max-width: 100%; border-radius: 8px; border: 1px solid var(--border); margin: 10px 0; }}
+  .doc-wrap del {{ color: var(--muted); text-decoration: line-through; }}
   .code-view {{
     margin: 0;
     padding: 18px 20px;
@@ -1396,12 +1453,14 @@ function renderMarkdown(md) {{
   let out = [];
   let inCode = false;
   let codeBuf = [];
-  let inList = false;
+  let listTag = "";
 
-  const flushList = () => {{ if (inList) {{ out.push("</ul>"); inList = false; }} }};
+  const flushList = () => {{ if (listTag) {{ out.push("</" + listTag + ">"); listTag = ""; }} }};
   const inlineFmt = (s) => escHtml(s)
+    .replace(/!\\[([^\\]]*)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<img src="$2" alt="$1" loading="lazy">')
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/(^|[^*])\\*([^*\\n]+)\\*(?!\\*)/g, "$1<em>$2</em>")
     .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
 
@@ -1409,19 +1468,24 @@ function renderMarkdown(md) {{
     let r = row.trim();
     if (r.startsWith("|")) r = r.slice(1);
     if (r.endsWith("|") && !r.endsWith("\\\\|")) r = r.slice(0, -1);
-    return r.split("|").map(c => c.trim());
+    return r.split(/(?<!\\\\)\\|/).map(c => c.replace(/\\\\\\|/g, "|").trim());
   }};
   const isTableSep = (row) => {{
     const t = row.trim();
     if (!t.includes("|")) return false;
     const cells = splitTableRow(t);
-    return cells.length > 0 && cells.every(c => /^:?-{3,}:?$/.test(c));
+    return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
   }};
   const getAlign = (cell) => {{
     const c = cell.trim();
     if (c.startsWith(":") && c.endsWith(":")) return "center";
     if (c.endsWith(":")) return "right";
     return "left";
+  }};
+  const nextNonBlank = (startIdx) => {{
+    let j = startIdx;
+    while (j < lines.length && !lines[j].trim()) j++;
+    return j;
   }};
 
   for (let i = 0; i < lines.length; i++) {{
@@ -1442,10 +1506,11 @@ function renderMarkdown(md) {{
       out.push("<hr>");
       continue;
     }}
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {{
+    const sepIdx = trimmed.includes("|") ? nextNonBlank(i + 1) : -1;
+    if (sepIdx > i && sepIdx < lines.length && isTableSep(lines[sepIdx])) {{
       flushList();
       const headers = splitTableRow(trimmed);
-      const aligns = splitTableRow(lines[i + 1]).map(getAlign);
+      const aligns = splitTableRow(lines[sepIdx]).map(getAlign);
       let tbl = '<div class="md-table-wrap"><table><thead><tr>';
       headers.forEach((h, idx) => {{
         const al = aligns[idx] || "left";
@@ -1453,9 +1518,20 @@ function renderMarkdown(md) {{
         tbl += `<th${{style}}>${{inlineFmt(h)}}</th>`;
       }});
       tbl += "</tr></thead><tbody>";
-      i += 1;
-      while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].trim().includes("|")) {{
-        i += 1;
+      i = sepIdx;
+      while (true) {{
+        const nextIdx = nextNonBlank(i + 1);
+        if (nextIdx >= lines.length) break;
+        const nt = lines[nextIdx].trim();
+        if (!nt.includes("|") || !nt.startsWith("|")) {{
+          // Allow single-line pipe rows without leading pipe only when adjacent
+          if (nextIdx === i + 1 && nt.includes("|") && !/^#/.test(nt)) {{
+            // fall through and parse as row
+          }} else {{
+            break;
+          }}
+        }}
+        i = nextIdx;
         const rowCells = splitTableRow(lines[i]);
         tbl += "<tr>";
         headers.forEach((_, idx) => {{
@@ -1476,10 +1552,23 @@ function renderMarkdown(md) {{
       out.push(`<h${{lvl}} data-line="${{i+1}}">${{inlineFmt(hm[2])}}</h${{lvl}}>`);
       continue;
     }}
+    const tm = line.match(/^\\s*[-*]\\s+\\[([ xX])\\]\\s+(.*)$/);
+    if (tm) {{
+      if (listTag !== "ul") {{ flushList(); out.push("<ul>"); listTag = "ul"; }}
+      const chk = tm[1].toLowerCase() === "x" ? " checked" : "";
+      out.push(`<li class="task-item"><input type="checkbox" disabled${{chk}}><span>${{inlineFmt(tm[2])}}</span></li>`);
+      continue;
+    }}
     const lm = line.match(/^\\s*[-*]\\s+(.*)$/);
     if (lm) {{
-      if (!inList) {{ out.push("<ul>"); inList = true; }}
+      if (listTag !== "ul") {{ flushList(); out.push("<ul>"); listTag = "ul"; }}
       out.push(`<li>${{inlineFmt(lm[1])}}</li>`);
+      continue;
+    }}
+    const om = line.match(/^\\s*\\d+\\.\\s+(.*)$/);
+    if (om) {{
+      if (listTag !== "ol") {{ flushList(); out.push("<ol>"); listTag = "ol"; }}
+      out.push(`<li>${{inlineFmt(om[1])}}</li>`);
       continue;
     }}
     flushList();

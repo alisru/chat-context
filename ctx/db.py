@@ -3,10 +3,35 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
 from .storage_codec import TEXT_ZLIB_MAGIC, decompress_text
+
+_WAL_READY_LOCK = threading.Lock()
+_WAL_READY_PATHS: set[tuple[str, int, int]] = set()
+
+
+def _ensure_wal_once(con: sqlite3.Connection, target_db: Path) -> None:
+    """Run PRAGMA journal_mode = WAL once per DB file inode+ctime instead of on every request."""
+    try:
+        st = target_db.stat()
+        key: tuple[str, int, int] | None = (str(target_db.resolve()), int(st.st_ino), int(st.st_ctime_ns))
+    except OSError:
+        key = None
+    if key is not None:
+        with _WAL_READY_LOCK:
+            if key in _WAL_READY_PATHS:
+                return
+    con.execute("PRAGMA journal_mode = WAL")
+    try:
+        st2 = target_db.stat()
+        key2 = (str(target_db.resolve()), int(st2.st_ino), int(st2.st_ctime_ns))
+        with _WAL_READY_LOCK:
+            _WAL_READY_PATHS.add(key2)
+    except OSError:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1043,12 +1068,12 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
     """Fast connection factory for active queries."""
     target_db = Path(db_path) if db_path is not None else (get_workspace_db_path(workspace) if workspace else DB_PATH)
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(target_db, timeout=60, check_same_thread=False)
+    con = sqlite3.connect(target_db, timeout=30, check_same_thread=False)
     try:
         con.row_factory = DecompressingRow
-        con.execute("PRAGMA journal_mode = WAL")
+        _ensure_wal_once(con, target_db)
         con.execute("PRAGMA foreign_keys = ON")
-        con.execute("PRAGMA busy_timeout = 60000")
+        con.execute("PRAGMA busy_timeout = 30000")
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA temp_store = MEMORY")
         con.execute("PRAGMA cache_size = -16384")
@@ -1071,11 +1096,11 @@ def connect_canvases(init: bool = False):
     target_db = get_canvases_db_path()
     if init or not target_db.exists():
         init_canvases_db(target_db)
-    con = sqlite3.connect(target_db, timeout=60, check_same_thread=False)
+    con = sqlite3.connect(target_db, timeout=30, check_same_thread=False)
     try:
         con.row_factory = DecompressingRow
-        con.execute("PRAGMA journal_mode = WAL")
-        con.execute("PRAGMA busy_timeout = 60000")
+        _ensure_wal_once(con, target_db)
+        con.execute("PRAGMA busy_timeout = 30000")
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA cache_size = -16384")
         con.execute("PRAGMA mmap_size = 0")
@@ -1103,29 +1128,32 @@ def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
             ).fetchone()
             if has_canvases:
-                cols_info = [r[1] for r in src.execute("PRAGMA table_info(canvases)")]
-                rows = src.execute("SELECT * FROM canvases").fetchall()
-                for row in rows:
-                    d = dict(row)
-                    fp = str(d.get("file_path") or "").strip()
-                    raw_c = decompress_text(d.get("content") or "")
-                    store_c = make_canvas_db_content(fp, raw_c) if trim_pointers else raw_c
-                    if trim_pointers and len(store_c) < len(raw_c):
-                        trimmed += 1
-                    dst.execute(
-                        """INSERT OR REPLACE INTO canvases(
-                               id, chat_id, title, content, type, file_path, workspace, updated,
-                               summary, tags_json, project_name, first_seen, summarized_at
-                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (
-                            d.get("id"), d.get("chat_id") or "", d.get("title") or "", store_c,
-                            d.get("type") or "", fp, d.get("workspace") or "default", d.get("updated") or "",
-                            d.get("summary") or "", d.get("tags_json") or "{}",
-                            d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
-                        ),
-                    )
-                    migrated += 1
-                dst.commit()
+                cur = src.execute("SELECT * FROM canvases")
+                while True:
+                    batch = cur.fetchmany(200)
+                    if not batch:
+                        break
+                    for row in batch:
+                        d = dict(row)
+                        fp = str(d.get("file_path") or "").strip()
+                        raw_c = decompress_text(d.get("content") or "")
+                        store_c = make_canvas_db_content(fp, raw_c) if trim_pointers else raw_c
+                        if trim_pointers and len(store_c) < len(raw_c):
+                            trimmed += 1
+                        dst.execute(
+                            """INSERT OR REPLACE INTO canvases(
+                                   id, chat_id, title, content, type, file_path, workspace, updated,
+                                   summary, tags_json, project_name, first_seen, summarized_at
+                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                d.get("id"), d.get("chat_id") or "", d.get("title") or "", store_c,
+                                d.get("type") or "", fp, d.get("workspace") or "default", d.get("updated") or "",
+                                d.get("summary") or "", d.get("tags_json") or "{}",
+                                d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
+                            ),
+                        )
+                        migrated += 1
+                    dst.commit()
                 for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
                     src.execute(f"DROP TRIGGER IF EXISTS {trig}")
                 src.execute("DROP TABLE IF EXISTS canvases_fts")

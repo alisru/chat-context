@@ -3600,6 +3600,7 @@ def _call_tool_raw(name: str, args: dict):
 
         if name == "grep_files":
             import fnmatch
+            import time as _time
             from .config import get_allowed_folders
             roots = get_allowed_folders()
             pat = str(args.get("query") or args.get("pattern") or "").strip()
@@ -3609,6 +3610,11 @@ def _call_tool_raw(name: str, args: dict):
             glob_pat = str(args.get("glob") or "*").strip() or "*"
             lim = min(200, max(1, int(args.get("limit") or 50)))
             max_per_file = max(0, int(args.get("max_per_file") or 0))
+            timeout_s = min(30.0, max(1.0, float(args.get("timeout_s") or 12.0)))
+            max_files = min(20000, max(100, int(args.get("max_files") or 4000)))
+            deadline = _time.monotonic() + timeout_s
+            truncated = False
+            truncation_reason = ""
             files_only = bool(args.get("files_only", False))
             compact_grep = bool(args.get("compact", False))
             skip_long_lines = int(args.get("skip_long_lines") or 0)
@@ -3632,6 +3638,7 @@ def _call_tool_raw(name: str, args: dict):
             if req_path:
                 req_parts_lower = {p.lower() for p in Path(req_path).parts}
                 skip_dirs = {d for d in skip_dirs if d.lower() not in req_parts_lower or d.lower() == ".git"}
+            skip_dirs_lower = {d.lower() for d in skip_dirs}
             targets = []
             if req_path:
                 raw_p = Path(req_path).expanduser()
@@ -3663,7 +3670,17 @@ def _call_tool_raw(name: str, args: dict):
             text_exts = {".py", ".html", ".js", ".css", ".json", ".md", ".txt", ".bat", ".sh", ".yml", ".yaml", ".toml", ".sql"}
 
             def _scan_one(fp: Path):
-                nonlocal files_scanned
+                nonlocal files_scanned, truncated, truncation_reason
+                if truncated:
+                    return
+                if _time.monotonic() >= deadline:
+                    truncated = True
+                    truncation_reason = f"timeout ({timeout_s:.1f}s)"
+                    return
+                if files_scanned >= max_files:
+                    truncated = True
+                    truncation_reason = f"max_files ({max_files})"
+                    return
                 if files_only:
                     if len(matched_files) >= lim:
                         return
@@ -3733,27 +3750,34 @@ def _call_tool_raw(name: str, args: dict):
                     return
 
             for t in targets:
+                if truncated or (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
+                    break
                 if t.is_file():
                     _scan_one(t)
                 elif t.is_dir():
                     for dirpath, dirnames, filenames in os.walk(t):
-                        dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs and not d.startswith(".")]
+                        if _time.monotonic() >= deadline:
+                            truncated = True
+                            truncation_reason = f"timeout ({timeout_s:.1f}s)"
+                            break
+                        dirnames[:] = [d for d in sorted(dirnames) if d.lower() not in skip_dirs_lower and not d.startswith(".")]
                         for fn in sorted(filenames):
                             if fn.startswith("."):
                                 continue
                             _scan_one(Path(dirpath) / fn)
-                            if (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
+                            if truncated or (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
                                 break
-                        if (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
+                        if truncated or (files_only and len(matched_files) >= lim) or (not files_only and len(matches) >= lim):
                             break
+            extra_meta = {"truncated": True, "truncation_reason": truncation_reason} if truncated else {}
             if files_only:
-                return {"query": pat, "files_scanned": files_scanned, "count": len(matched_files), "files": matched_files}
+                return {"query": pat, "files_scanned": files_scanned, "count": len(matched_files), "files": matched_files, **extra_meta}
             if compact_grep:
                 grouped: dict[str, list[dict]] = {}
                 for m_item in matches:
                     grouped.setdefault(m_item["path"], []).append({k: v for k, v in m_item.items() if k != "path"})
-                return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "grouped": grouped}
-            return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "matches": matches}
+                return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "grouped": grouped, **extra_meta}
+            return {"query": pat, "files_scanned": files_scanned, "count": len(matches), "matches": matches, **extra_meta}
 
         if name == "read_file":
             import hashlib as _hashlib

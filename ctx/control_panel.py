@@ -512,10 +512,178 @@ def open_app_popup(
                 "--no-first-run",
                 "--no-default-browser-check",
             ])
-        return subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
+        proc = subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
+        ico_path = ROOT_DIR / "ui" / "icon.ico"
+        if platform.system().lower() == "windows" and ico_path.is_file():
+            _apply_window_icon_win32_async(title, ico_path, pid=proc.pid)
+        return proc
     else:
         webbrowser.open(url)
         return None
+
+
+def _set_window_aumid_and_icon_win32(hwnd: int, ico_path: Path, *, aumid: str = "ChatContext.Workspace", display_name: str = "Chat Context") -> bool:
+    """Bind a unique AppUserModelID + crisp .ico resource to a Chromium --app= window.
+
+    Uses ``shell32.SHGetPropertyStoreForWindow`` so Windows ungroups the window
+    from Edge/Chrome and keeps the crisp multi-size ``ui/icon.ico`` taskbar icon
+    even in low-RAM shared-browser mode.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", wintypes.USHORT),
+                ("wReserved1", wintypes.WORD),
+                ("wReserved2", wintypes.WORD),
+                ("wReserved3", wintypes.WORD),
+                ("pwszVal", wintypes.LPWSTR),
+                ("_pad", ctypes.c_size_t),
+            ]
+
+        def _make_pkey(pid: int) -> PROPERTYKEY:
+            # {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}
+            g = GUID(
+                0x9F4C2855, 0x9F79, 0x4B39,
+                (ctypes.c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3),
+            )
+            return PROPERTYKEY(g, pid)
+
+        IID_IPropertyStore = GUID(
+            0x886D8EEB, 0x8CF2, 0x4446,
+            (ctypes.c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99),
+        )
+        VT_LPWSTR = 31
+
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+
+        pstore = ctypes.c_void_p()
+        hr = shell32.SHGetPropertyStoreForWindow(wintypes.HWND(hwnd), ctypes.byref(IID_IPropertyStore), ctypes.byref(pstore))
+        if hr != 0 or not pstore.value:
+            return False
+
+        # IPropertyStore vtable: 0=QI, 1=AddRef, 2=Release, 3=GetCount, 4=GetAt, 5=GetValue, 6=SetValue, 7=Commit
+        vtable = ctypes.cast(pstore, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        SetValue = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))(vtable[6])
+        Commit = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtable[7])
+        Release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])
+
+        try:
+            # Set RelaunchIconResource (pid 3) and RelaunchDisplayNameResource (pid 4)
+            # BEFORE AppUserModel.ID (pid 5) per Windows Shell docs.
+            pairs = [
+                (3, f"{ico_path.resolve()},0"),
+                (4, display_name),
+                (5, aumid),
+            ]
+            for pid, val in pairs:
+                pk = _make_pkey(pid)
+                pv = PROPVARIANT()
+                pv.vt = VT_LPWSTR
+                pv.pwszVal = val
+                SetValue(pstore, ctypes.byref(pk), ctypes.byref(pv))
+            Commit(pstore)
+            return True
+        finally:
+            Release(pstore)
+    except Exception:
+        return False
+
+
+def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int = 0) -> None:
+    """Apply crisp multi-size ui/icon.ico + unique AppUserModelID to a Chromium --app= window."""
+    def _worker() -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            SM_CXSMICON = 49
+            SM_CYSMICON = 50
+            SM_CXICON = 11
+            SM_CYICON = 12
+
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+
+            ico_str = str(ico_path.resolve())
+            sm_w = user32.GetSystemMetrics(SM_CXSMICON) or 16
+            sm_h = user32.GetSystemMetrics(SM_CYSMICON) or 16
+            h_small = user32.LoadImageW(None, ico_str, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE)
+            # Load the 256px frame for ICON_BIG so Windows taskbar always downscales crisply
+            h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
+            if not h_big:
+                lg_w = user32.GetSystemMetrics(SM_CXICON) or 32
+                lg_h = user32.GetSystemMetrics(SM_CYICON) or 32
+                h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, lg_w, lg_h, LR_LOADFROMFILE)
+            if not h_small and not h_big:
+                return
+
+            EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            needle = (title_match or "Chat Context").strip().lower()
+            aumid_done: set[int] = set()
+
+            # Re-apply across several seconds because Chromium overwrites WM_SETICON
+            # once the page favicon finishes loading.
+            for delay in (0.4, 0.8, 1.5, 2.5, 4.0):
+                time.sleep(delay)
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    wtitle = buf.value.strip().lower()
+                    # Exact match avoids touching normal Brave/Chrome tabs like
+                    # "Chat Context Showcase - Google Gemini - Brave".
+                    if wtitle == needle:
+                        cbuf = ctypes.create_unicode_buffer(64)
+                        user32.GetClassNameW(hwnd, cbuf, 64)
+                        if "chrome_widgetwin" in cbuf.value.lower():
+                            if int(hwnd) not in aumid_done:
+                                _set_window_aumid_and_icon_win32(int(hwnd), ico_path)
+                                aumid_done.add(int(hwnd))
+                            if h_small:
+                                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+                            if h_big:
+                                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+                    return True
+
+                user32.EnumWindows(EnumWindowsProc(_cb), 0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="cc-apply-win-icon", daemon=True).start()
 
 
 def detect_live_ngrok_url() -> str:
@@ -938,23 +1106,6 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     right2 = tk.Frame(row2, bg=PANEL)
     right2.pack(side="right")
-    tk.Label(right2, text="UI:", bg=PANEL, fg=MUTED, font=("Consolas", 8)).pack(side="left", padx=(0, 3))
-    ui_mode_var = tk.StringVar(value=_UI_WINDOW_MODES.get(get_ui_window_mode(ctrl.root_dir), _UI_WINDOW_MODES["webview2"]))
-    ui_mode_combo = ttk.Combobox(
-        right2,
-        textvariable=ui_mode_var,
-        values=list(_UI_WINDOW_MODES.values()),
-        state="readonly",
-        width=26,
-    )
-    ui_mode_combo.pack(side="left", padx=(0, 6))
-
-    def _on_ui_mode_change(_ev: Any = None) -> None:
-        chosen = _UI_MODE_LABELS.get(ui_mode_var.get(), "webview2")
-        saved = set_ui_window_mode(ctrl.root_dir, chosen)
-        log_q.put(f"[ui] Window mode set to: {_UI_WINDOW_MODES[saved]} (applies on next open / launch)")
-
-    ui_mode_combo.bind("<<ComboboxSelected>>", _on_ui_mode_change)
     make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
 
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
@@ -1382,13 +1533,16 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                             except Exception:
                                 pass
                         def _launch_new_ui(m: str = new_mode) -> None:
-                            try:
-                                if "ui_mode_var" in locals() or True:
-                                    ui_mode_var.set(_UI_WINDOW_MODES.get(m, _UI_WINDOW_MODES["webview2"]))
-                            except Exception:
-                                pass
                             new_p = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, mode=m)
                             main_app_proc["proc"] = new_p
+                            if new_p is not None and m in ("webview2", "app_isolated"):
+                                def _watch_new(p: subprocess.Popen = new_p) -> None:
+                                    p.wait()
+                                    if main_app_proc.get("proc") is p:
+                                        root.after(0, shutdown_app)
+                                threading.Thread(target=_watch_new, daemon=True).start()
+                            else:
+                                root.after(0, _restore_console)
                         root.after(250, _launch_new_ui)
                     elif act_name == "show_console":
                         def _show_front() -> None:
@@ -1463,11 +1617,15 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         # Drain logs in a single widget update and cap Tk Text widget line count to prevent unbounded RAM growth
         new_shown_lines: list[str] = []
         drained = 0
+        api_tok_tick: str | None = None
+        show_key_tick = bool(show_api_key_var.get())
         while drained < 80:
             try:
                 line = log_q.get_nowait()
             except queue.Empty:
                 break
+            if api_tok_tick is None:
+                api_tok_tick = _get_api_token()
             if line and not re.match(r"^(?:\[server\]\s+)?\[\d{2}:\d{2}:\d{2}\]", line):
                 line = f"[{time.strftime('%H:%M:%S')}] {line}"
             raw_log_lines.append(line)
@@ -1475,7 +1633,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 del raw_log_lines[:-max_log_lines]
             snapshot_state["dirty"] = True
             new_shown_lines.append(
-                mask_log_secrets(line, api_token=_get_api_token(), show_api_key=bool(show_api_key_var.get()))
+                mask_log_secrets(line, api_token=api_tok_tick, show_api_key=show_key_tick)
             )
             drained += 1
 
@@ -1495,7 +1653,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         if snapshot_state["dirty"] and (time.time() - snapshot_state["last_flush"]) >= 2.0:
             snapshot_state["dirty"] = False
             snapshot_state["last_flush"] = time.time()
-            _write_masked_console_snapshot(ctrl.root_dir, raw_log_lines, api_token=_get_api_token())
+            _write_masked_console_snapshot(
+                ctrl.root_dir,
+                raw_log_lines,
+                api_token=api_tok_tick if api_tok_tick is not None else _get_api_token(),
+            )
 
         # Drain latest status snapshot
         latest_info = None
@@ -1556,40 +1718,30 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     open_viewers = set(st_json.get("open_viewers") or [])
                     auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
                     if auto_pop and cid:
+                        focused = False
                         if cid in open_viewers:
                             log_q.put(f"[mcp] Viewer already open for {cid} — bringing window to focus.")
                             try:
-                                if platform.system().lower() == "windows":
-                                    import ctypes
-                                    user32 = ctypes.windll.user32
-                                    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-                                    target_title = (title or cid).lower()
-
-                                    def _enum_cb(hwnd, _lparam):
-                                        if not user32.IsWindowVisible(hwnd):
-                                            return True
-                                        length = user32.GetWindowTextLengthW(hwnd)
-                                        if length <= 0:
-                                            return True
-                                        buf = ctypes.create_unicode_buffer(length + 1)
-                                        user32.GetWindowTextW(hwnd, buf, length + 1)
-                                        wtitle = buf.value.lower()
-                                        if target_title and target_title in wtitle:
-                                            # Restore if minimized (SW_RESTORE = 9) and bring to foreground
-                                            user32.ShowWindow(hwnd, 9)
-                                            user32.SetForegroundWindow(hwnd)
-                                            return False
-                                        return True
-
-                                    user32.EnumWindows(EnumWindowsProc(_enum_cb), 0)
+                                from .app_harness import focus_canvas_window_win32
+                                popup_pids = state_cache.get("popup_pids") or {}
+                                known_pid = popup_pids.get(cid)
+                                focused = focus_canvas_window_win32(
+                                    title_hint=title,
+                                    canvas_id=cid,
+                                    pids=[known_pid] if known_pid else None,
+                                    bypass_throttle=True,
+                                )
+                                if not focused:
+                                    log_q.put(f"[popup] No matching window focused for {cid}; falling back to auto-open.")
                             except Exception as focus_err:
                                 log_q.put(f"[popup] Focus failed for {cid}: {focus_err}")
-                        else:
+                        if not focused:
                             try:
                                 p_pop = open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)
                                 if p_pop is not None:
                                     spawned_popups[:] = [p for p in spawned_popups if p.poll() is None]
                                     spawned_popups.append(p_pop)
+                                    state_cache.setdefault("popup_pids", {})[cid] = p_pop.pid
                                 log_q.put(f"[popup] Auto-opened canvas window: {title} ({cid})")
                             except Exception as pop_err:
                                 log_q.put(f"[popup] Failed to auto-open {cid}: {pop_err}")
@@ -1732,8 +1884,10 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 main_app_proc["proc"] = proc
                 if proc is not None and ui_mode in ("webview2", "app_isolated"):
                     proc.wait()
-                    # Main Workspace closed — close Console and shut down server/tunnel
-                    root.after(0, shutdown_app)
+                    # Only shut down if this process is still the active Main Workspace
+                    # (not replaced by a live Switch Window Now relaunch).
+                    if main_app_proc.get("proc") is proc:
+                        root.after(0, shutdown_app)
                 else:
                     # In shared-browser / tab mode, the launched process hands off to the browser
                     # and exits immediately — keep Console alive so the server stays running.

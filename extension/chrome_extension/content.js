@@ -832,7 +832,8 @@
         ),
         domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
           domEl('button', { id: 'ctx-files-btn', title: 'Selectively download served files / ZIPs from this chat', style: 'background:#1e2733;color:#a5f3fc;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #155e75;cursor:pointer;transition:all 0.15s;' }, '📦 Files'),
-          domEl('button', { id: 'ctx-backfill-btn', title: 'Scan sidebar and sync all unrecorded chats (scrolls to top of each)', style: 'background:#1e2733;color:#93c5fd;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #283040;cursor:pointer;transition:all 0.15s;' }, '🔄 Backfill'),
+          domEl('button', { id: 'ctx-backfill-btn', title: 'Scan sidebar and sync all unrecorded chats (by ID only)', style: 'background:#1e2733;color:#93c5fd;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #283040;cursor:pointer;transition:all 0.15s;' }, '🔄 Backfill'),
+          domEl('button', { id: 'ctx-backfill-page-btn', title: 'Deep backfill current chat: patiently scrolls to the very top (handles multi-minute lazy loads) and syncs new turns as they appear', style: 'background:#1e2733;color:#6ee7b7;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #065f46;cursor:pointer;transition:all 0.15s;' }, '⬆ Backfill Page'),
           domEl('button', { id: 'ctx-backfill-cancel-btn', title: 'Cancel and clear backfill queue', style: 'display:none;background:#450a0a;color:#fecaca;font-size:11px;padding:3px 7px;border-radius:4px;border:1px solid #991b1b;cursor:pointer;transition:all 0.15s;' }, '✕ Cancel'),
           dashLink,
           domEl('button', {
@@ -1051,6 +1052,10 @@
     if (backfillBtn) {
       backfillBtn.onclick = () => toggleBackfill();
       refreshBackfillButtonLabel(backfillBtn);
+    }
+    const backfillPageBtn = document.getElementById('ctx-backfill-page-btn');
+    if (backfillPageBtn) {
+      backfillPageBtn.onclick = () => toggleBackfillPage();
     }
     const filesBtn = document.getElementById('ctx-files-btn');
     const filesPopup = document.getElementById('ctx-files-popup');
@@ -5813,6 +5818,100 @@
     }
   }
 
+  let backfillPageRunning = false;
+
+  async function toggleBackfillPage() {
+    const btn = document.getElementById('ctx-backfill-page-btn');
+    if (backfillPageRunning) {
+      backfillPageRunning = false;
+      if (btn) btn.textContent = 'Stopping...';
+      return;
+    }
+    if (backfillRunning) {
+      setStatus('syncing', 'Pause sidebar Backfill first');
+      return;
+    }
+
+    backfillPageRunning = true;
+    if (btn) {
+      btn.textContent = '⏸ Stop Page';
+      btn.style.color = '#fca5a5';
+      btn.style.borderColor = '#7f1d1d';
+    }
+
+    const turnSelector = 'user-query, model-response, [data-test-id="user-query"], [data-test-id="model-response"], [data-testid="vega-user-bubble"], [data-testid="vega-assistant-turn-stack"], [data-testid="transcript-row"], [data-chatgpt-search-unit-key]';
+    const spinnerSelector = '[role="progressbar"], mat-spinner, mat-progress-spinner, .loading-spinner, [aria-busy="true"]';
+    const maxSteps = 300;
+    const stableRequired = 6;
+    let prevMsgs = -1;
+    let prevSh = -1;
+    let lastSyncedMsgs = -1;
+    let stable = 0;
+    let syncRuns = 0;
+    const startedAt = Date.now();
+
+    try {
+      for (let step = 1; step <= maxSteps && backfillPageRunning; step++) {
+        const scrollers = findChatScrollContainers();
+        for (const s of scrollers) {
+          try { s.scrollTop = 0; } catch (_) {}
+        }
+        try { window.scrollTo(0, 0); } catch (_) {}
+
+        const msgs = document.querySelectorAll(turnSelector).length;
+        const sh = scrollers.length ? Math.max(...scrollers.map(s => s.scrollHeight || 0)) : (document.body ? document.body.scrollHeight : 0);
+        const isLoading = !!document.querySelector(spinnerSelector);
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+
+        if (msgs !== prevMsgs || sh !== prevSh) {
+          stable = 0;
+          prevMsgs = msgs;
+          prevSh = sh;
+          setStatus('syncing', `⬆ ${msgs} msgs · step ${step} (${elapsedSec}s)`);
+          // Incrementally persist newly loaded turns so pauses or tab lag never lose progress
+          if (msgs > lastSyncedMsgs) {
+            try {
+              await performSync(false, true);
+              lastSyncedMsgs = msgs;
+              syncRuns++;
+            } catch (_) {}
+          }
+          await sleepMs(1200);
+        } else if (isLoading) {
+          // Spinner / lazy-load active: keep waiting without counting toward completion
+          setStatus('syncing', `⬆ ${msgs} msgs · waiting for load… (${elapsedSec}s)`);
+          await sleepMs(2500);
+        } else {
+          stable++;
+          const waitMs = Math.min(5000, 1800 + stable * 600);
+          setStatus('syncing', `⬆ ${msgs} msgs · checking top (${stable}/${stableRequired}, ${elapsedSec}s)`);
+          if (stable >= stableRequired) break;
+          await sleepMs(waitMs);
+        }
+      }
+
+      // Final pass to guarantee all currently loaded turns are persisted
+      try {
+        await performSync(true, true);
+      } catch (_) {}
+
+      const finalMsgs = document.querySelectorAll(turnSelector).length;
+      const doneMsg = backfillPageRunning
+        ? `Page backfill done (${finalMsgs} msgs, ${syncRuns + 1} syncs)`
+        : `Page backfill paused (${finalMsgs} msgs)`;
+      setStatus('synced', doneMsg);
+    } catch (err) {
+      setStatus('error', 'Page backfill error');
+    } finally {
+      backfillPageRunning = false;
+      if (btn) {
+        btn.textContent = '⬆ Backfill Page';
+        btn.style.color = '#6ee7b7';
+        btn.style.borderColor = '#065f46';
+      }
+    }
+  }
+
   const BACKFILL_STORAGE_KEY = 'ctx_backfill_queue_v1';
 
   function loadBackfillState() {
@@ -5925,10 +6024,10 @@
 
       const isAlreadySynced = (it) => {
         if (!it) return true;
+        // Skip strictly by chatId / convoId so different chats with similar/generic
+        // titles (e.g. scheduled task chats) are never falsely skipped.
         if (it.chatId && recordedSet.has(it.chatId)) return true;
         if (it.convoId && recordedSet.has(it.convoId)) return true;
-        const nt = normalizeChatTitle(it.title);
-        if (nt && nt !== 'new chat' && nt !== 'untitled' && recordedTitleSet.has(nt)) return true;
         return false;
       };
 

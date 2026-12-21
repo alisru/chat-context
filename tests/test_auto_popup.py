@@ -1,5 +1,6 @@
 import unittest
 
+from ctx.app_harness import _norm_win_title, _score_canvas_window_title
 from ctx.control_panel import _check_canvas_activity_event
 
 
@@ -26,6 +27,42 @@ class TestAutoPopupWatcher(unittest.TestCase):
         # Re-edit same canvas with new hash -> triggers popup
         edited_evt = {"seq": 2, "canvas_id": "new", "updated_at": "2026-12-19T00:06:00Z", "content_hash": "ccc"}
         self.assertTrue(_check_canvas_activity_event(edited_evt, cache))
+
+
+    def test_focus_window_title_scoring_and_normalization(self):
+        self.assertEqual(_norm_win_title("chat_context_showcase"), "chat context showcase")
+        # Underscore canvas title matches space-separated HTML <title>
+        self.assertGreater(
+            _score_canvas_window_title(
+                "Chat Context Showcase - Google Chrome",
+                title_hints=["chat_context_showcase", "app-chat-context-showcase-858ffb"],
+            ),
+            0,
+        )
+        # Excluded windows are ignored unless matched by exact spawned PID
+        self.assertEqual(
+            _score_canvas_window_title(
+                "Chat Context Control Panel",
+                title_hints=["chat_context_showcase"],
+            ),
+            0,
+        )
+        self.assertEqual(
+            _score_canvas_window_title(
+                "Google Gemini - Google Chrome",
+                title_hints=["chat_context_showcase"],
+            ),
+            0,
+        )
+        # PID match wins even when HTML <title> does not contain the canvas title
+        self.assertGreaterEqual(
+            _score_canvas_window_title(
+                "Custom Dashboard",
+                title_hints=["chat_context_showcase"],
+                pid_match=True,
+            ),
+            200,
+        )
 
 
 if __name__ == "__main__":

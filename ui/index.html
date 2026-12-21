@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <title>Chat Context</title>
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
-<link rel="icon" type="image/png" href="/icon.png">
+<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <style>
   :root { --bg:#0b0f17; --panel:#101624; --line:#243047; --text:#e5edf7; --dim:#8b9bb4; --acc:#38bdf8; }
   * { box-sizing:border-box; }
@@ -547,6 +548,25 @@
               </label>
               <button type="button" class="rt-btn blue" id="sys-img-save">Save Media Settings</button>
               <span id="sys-img-status" class="dim" style="font-size:11px;"></span>
+            </div>
+          </div>
+          <div class="sv-card" style="grid-column:1 / -1;min-width:260px;">
+            <div class="sv-card-title">🪟 Main Workspace Window &amp; Optional Components</div>
+            <div class="sv-card-desc">Choose how the main Chat Context window opens (applies to this app and startup) and install optional desktop extras.</div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;margin-top:8px;">
+              <label style="color:#94a3b8;">Window Mode:
+                <select id="sys-ui-window-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:4px 8px;border-radius:5px;">
+                  <option value="webview2">WebView2 (Standalone — high RAM)</option>
+                  <option value="app_shared">App Window (Shared Browser — low RAM)</option>
+                  <option value="app_isolated">App Window (Isolated Profile)</option>
+                  <option value="browser">Browser Tab (lowest RAM)</option>
+                </select>
+              </label>
+              <button type="button" class="rt-btn blue" id="sys-ui-window-apply">Switch Window Now</button>
+              <span id="sys-ui-window-status" class="dim" style="font-size:11px;"></span>
+            </div>
+            <div id="sys-optional-deps" style="display:flex;flex-direction:column;gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;">
+              <span class="dim">Checking optional components...</span>
             </div>
           </div>
           <div class="sv-card" style="grid-column:1 / -1;min-width:260px;">
@@ -5396,11 +5416,14 @@ if (_skillsBtn) {
   .pm-banner.guardrails { background: rgba(239,68,68,0.08); color: #fecaca; display: block; }
   .pm-banner.conflict { background: rgba(245,158,11,0.14); color: #fde68a; display: block; }
   .pm-columns {
-    flex: 1; display: flex; gap: 12px; padding: 14px; overflow-x: auto; align-items: flex-start;
+    flex: 1; display: flex; gap: 10px; padding: 12px; overflow-x: auto; align-items: stretch;
   }
   .pm-col {
-    width: 265px; min-width: 250px; max-height: 100%; display: flex; flex-direction: column;
-    background: #141925; border: 1px solid #232c3e; border-radius: 10px; flex-shrink: 0;
+    flex: 1 1 0; min-width: 185px; max-height: 100%; display: flex; flex-direction: column;
+    background: #141925; border: 1px solid #232c3e; border-radius: 10px;
+  }
+  #pm-board-modal.docked-inline .pm-shell {
+    width: 100%; height: 100%; border-radius: 0; border: 0; box-shadow: none;
   }
   .pm-col.drag-over { border-color: #6366f1; background: #1a2136; }
   .pm-col-hdr {
@@ -5613,12 +5636,29 @@ if (_skillsBtn) {
 
     // Guardrails banner
     const guards = data.guardrails || [];
+    const activeCount = ['backlog', 'todo', 'in_progress', 'blocked'].reduce(
+      (sum, k) => sum + ((data.columns && data.columns[k]) || []).length, 0
+    );
+    const scopeProjTotal = pmState.project
+      ? (pmState.subProject
+          ? (((projects[pmState.project] || {}).sub_projects || {})[pmState.subProject] || 0)
+          : ((projects[pmState.project] || {}).total || 0))
+      : totalAll;
+
     if (guards.length) {
       pmGuardBanner.className = 'pm-banner guardrails';
       pmGuardBanner.innerHTML = '<strong>🛡️ Active Guardrails:</strong> ' + guards.map(g => {
         const scopeTag = g.sub_project ? `[${escPm(g.sub_project)}]` : '[Project-Wide]';
         return `<span class="pm-pill pm-p0" style="margin-left:6px;">#${g.id} ${escPm(g.gluon_vertex)} ${scopeTag}: ${escPm(g.title)}</span>`;
       }).join('');
+    } else if (!pmState.includeDone && activeCount === 0 && scopeProjTotal > 0) {
+      pmGuardBanner.className = 'pm-banner conflict';
+      pmGuardBanner.innerHTML = `All <strong>${scopeProjTotal}</strong> task(s) in <strong>${escPm(label)}</strong> are hidden (Done / Cancelled). <button id="pm-inline-show-done" class="pm-btn active" style="margin-left:8px;padding:2px 8px;font-size:11px;">✓ Show Done</button>`;
+      document.getElementById('pm-inline-show-done')?.addEventListener('click', () => {
+        pmState.includeDone = true;
+        document.getElementById('pm-btn-done')?.classList.add('active');
+        loadPmBoard();
+      });
     } else {
       pmGuardBanner.className = 'pm-banner';
       pmGuardBanner.innerHTML = '';
@@ -6208,7 +6248,7 @@ if (_skillsBtn) {
 
   refreshRuntimeBar();
   loadDevSettingsUI();
-  setInterval(refreshRuntimeBar, 5000);
+  setInterval(() => { if (!document.hidden) refreshRuntimeBar(); }, 5000);
 })();
 </script>
 
@@ -6601,7 +6641,7 @@ if (_skillsBtn) {
       }
     } catch (_) {}
   });
-  setInterval(() => { if (activeNav === 'canvases') loadShellCanvases(); }, 5000);
+  setInterval(() => { if (!document.hidden && activeNav === 'canvases') loadShellCanvases(); }, 5000);
 
   // ── 3. Projects Triage (Open Loops & Orphan Canvases) ──
   function renderTriage() {
@@ -6845,8 +6885,107 @@ if (_skillsBtn) {
       if (document.getElementById('sys-img-ai')) document.getElementById('sys-img-ai').checked = cfg.store_ai_images !== false;
       if (document.getElementById('sys-img-fmt')) document.getElementById('sys-img-fmt').value = cfg.image_format_mode || 'original';
       refreshSysRam();
+      refreshSysWindowAndDeps();
     } catch (_) {}
   }
+
+  async function refreshSysWindowAndDeps() {
+    const sel = document.getElementById('sys-ui-window-mode');
+    const depsBox = document.getElementById('sys-optional-deps');
+    if (sel) {
+      try {
+        const d = await api('/api/ui/window-mode').then(r => r.json());
+        if (d && d.mode) sel.value = d.mode;
+      } catch (_) {}
+    }
+    if (depsBox) {
+      try {
+        const d = await api('/api/system/optional-deps').then(r => r.json());
+        const items = (d && d.deps) || [];
+        depsBox.replaceChildren();
+        items.forEach(dep => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;';
+          const info = document.createElement('div');
+          info.innerHTML = `<strong>${dep.label}</strong> <code style="color:#94a3b8;font-size:11px;">(${dep.pip})</code> <span class="dim" style="font-size:11px;">— ${dep.desc}</span>`;
+          const act = document.createElement('div');
+          act.style.cssText = 'display:flex;align-items:center;gap:8px;';
+          if (dep.installed) {
+            const b = document.createElement('span');
+            b.style.cssText = 'color:#34d399;font-size:11px;font-weight:600;';
+            b.textContent = '✓ Installed';
+            act.appendChild(b);
+          } else {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'rt-btn amber';
+            btn.style.cssText = 'padding:3px 10px;font-size:11px;';
+            btn.textContent = `Install ${dep.pip}`;
+            btn.onclick = async () => {
+              btn.disabled = true;
+              btn.textContent = `Installing ${dep.pip}...`;
+              try {
+                const res = await api('/api/system/optional-deps/install', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: dep.id }),
+                  timeoutMs: 120000,
+                }).then(r => r.json());
+                if (res && res.ok) {
+                  refreshSysWindowAndDeps();
+                } else {
+                  btn.textContent = 'Install failed';
+                  btn.disabled = false;
+                }
+              } catch (_) {
+                btn.textContent = 'Install failed';
+                btn.disabled = false;
+              }
+            };
+            act.appendChild(btn);
+          }
+          row.appendChild(info);
+          row.appendChild(act);
+          depsBox.appendChild(row);
+        });
+      } catch (_) {
+        depsBox.textContent = 'Failed to check optional components.';
+      }
+    }
+  }
+  document.getElementById('sys-ui-window-mode')?.addEventListener('change', async (e) => {
+    const st = document.getElementById('sys-ui-window-status');
+    try {
+      const d = await api('/api/ui/window-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: e.target.value, relaunch: false }),
+      }).then(r => r.json());
+      if (st && d.ok) st.textContent = `Saved: ${d.label}. Click "Switch Window Now" to apply.`;
+    } catch (_) {
+      if (st) st.textContent = 'Failed to save mode.';
+    }
+  });
+  document.getElementById('sys-ui-window-apply')?.addEventListener('click', async () => {
+    const sel = document.getElementById('sys-ui-window-mode');
+    const st = document.getElementById('sys-ui-window-status');
+    const btn = document.getElementById('sys-ui-window-apply');
+    if (!sel) return;
+    if (btn) btn.disabled = true;
+    if (st) st.textContent = 'Switching window...';
+    try {
+      const d = await api('/api/ui/window-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: sel.value, relaunch: true }),
+      }).then(r => r.json());
+      if (st && d.ok) st.textContent = `Switching to ${d.label}...`;
+    } catch (_) {
+      if (st) st.textContent = 'Failed to switch window.';
+    } finally {
+      setTimeout(() => { if (btn) btn.disabled = false; }, 1200);
+    }
+  });
 
   async function refreshSysRam() {
     const totalEl = document.getElementById('sys-ram-total');
