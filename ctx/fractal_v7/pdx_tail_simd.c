@@ -114,7 +114,10 @@ int32_t pdx_score_head_csr_unfiltered(
     const float   * restrict delta_b,
     float qh_bias,
     int32_t * restrict out_pos,
-    float   * restrict out_scores
+    float   * restrict out_scores,
+    int32_t n_leaves,
+    int32_t n_vecs,
+    int32_t out_cap
 ) {
     float head_lut[32][256];
     build_head_lut(qh, head_lut);
@@ -122,17 +125,24 @@ int32_t pdx_score_head_csr_unfiltered(
     int32_t out_n = 0;
     for (int32_t k = 0; k < n_probed; ++k) {
         int32_t lid = probed_lids[k];
+        if (lid < 0 || lid >= n_leaves) continue;
         int64_t cur = csr_offsets[lid];
+        if (cur < 0 || cur > (int64_t)n_vecs) continue;
         float c_base = probed_dots[k] - qh_bias;
-        const int32_t *sub_c = baker_sub_counts + (size_t)lid * n_baker;
+        const int32_t *sub_c = baker_sub_counts + (size_t)lid * (size_t)n_baker;
 
         for (int32_t b = 0; b < n_baker; ++b) {
             int32_t cnt = sub_c[b];
             if (cnt <= 0) continue;
+            if (cur + (int64_t)cnt > (int64_t)n_vecs) {
+                cnt = (int32_t)((int64_t)n_vecs - cur);
+                if (cnt <= 0) break;
+            }
             float base = c_base + delta_b[b];
             const uint8_t *p = packed_head + (size_t)cur * 32u;
             int32_t pos = (int32_t)cur;
             for (int32_t i = 0; i < cnt; ++i, ++pos, p += 32) {
+                if (out_n >= out_cap) return out_n;
                 out_pos[out_n] = pos;
                 out_scores[out_n] = base + score_head_row(p, head_lut);
                 out_n++;
@@ -161,7 +171,10 @@ int32_t pdx_score_head_csr_filtered(
     const float   * restrict delta_b,
     float qh_bias,
     int32_t * restrict out_pos,
-    float   * restrict out_scores
+    float   * restrict out_scores,
+    int32_t n_leaves,
+    int32_t n_vecs,
+    int32_t out_cap
 ) {
     float head_lut[32][256];
     build_head_lut(qh, head_lut);
@@ -169,18 +182,25 @@ int32_t pdx_score_head_csr_filtered(
     int32_t out_n = 0;
     for (int32_t k = 0; k < n_probed; ++k) {
         int32_t lid = probed_lids[k];
+        if (lid < 0 || lid >= n_leaves) continue;
         int64_t cur = csr_offsets[lid];
+        if (cur < 0 || cur > (int64_t)n_vecs) continue;
         float c_base = probed_dots[k] - qh_bias;
-        const int32_t *sub_c = baker_sub_counts + (size_t)lid * n_baker;
+        const int32_t *sub_c = baker_sub_counts + (size_t)lid * (size_t)n_baker;
 
         for (int32_t b = 0; b < n_baker; ++b) {
             int32_t cnt = sub_c[b];
             if (cnt <= 0) continue;
+            if (cur + (int64_t)cnt > (int64_t)n_vecs) {
+                cnt = (int32_t)((int64_t)n_vecs - cur);
+                if (cnt <= 0) break;
+            }
             float base = c_base + delta_b[b];
             int32_t pos = (int32_t)cur;
             for (int32_t i = 0; i < cnt; ++i, ++pos) {
                 uint64_t bit = 1ULL << ((uint32_t)csr_chat_ids[pos] & 63u);
                 if ((bit & allowed_mask) == 0ULL) continue;
+                if (out_n >= out_cap) return out_n;
                 const uint8_t *p = packed_head + (size_t)pos * 32u;
                 out_pos[out_n] = pos;
                 out_scores[out_n] = base + score_head_row(p, head_lut);
@@ -235,7 +255,9 @@ void pdx_score_tail_lut(
 
     for (int32_t i = 0; i < n_cand; ++i) {
         if (i + 4 < n_cand) {
-            __builtin_prefetch(packed_tail + (size_t)pos_arr[i + 4] * 40u, 0, 1);
+            int32_t pf_pos = pos_arr[i + 4];
+            __builtin_prefetch(packed_tail + (size_t)pf_pos * 40u, 0, 1);
+            __builtin_prefetch(tail_scale_f16 + (size_t)pf_pos, 0, 1);
         }
         int32_t pos = pos_arr[i];
         const uint8_t *p = packed_tail + (size_t)pos * 40u;

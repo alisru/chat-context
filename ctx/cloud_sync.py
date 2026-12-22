@@ -449,7 +449,9 @@ class CanvasCloudSync:
                                 rel_p = fpath.relative_to(CANVASES_DIR)
                                 dst_p = git_dest_dir / rel_p
                                 dst_p.parent.mkdir(parents=True, exist_ok=True)
-                                if not dst_p.exists() or fpath.stat().st_mtime > dst_p.stat().st_mtime:
+                                st_src = fpath.stat()
+                                st_dst = dst_p.stat() if dst_p.exists() else None
+                                if st_dst is None or st_src.st_mtime_ns != st_dst.st_mtime_ns or st_src.st_size != st_dst.st_size:
                                     shutil.copy2(fpath, dst_p)
 
                         gi_path = git_repo_dir / ".gitignore"
@@ -503,6 +505,10 @@ class CanvasCloudSync:
                                     print("[canvas-sync] Git: only unchanged .meta.json timestamps touched; skipping commit/push.", flush=True)
                                     has_changes = False
                                     git_ok = True
+                        pre_push_hashes = {
+                            rp: self._hash_canvas_file(rp)
+                            for rp in target_paths
+                        }
                         if has_changes:
                             _run_quiet(
                                 [git_bin, "add", git_add_target],
@@ -589,7 +595,7 @@ class CanvasCloudSync:
                 with self._lock:
                     if git_ok:
                         for rel_p in target_paths:
-                            sha = (self._dirty_entries.get(rel_p) or {}).get("sha1") or self._hash_canvas_file(rel_p)
+                            sha = pre_push_hashes.get(rel_p) or (self._dirty_entries.get(rel_p) or {}).get("sha1") or self._hash_canvas_file(rel_p)
                             if sha:
                                 self._synced_hashes["git"][rel_p] = sha
                             self._failed_paths["git"].pop(rel_p, None)

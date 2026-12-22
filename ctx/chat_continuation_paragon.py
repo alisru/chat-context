@@ -1308,6 +1308,27 @@ class FSMResult:
     act_counts: dict[str, int] = field(default_factory=dict)
 
 
+_TOOL_OR_CODE_NOISE_RE = re.compile(
+    r"(?:^\s*\d+[:\s]+\d+\s+\S|^\s*\d+:\s+(?:def |class |import |from |if |for |return |self\.|model_list:)"
+    r"|^===\s+\S|^Found \d+ files\b|^Traceback \(most recent|^\[(?:tool_result|GEMINI)\]|^-rw-r--r--|\{\"error\":)",
+    re.MULTILINE,
+)
+
+
+def _is_tool_or_code_noise(text: str) -> bool:
+    """Detect claude-code tool stdout / line-numbered code dumps logged under role='user'."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if _TOOL_OR_CODE_NOISE_RE.search(t[:400]):
+        return True
+    lines = t.splitlines()[:12]
+    num_pref = sum(1 for ln in lines if re.match(r"^\s*\d{1,5}(?::|\s{1,3}\S)", ln))
+    if len(lines) >= 3 and num_pref >= 2:
+        return True
+    return False
+
+
 def _clean_excerpt(text: str, max_chars: int = 200, soften: bool = True) -> str:
     """Fast excerpt cleaner for ALREADY chrome-scrubbed turn text."""
     s = text or ""
@@ -1587,7 +1608,13 @@ class DialogueActStateMachine:
                         )
                     if self.profile.extract_antigoals and len(anti_goals) < self.profile.max_antigoals:
                         clean_u = _clean_excerpt(head, 185, soften=True)
-                        if clean_u and not _PROFANITY_CHECK_RE.search(clean_u) and not _near_dup_in_list(clean_u, anti_goals):
+                        if (
+                            clean_u
+                            and not _is_tool_or_code_noise(head)
+                            and not _is_tool_or_code_noise(clean_u)
+                            and not _PROFANITY_CHECK_RE.search(clean_u)
+                            and not _near_dup_in_list(clean_u, anti_goals)
+                        ):
                             anti_goals.append(f"[U] Avoid / Fix: {clean_u}")
                 elif act == "CONFIRMATION":
                     latest = open_props[-1]
@@ -3548,27 +3575,29 @@ def continue_chat(
         token_budget=token_budget,
     )
 
-    # Zero-LLM v5.7 chronological packet + signed semantic_ledger [STATE] strip
+    engine_norm = (engine or "paragon").strip().lower()
+    # Zero-LLM v5.7 chronological packet — only build when explicitly requested
+    # so default engine="paragon" avoids redundant double execution.
     v57_packet = ""
     v57_mode = "PASS_THROUGH"
     v57_stats: dict[str, Any] = {}
     semantic_state = ""
-    try:
-        from .continue_v57 import build_v57_packet, extract_semantic_state
+    if engine_norm == "v57":
+        try:
+            from .continue_v57 import build_v57_packet, extract_semantic_state
 
-        v57_turns = [
-            (int(t.get("idx", i)), str(t.get("role") or "user"), str(t.get("text") or ""))
-            for i, t in enumerate(clean_turns)
-        ]
-        v57_packet, v57_mode, v57_stats = build_v57_packet(
-            str(chat_meta.get("title") or cid),
-            v57_turns,
-        )
-        semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
-    except Exception:
-        pass
+            v57_turns = [
+                (int(t.get("idx", i)), str(t.get("role") or "user"), str(t.get("text") or ""))
+                for i, t in enumerate(clean_turns)
+            ]
+            v57_packet, v57_mode, v57_stats = build_v57_packet(
+                str(chat_meta.get("title") or cid),
+                v57_turns,
+            )
+            semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
+        except Exception:
+            pass
 
-    engine_norm = (engine or "paragon").strip().lower()
     out_brief = v57_packet if (engine_norm == "v57" and v57_packet) else brief
     out_est_tokens = int(v57_stats.get("v57_tok", est_tokens)) if (engine_norm == "v57" and v57_packet) else est_tokens
 

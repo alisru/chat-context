@@ -430,8 +430,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (pingUrl.startsWith('https://gemini.google.com/')) {
       pollPendingCanvasPatches().catch(() => {});
     }
+    pollPendingDomRequests().catch(() => {});
     sendResponse({ ok: true, success: true });
     return false;
+  }
+
+  if (request.action === 'SAVE_DOM_SNAPSHOT') {
+    apiFetch('/api/dom-snapshot/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request.payload || {}),
+    }, 6000)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        sendResponse(res.ok ? data : { ok: false, error: data?.detail || `HTTP ${res.status}` });
+      })
+      .catch((err) => sendResponse(makeErrorResponse(err)));
+    return true;
   }
 
   if (request.action === 'GET_BASE_URL') {
@@ -1012,16 +1027,33 @@ async function _loadCanvasPatchSeq() {
 }
 
 let _canvasPatchOfflineUntil = 0;
-async function pollPendingCanvasPatches() {
-  if (_canvasPatchPolling || Date.now() < _canvasPatchOfflineUntil) return;
+let _canvasPatchOfflineLoaded = false;
+let _lastCanvasPatchPollTs = 0;
+async function pollPendingCanvasPatches(force = false) {
+  const now = Date.now();
+  if (_canvasPatchPolling) return;
+  if (!_canvasPatchOfflineLoaded) {
+    _canvasPatchOfflineLoaded = true;
+    try {
+      const st = await chrome.storage?.session?.get(['canvasPatchOfflineUntil']);
+      if (typeof st?.canvasPatchOfflineUntil === 'number') _canvasPatchOfflineUntil = st.canvasPatchOfflineUntil;
+    } catch (_) {}
+  }
+  const recoveringFromOffline = _canvasPatchOfflineUntil > 0 && now >= _canvasPatchOfflineUntil;
+  if (now < _canvasPatchOfflineUntil) return;
+  if (!force && (now - _lastCanvasPatchPollTs) < 1500) return;
+  _lastCanvasPatchPollTs = now;
   _canvasPatchPolling = true;
   try {
     const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
     if (!tabs || tabs.length === 0) return;
     await _loadCanvasPatchSeq();
-    const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, { skipPortProbe: true }, 4000);
+    const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, { skipPortProbe: !recoveringFromOffline }, 4000);
     if (!r.ok) return;
-    _canvasPatchOfflineUntil = 0;
+    if (_canvasPatchOfflineUntil !== 0) {
+      _canvasPatchOfflineUntil = 0;
+      try { await chrome.storage?.session?.set({ canvasPatchOfflineUntil: 0 }); } catch (_) {}
+    }
     const d = await r.json();
     const patches = Array.isArray(d.patches) ? d.patches : [];
     if (typeof d.latest_seq === 'number' && d.latest_seq > _canvasPatchLastSeq) {
@@ -1048,6 +1080,7 @@ async function pollPendingCanvasPatches() {
   } catch (_) {
     // Local server offline or sleeping; back off for 20s to avoid polling storms
     _canvasPatchOfflineUntil = Date.now() + 20000;
+    try { await chrome.storage?.session?.set({ canvasPatchOfflineUntil: _canvasPatchOfflineUntil }); } catch (__) {}
   } finally {
     _canvasPatchPolling = false;
   }
@@ -1068,20 +1101,108 @@ function _ensureCanvasPatchAlarm() {
   } catch (_) {}
 }
 
+async function _captureTabDomWithFallback(tabId, selector = '') {
+  try {
+    const snap = await chrome.tabs.sendMessage(tabId, {
+      action: 'CAPTURE_DOM_SNAPSHOT',
+      selector: selector || '',
+    });
+    if (snap && snap.ok && snap.html) return snap;
+  } catch (_) {}
+
+  // Fallback via chrome.scripting.executeScript — works even on unrefreshed tabs
+  // or sites not yet in manifest content_scripts.
+  if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [String(selector || '').trim()],
+        func: (sel) => {
+          const root = (sel && document.querySelector(sel)) || document.querySelector('main') || document.body;
+          const clone = root ? root.cloneNode(true) : null;
+          if (clone) {
+            clone.querySelectorAll('script, style, svg, path, img, video, canvas, noscript, #chat-context-drawer').forEach(n => n.remove());
+          }
+          return {
+            ok: true,
+            url: window.location.href,
+            host: window.location.hostname,
+            title: document.title || '',
+            selector: sel || (document.querySelector('main') ? 'main' : 'body'),
+            html: clone ? clone.outerHTML : '',
+            learned_rule: window.__chatContextAutoLearner?.getRule?.() || null,
+            extracted_preview: { source: 'scripting_fallback' },
+          };
+        },
+      });
+      const res = Array.isArray(results) && results[0] ? results[0].result : null;
+      if (res && res.ok && res.html) return res;
+    } catch (_) {}
+  }
+  return null;
+}
+
+let _domReqPolling = false;
+async function pollPendingDomRequests() {
+  if (_domReqPolling || Date.now() < _canvasPatchOfflineUntil) return;
+  _domReqPolling = true;
+  try {
+    const r = await apiFetch('/api/dom-snapshot/pending?wait_s=20', { skipPortProbe: true }, 24000);
+    if (!r.ok) return;
+    const d = await r.json().catch(() => ({}));
+    const reqs = Array.isArray(d.requests) ? d.requests : [];
+    if (reqs.length === 0) return;
+
+    const allTabs = await chrome.tabs.query({});
+    for (const req of reqs) {
+      const filt = String(req.host_filter || '').toLowerCase();
+      let targetTab = null;
+      if (filt) {
+        targetTab = allTabs.find(t => t.url && t.url.toLowerCase().includes(filt) && t.active)
+          || allTabs.find(t => t.url && t.url.toLowerCase().includes(filt));
+      } else {
+        targetTab = allTabs.find(t => t.active && t.url && /^https?:\/\//.test(t.url));
+      }
+      if (!targetTab || !targetTab.id) continue;
+      try {
+        const snap = await _captureTabDomWithFallback(targetTab.id, req.selector || '');
+        if (snap && snap.ok && snap.html) {
+          await apiFetch('/api/dom-snapshot/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...snap, req_id: req.req_id }),
+          }, 6000);
+        }
+      } catch (_) {}
+    }
+  } catch (_) {
+    // Ignore when server offline
+  } finally {
+    _domReqPolling = false;
+  }
+}
+
 try {
   chrome.alarms?.onAlarm?.addListener((alarm) => {
     if (alarm?.name === CANVAS_PATCH_ALARM) {
       pollPendingCanvasPatches().catch(() => {});
+      pollPendingDomRequests().catch(() => {});
     }
   });
   chrome.runtime?.onInstalled?.addListener(() => _ensureCanvasPatchAlarm());
   chrome.runtime?.onStartup?.addListener(() => _ensureCanvasPatchAlarm());
-  chrome.tabs?.onActivated?.addListener(() => pollPendingCanvasPatches().catch(() => {}));
+  chrome.tabs?.onActivated?.addListener(() => {
+    pollPendingCanvasPatches().catch(() => {});
+    pollPendingDomRequests().catch(() => {});
+  });
   _ensureCanvasPatchAlarm();
 } catch (_) {}
 
-// Fast poll while SW is awake (MV3 alarm + tab/ping events resume after SW idle suspension)
-setInterval(() => { pollPendingCanvasPatches().catch(() => {}); }, 2500);
+// Awake poll interval (4s) with 1.5s canvas-patch cooldown; MV3 alarm + tab activation resume after SW idle suspension
+setInterval(() => {
+  pollPendingCanvasPatches().catch(() => {});
+  pollPendingDomRequests().catch(() => {});
+}, 4000);
 
 
 // ── Media Harvesting Relay (content.js -> background fetch -> local /api/media/upload) ──

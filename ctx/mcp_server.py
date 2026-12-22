@@ -21,18 +21,36 @@ from .storage_codec import decompress_text
 
 @contextmanager
 def _write_tx(con):
+    from .db import CHATS_WRITE_LOCK
+    import sqlite3 as _sqlite3
     started = False
-    if not con.in_transaction:
-        con.execute("BEGIN IMMEDIATE")
-        started = True
-    try:
-        yield
-        if started:
-            con.commit()
-    except Exception:
-        if started and con.in_transaction:
-            con.rollback()
-        raise
+    with CHATS_WRITE_LOCK:
+        if not con.in_transaction:
+            delays = (0.3, 0.8, 1.5, 3.0)
+            last_err = None
+            for attempt in range(len(delays) + 1):
+                try:
+                    con.execute("BEGIN IMMEDIATE")
+                    started = True
+                    last_err = None
+                    break
+                except _sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" not in msg and "busy" not in msg:
+                        raise
+                    last_err = exc
+                    if attempt < len(delays):
+                        time.sleep(delays[attempt])
+            if last_err is not None:
+                raise last_err
+        try:
+            yield
+            if started:
+                con.commit()
+        except Exception:
+            if started and con.in_transaction:
+                con.rollback()
+            raise
 from .insights import find_orphaned_canvases, find_unfinished_ideas, trace_concept_evolution
 
 
@@ -1000,7 +1018,7 @@ TOOLS = [
 
     {
         "name": "continue_chat",
-        "description": "Continue any past chat by name, partial title, ID, or URL. Fuzzy-resolves the chat, adaptively samples Beginning/Middle/End turns based on length (short/medium/long/mega), summarizes the middle arc, extracts original goal, locked decisions, open loops, and canvases, and reflects on other related chat sessions and newer memory updates.",
+        "description": "Continue any past chat by name, partial title, ID, or URL. Fuzzy-resolves the chat and runs the Paragon continuation engine (default; optional engine='v57' chronological semantic packet), extracting the original goal, locked decisions, open loops, canvases, related sessions, and newer memory updates within token_budget.",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1428,7 +1446,7 @@ CORE_TOOLS = [
     },
     {
         "name": "continue_chat",
-        "description": "Resume or summarize a chat ('continue' Beginning/Middle/End arc, 'digest' quick extractive summary, or 'handoff' cross-AI baton packet).",
+        "description": "Resume or summarize a chat ('continue' Paragon / optional v57 decision & open-loop packet, 'digest' quick extractive summary, or 'handoff' cross-AI baton packet).",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         "inputSchema": {
             "type": "object",
@@ -1446,12 +1464,28 @@ CORE_TOOLS = [
     },
     {
         "name": "canvases",
-        "description": "Captured Canvases, live HTML/doc apps ('save'), surgical section patches ('outline', 'get_node', 'patch_node'), zip uploads ('upload_zip'), and project/tag organization.",
+        "description": "Captured Canvases, live HTML/doc apps ('save'), show/scroll/highlight a canvas spot ('focus'), surgical section patches ('outline', 'get_node', 'patch_node'), PDF/DOCX/HTML export ('export'), zip uploads ('upload_zip'), and project/tag organization.",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "outline", "get_node", "patch_node", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "focus", "delete", "merge", "audit_cleanup", "export", "outline", "get_node", "patch_node", "diff", "merge_preview", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "line": {"type": "integer", "default": 0, "description": "1-based line number to scroll/highlight for mode='focus'"},
+                "end_line": {"type": "integer", "default": 0, "description": "Optional inclusive end line number for mode='focus'"},
+                "lines": {"type": "array", "items": {"type": "integer"}, "description": "Optional list of 1-based line numbers to highlight (supports multiple non-contiguous hunks) for mode='focus'"},
+                "note": {"type": "string", "default": "", "description": "Optional banner label describing the highlighted spot for mode='focus'"},
+                "highlight": {"type": "boolean", "default": True, "description": "Keep the focused section highlighted in the canvas viewer for mode='focus'"},
+                "clear": {"type": "boolean", "default": False, "description": "Clear any active spotlight highlight on the canvas for mode='focus'"},
+                "source_canvas_ids": {"type": "array", "items": {"type": "string"}, "description": "Source canvas IDs to merge into canvas_id (or delete) for mode='merge'"},
+                "delete_sources": {"type": "boolean", "default": False, "description": "Delete source canvases after merging for mode='merge'"},
+                "delete_file": {"type": "boolean", "default": False, "description": "Also delete local markdown/html file on disk when deleting a canvas"},
+                "format": {"type": "string", "enum": ["pdf", "docx", "html"], "default": "pdf", "description": "Output format for mode='export'"},
+                "engine": {"type": "string", "enum": ["auto", "browser", "pandoc", "builtin"], "default": "auto", "description": "Export engine for mode='export'"},
+                "out_path": {"type": "string", "default": "", "description": "Optional output file path for mode='export'"},
+                "from_version": {"type": "integer", "default": 0, "description": "Optional base version number for mode='diff' / 'merge_preview'"},
+                "to_version": {"type": "integer", "default": 0, "description": "Optional target version number for mode='diff'"},
+                "base_content": {"type": "string", "default": "", "description": "Optional explicit base text for mode='merge_preview'"},
+                "incoming_content": {"type": "string", "default": "", "description": "Incoming text to 3-way merge for mode='merge_preview'"},
                 "canvas_id": {"type": "string"},
                 "content": {"type": "string", "default": "", "description": "Full HTML/MD/code"},
                 "artifact_type": {"type": "string", "enum": ["", "html", "markdown", "code", "text"], "default": ""},
@@ -1477,6 +1511,8 @@ CORE_TOOLS = [
                 "preset": {"type": "string", "default": "general"},
                 "items": {"type": "array", "items": {"type": "object"}},
                 "query": {"type": "string", "default": ""},
+                "prefix_chars": {"type": "integer", "default": 200, "description": "Max characters of content prefix returned per duplicate group in audit_cleanup"},
+                "include_ids": {"type": "boolean", "default": True, "description": "Whether to return full comma-separated canvas IDs in audit_cleanup"},
                 "chat_id": {"type": "string", "default": ""},
                 "workspace": {"type": "string", "default": ""},
                 "limit": {"type": "integer", "default": 25},
@@ -1485,12 +1521,12 @@ CORE_TOOLS = [
     },
     {
         "name": "local_dev",
-        "description": "Local repo files ('list_files', 'read_file', 'grep_files', 'patch_file'), staging/ledger ('read_ledger', 'list_staged', 'apply_staged', 'drop_staged'), tests ('run_tests'), logs ('read_logs'), restarts ('restart_server'), frame captures ('capture_frames'), and shortcuts ('setup_shortcuts').",
+        "description": "Local repo files ('list_files', 'read_file', 'grep_files', 'patch_file'), staging/ledger ('read_ledger', 'list_staged', 'apply_staged', 'drop_staged'), tests ('run_tests'), logs ('read_logs'), restarts ('restart_server'), frame/DOM captures ('capture_frames', 'capture_dom'), and shortcuts ('setup_shortcuts').",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "capture_frames", "setup_shortcuts"], "default": "list_files"},
+                "mode": {"type": "string", "enum": ["list_files", "read_file", "grep_files", "patch_file", "run_tests", "restart_server", "read_logs", "read_ledger", "list_staged", "apply_staged", "drop_staged", "capture_frames", "capture_dom", "setup_shortcuts"], "default": "list_files"},
                 "path": {"type": "string", "description": "File or folder inside allowed_folders"},
                 "items": {"type": "array", "items": {"type": "object"}, "description": "Batch read_file slices or shortcut items"},
                 "query": {"type": "string", "default": ""},
@@ -1814,6 +1850,7 @@ def _call_tool_raw(name: str, args: dict):
             "apply_staged": "apply_staged_edit",
             "drop_staged": "drop_staged_edit",
             "capture_frames": "capture_frames",
+            "capture_dom": "capture_dom",
             "setup_shortcuts": "setup_app_shortcuts",
         }.get(_mode, "list_files")
     elif name == "canvases":
@@ -1821,6 +1858,8 @@ def _call_tool_raw(name: str, args: dict):
             name = "upload_zip_artifact"
         elif _mode == "save":
             name = "save_canvas"
+        elif _mode == "focus":
+            name = "focus_canvas"
         elif _mode == "patch_file":
             name = "patch_local_file"
         elif _mode == "run_tests":
@@ -1847,6 +1886,18 @@ def _call_tool_raw(name: str, args: dict):
             name = "patch_canvas_node"
             if "patch_mode" in args:
                 args = dict(args, mode=args.get("patch_mode"))
+        elif _mode == "diff":
+            name = "diff_canvas"
+        elif _mode == "merge_preview":
+            name = "merge_canvas_preview"
+        elif _mode == "delete":
+            name = "delete_canvas"
+        elif _mode == "merge":
+            name = "merge_canvases"
+        elif _mode == "audit_cleanup":
+            name = "audit_canvas_cleanup"
+        elif _mode == "export":
+            name = "export_canvas"
         elif _mode in ("queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"):
             name = "organize_items"
         elif _mode in ("list_files", "read_file", "grep_files"):
@@ -2480,6 +2531,249 @@ def _call_tool_raw(name: str, args: dict):
             d["next_offset"] = (c_off + c_max) if c_trunc else None
             return d
 
+        if name == "focus_canvas":
+            from .app_harness import focus_canvas_spotlight
+            cid = (args.get("canvas_id") or "").strip()
+            if not cid:
+                return {"error": "canvas_id is required"}
+            raw_lines = args.get("lines")
+            lines_list = [int(x) for x in raw_lines if isinstance(x, (int, str)) and str(x).isdigit()] if isinstance(raw_lines, list) else None
+            return focus_canvas_spotlight(
+                con,
+                cid,
+                line=int(args.get("line") or 0),
+                end_line=int(args.get("end_line") or 0),
+                lines=lines_list,
+                query=str(args.get("query") or ""),
+                node_title=str(args.get("node_title") or ""),
+                note=str(args.get("note") or ""),
+                highlight=bool(args.get("highlight", True)),
+                clear=bool(args.get("clear", False)),
+            )
+
+        if name == "diff_canvas":
+            from .app_harness import _cv_versions_table, ensure_canvas_versions_schema, list_canvas_versions
+            from .diff_merge import compute_unified_diff
+            cid = (args.get("canvas_id") or "").strip()
+            if not cid:
+                return {"error": "canvas_id is required"}
+            ensure_canvas_versions_schema(con)
+            tbl = _cv_versions_table(con)
+            vers = list_canvas_versions(con, cid, limit=100)
+            if not vers:
+                return {"ok": True, "canvas_id": cid, "has_changes": False, "unified_diff": ""}
+            to_v = int(args.get("to_version") or vers[0]["version_num"])
+            from_v = int(args.get("from_version") or (vers[1]["version_num"] if len(vers) >= 2 else to_v))
+            def _vt(vn: int):
+                r = con.execute(f"SELECT content, content_hash FROM {tbl} WHERE canvas_id=? AND version_num=? LIMIT 1", (cid, vn)).fetchone()
+                return (str(r["content"] or ""), str(r["content_hash"] or "")) if r else ("", "")
+            ot, oh = _vt(from_v)
+            nt, nh = _vt(to_v)
+            d = compute_unified_diff(ot, nt, from_label=f"{cid}@v{from_v} ({oh[:8]})", to_label=f"{cid}@v{to_v} ({nh[:8]})")
+            return {"ok": True, "canvas_id": cid, "from_v": from_v, "to_v": to_v, "from_hash": oh, "to_hash": nh, **d}
+
+        if name == "audit_canvas_cleanup":
+            lim = min(200, max(1, int(args.get("limit", 50))))
+            prefix_chars = min(2000, max(0, int(args.get("prefix_chars", 200))))
+            compact = bool(args.get("compact", False))
+            include_ids = False if compact else bool(args.get("include_ids", True))
+            if compact and "prefix_chars" not in args:
+                prefix_chars = 120
+            # Scope to non-external canvases (exclude local-canvases-* imported files unless requested)
+            scope_where = "chat_id NOT LIKE 'local-canvases-%'"
+            total_scanned = con.execute(f"SELECT COUNT(*) FROM canvases WHERE {scope_where}").fetchone()[0]
+            empty_rows = con.execute(
+                f"SELECT id, title, chat_id, type, updated FROM canvases WHERE ({scope_where}) AND (content IS NULL OR trim(content) = '') ORDER BY updated DESC LIMIT ?",
+                (0 if compact else lim,),
+            ).fetchall()
+            empty_total = con.execute(
+                f"SELECT COUNT(*) FROM canvases WHERE ({scope_where}) AND (content IS NULL OR trim(content) = '')"
+            ).fetchone()[0]
+            empty_by_type_rows = con.execute(
+                f"""
+                SELECT COALESCE(type, 'unknown') AS type, COUNT(*) AS cnt
+                FROM canvases
+                WHERE ({scope_where}) AND (content IS NULL OR trim(content) = '')
+                GROUP BY type
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
+            dup_hash_groups = con.execute(
+                f"""
+                SELECT SUBSTR(content, 1, 2000) AS match_key, COUNT(*) AS cnt, GROUP_CONCAT(id, ',') AS ids, MIN(title) AS sample_title
+                FROM canvases
+                WHERE ({scope_where}) AND content IS NOT NULL AND trim(content) != ''
+                GROUP BY match_key
+                HAVING COUNT(*) > 1
+                ORDER BY cnt DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            dup_title_groups = con.execute(
+                f"""
+                SELECT title, COUNT(*) AS cnt, GROUP_CONCAT(id, ',') AS ids
+                FROM canvases
+                WHERE ({scope_where}) AND title IS NOT NULL AND trim(title) != ''
+                GROUP BY title
+                HAVING COUNT(*) > 1
+                ORDER BY cnt DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            dup_content_out = []
+            for r in dup_hash_groups:
+                ids_str = str(r["ids"] or "")
+                item = {
+                    "cnt": r["cnt"],
+                    "sample_title": r["sample_title"],
+                }
+                if prefix_chars > 0:
+                    item["content_prefix"] = str(r["match_key"] or "")[:prefix_chars]
+                if include_ids:
+                    item["ids"] = ids_str
+                else:
+                    sample_ids = ids_str.split(",")[:3]
+                    item["sample_ids"] = sample_ids
+                dup_content_out.append(item)
+            dup_title_out = []
+            for r in dup_title_groups:
+                ids_str = str(r["ids"] or "")
+                item = {
+                    "title": r["title"],
+                    "cnt": r["cnt"],
+                }
+                if include_ids:
+                    item["ids"] = ids_str
+                else:
+                    item["sample_ids"] = ids_str.split(",")[:3]
+                dup_title_out.append(item)
+            return {
+                "ok": True,
+                "scope": "non-external canvases (excluding local-canvases-*)",
+                "compact": compact,
+                "total_scanned": total_scanned,
+                "empty_total": empty_total,
+                "empty_by_type": [dict(r) for r in empty_by_type_rows],
+                "empty_stubs": [] if compact else [dict(r) for r in empty_rows],
+                "duplicate_content_hash_groups": dup_content_out,
+                "duplicate_title_groups": dup_title_out,
+            }
+
+        if name == "delete_canvas":
+            cids = []
+            raw_cid = (args.get("canvas_id") or args.get("target_id") or "").strip()
+            if raw_cid:
+                cids.append(raw_cid)
+            for s in (args.get("source_canvas_ids") or []):
+                s_id = str(s or "").strip()
+                if s_id and s_id not in cids:
+                    cids.append(s_id)
+            if not cids:
+                return {"error": "canvas_id (or source_canvas_ids) is required"}
+            delete_file = bool(args.get("delete_file", False))
+            deleted = []
+            not_found = []
+            files_deleted = []
+            for cid in cids:
+                row = con.execute("SELECT id, title, file_path FROM canvases WHERE id=? LIMIT 1", (cid,)).fetchone()
+                if not row:
+                    not_found.append(cid)
+                    continue
+                fp = str(row["file_path"] or "").strip()
+                con.execute("DELETE FROM canvases WHERE id=?", (cid,))
+                try:
+                    con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (cid,))
+                except Exception:
+                    pass
+                try:
+                    con.execute("DELETE FROM canvases_fts WHERE rowid NOT IN (SELECT rowid FROM canvases)")
+                except Exception:
+                    pass
+                deleted.append({"id": cid, "title": str(row["title"] or ""), "file_path": fp})
+                if delete_file and fp:
+                    try:
+                        p = Path(fp)
+                        if p.is_file():
+                            p.unlink()
+                            files_deleted.append(fp)
+                    except Exception:
+                        pass
+            con.commit()
+            return {"ok": True, "deleted": deleted, "not_found": not_found, "files_deleted": files_deleted}
+
+        if name == "merge_canvases":
+            from .app_harness import save_hosted_canvas
+            target_id = (args.get("canvas_id") or args.get("target_id") or "").strip()
+            src_ids = [str(s or "").strip() for s in (args.get("source_canvas_ids") or []) if str(s or "").strip()]
+            src_ids = [s for s in src_ids if s != target_id]
+            if not src_ids:
+                return {"error": "source_canvas_ids is required (list of canvas IDs to merge)"}
+            target_row = con.execute("SELECT id, title, content, type, chat_id, workspace, project_name, summary FROM canvases WHERE id=? LIMIT 1", (target_id,)).fetchone() if target_id else None
+            parts = []
+            if target_row and str(target_row["content"] or "").strip():
+                parts.append(str(target_row["content"] or "").strip())
+            merged_sources = []
+            for sid in src_ids:
+                sr = con.execute("SELECT id, title, content, file_path FROM canvases WHERE id=? LIMIT 1", (sid,)).fetchone()
+                if not sr:
+                    continue
+                body = str(sr["content"] or "").strip()
+                if body:
+                    parts.append(f"\n\n---\n\n<!-- Merged from {sid}: {sr['title']} -->\n\n{body}")
+                merged_sources.append({"id": sid, "title": str(sr["title"] or ""), "file_path": str(sr["file_path"] or "")})
+            if not merged_sources:
+                return {"error": "No matching source canvases found"}
+            merged_content = str(args.get("content") or "").strip() or "\n\n".join(parts)
+            title = str(args.get("title") or (target_row["title"] if target_row else merged_sources[0]["title"]) or "Merged Canvas")
+            saved = save_hosted_canvas(
+                con,
+                title=title,
+                content=merged_content,
+                canvas_id=target_id,
+                artifact_type=str(args.get("artifact_type") or (target_row["type"] if target_row else "markdown") or "markdown"),
+                chat_id=str(args.get("chat_id") or (target_row["chat_id"] if target_row else "") or ""),
+                workspace=str(args.get("workspace") or (target_row["workspace"] if target_row else "default") or "default"),
+                project_name=str(args.get("project_name") or (target_row["project_name"] if target_row else "") or ""),
+                summary=str(args.get("summary") or (target_row["summary"] if target_row else "") or ""),
+            )
+            deleted_sources = []
+            if bool(args.get("delete_sources", False)):
+                for ms in merged_sources:
+                    con.execute("DELETE FROM canvases WHERE id=?", (ms["id"],))
+                    try:
+                        con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (ms["id"],))
+                    except Exception:
+                        pass
+                    deleted_sources.append(ms["id"])
+                con.commit()
+            return {"ok": True, "target": saved, "merged_sources": merged_sources, "deleted_sources": deleted_sources}
+
+        if name == "merge_canvas_preview":
+            from .app_harness import _cv_versions_table, ensure_canvas_versions_schema, load_canvas_for_harness
+            from .diff_merge import three_way_merge
+            cid = (args.get("canvas_id") or "").strip()
+            if not cid:
+                return {"error": "canvas_id is required"}
+            row = con.execute("SELECT id, content, content_hash FROM canvases WHERE id=? LIMIT 1", (cid,)).fetchone()
+            if not row:
+                return {"error": f"Canvas not found: {cid}"}
+            ours = str(row["content"] or "")
+            theirs = str(args.get("incoming_content") or args.get("content") or "")
+            ensure_canvas_versions_schema(con)
+            tbl = _cv_versions_table(con)
+            if args.get("base_content"):
+                base = str(args.get("base_content") or "")
+            elif args.get("from_version") or args.get("base_version"):
+                bv = int(args.get("from_version") or args.get("base_version"))
+                br = con.execute(f"SELECT content FROM {tbl} WHERE canvas_id=? AND version_num=? LIMIT 1", (cid, bv)).fetchone()
+                base = str(br["content"] or "") if br else ours
+            else:
+                base = ours
+            res = three_way_merge(base, ours, theirs, ours_label=f"ours ({cid})", theirs_label="theirs (incoming)")
+            return {"ok": True, "canvas_id": cid, "current_hash": str(row["content_hash"] or ""), **res}
+
         if name == "get_canvas_outline":
             from .canvas_tree import get_canvas_outline
             key = (args.get("canvas_id") or args.get("title") or "").strip()
@@ -2552,17 +2846,53 @@ def _call_tool_raw(name: str, args: dict):
                     workspace=args.get("workspace") or None,
                 )
             if res.get("ok") and res.get("canvas_id"):
-                from .app_harness import _resolve_urls_for_canvas, record_canvas_activity, record_canvas_version
+                from .app_harness import (
+                    _compute_changed_lines,
+                    _cv_versions_table,
+                    _resolve_urls_for_canvas,
+                    list_canvas_versions,
+                    record_canvas_activity,
+                    record_canvas_version,
+                    set_canvas_spotlight,
+                )
+                patch_note = str(args.get("node_title") or "").strip()[:80] or "edited"
                 row_c = con.execute("SELECT title, content FROM canvases WHERE id = ?", (res["canvas_id"],)).fetchone()
                 if row_c is not None:
+                    new_body = str(row_c[1] or "")
                     vnum = record_canvas_version(
                         con,
                         canvas_id=res["canvas_id"],
                         title=str(row_c[0] or res.get("title") or res["canvas_id"]),
-                        content=str(row_c[1] or ""),
-                        note=f"patch_canvas_node ({pmode})",
+                        content=new_body,
+                        note=patch_note,
+                        editor_agent=str(args.get("agent_id") or ""),
+                        editor_chat_id=str(args.get("chat_id") or ""),
                     )
                     res["version_num"] = vnum
+                    try:
+                        changed_lines: list[int] = []
+                        vers = list_canvas_versions(con, res["canvas_id"], limit=2)
+                        if len(vers) >= 2:
+                            tbl = _cv_versions_table(con)
+                            prev_row = con.execute(
+                                f"SELECT content FROM {tbl} WHERE canvas_id = ? AND version_num = ?",
+                                (res["canvas_id"], int(vers[1]["version_num"])),
+                            ).fetchone()
+                            if prev_row is not None:
+                                changed_lines = _compute_changed_lines(str(prev_row[0] or ""), new_body)
+                        s_ln = int(res.get("start_line") or 0)
+                        e_ln = int(res.get("end_line") or s_ln or 0)
+                        if changed_lines or s_ln > 0:
+                            set_canvas_spotlight(
+                                res["canvas_id"],
+                                lines=changed_lines or None,
+                                line=0 if changed_lines else s_ln,
+                                end_line=0 if changed_lines else e_ln,
+                                note=f"Patched: {patch_note}",
+                                highlight=True,
+                            )
+                    except Exception:
+                        pass
                 record_canvas_activity(
                     canvas_id=res["canvas_id"],
                     title=res.get("title") or res["canvas_id"],
@@ -2583,6 +2913,10 @@ def _call_tool_raw(name: str, args: dict):
                 artifact_type=str(args.get("artifact_type") or args.get("type") or ""),
                 chat_id=str(args.get("chat_id") or ""),
                 workspace=str(args.get("workspace") or "default"),
+                editor_agent=str(args.get("agent_id") or ""),
+                project_name=str(args.get("project_name") or ""),
+                tags=args.get("tags"),
+                summary=str(args.get("summary") or ""),
             )
 
         if name == "patch_local_file":
@@ -2592,6 +2926,7 @@ def _call_tool_raw(name: str, args: dict):
                     patches=args.get("patches") or [],
                     reason=str(args.get("reason") or ""),
                     agent_id=str(args.get("agent_id") or ""),
+                    stage=bool(args.get("stage", False)),
                 )
             from .self_dev import patch_local_file
             return patch_local_file(
@@ -2625,6 +2960,16 @@ def _call_tool_raw(name: str, args: dict):
                 canvas_selector=str(args.get("canvas_selector") or "#simACanvas"),
                 return_image=bool(args.get("return_image", True)),
             )
+
+        if name == "capture_dom":
+            from .dom_snapshot import list_dom_snapshots, request_live_dom_snapshot
+            host_filter = str(args.get("url") or args.get("query") or "").strip()
+            if args.get("files_only") or host_filter.lower() == "list":
+                return list_dom_snapshots(limit=int(args.get("limit") or 25), host_filter="" if host_filter.lower() == "list" else host_filter)
+            sel = str(args.get("canvas_selector") or "").strip()
+            if sel == "#simACanvas":
+                sel = ""
+            return request_live_dom_snapshot(host_filter=host_filter, selector=sel, timeout_s=6.0)
 
         if name == "request_server_restart":
             from .self_dev import request_server_restart
@@ -2872,6 +3217,43 @@ def _call_tool_raw(name: str, args: dict):
             valid_to = _norm_ts(args.get("valid_to") or "") or None
             expires_at = _norm_ts(args.get("expires_at") or "") or None
             supersede_prev = bool(args["supersede_previous"]) if "supersede_previous" in args else bool(entity_key)
+
+            # Human-in-the-loop write trust boundary (inspired by memhub pending_writes):
+            # separate approval modes for 'board' (tasks/project board) vs 'memory' (notes).
+            if not args.get("_approved"):
+                from .db import get_write_mode, stage_pending_memory_write
+                _is_board = bool(str(category or "").lower() in ("task", "guardrail", "desire", "anti_desire") or args.get("project_name"))
+                _scope = "board" if _is_board else "memory"
+                if get_write_mode(_scope) == "review":
+                    staged = stage_pending_memory_write(
+                        con,
+                        title=title,
+                        content=content,
+                        tags=tags,
+                        category=category,
+                        entity_key=entity_key,
+                        workspace=workspace,
+                        payload={
+                            "title": title,
+                            "content": content,
+                            "tags": tags,
+                            "category": category,
+                            "entity_key": entity_key,
+                            "workspace": workspace,
+                            "valid_from": valid_from,
+                            "valid_to": valid_to,
+                            "expires_at": expires_at,
+                            "supersede_previous": supersede_prev,
+                        },
+                    )
+                    return {
+                        "ok": True,
+                        "staged": True,
+                        "scope": _scope,
+                        "pending_id": staged["id"],
+                        "status": "pending_review",
+                        "message": f"Staged in Reviews tab ({_scope}_write_mode=review). Approve in Reviews tab.",
+                    }
 
             guard = None
             gate_action = "save"
@@ -3200,8 +3582,8 @@ def _call_tool_raw(name: str, args: dict):
                     if fts_tokens:
                         fts_expr = " AND ".join(fts_tokens)
                         rows = con.execute(
-                            f"SELECT m.id, m.title, m.content, m.tags, m.category, m.entity_key, m.status, m.superseded_by, m.valid_from, m.valid_to, m.expires_at, m.workspace, m.created, m.updated FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE memory_notes_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(memory_notes_fts) ASC, m.updated DESC LIMIT ?",
-                            (fts_expr, *params, lim),
+                            f"SELECT m.id, m.title, m.content, m.tags, m.category, m.entity_key, m.status, m.superseded_by, m.valid_from, m.valid_to, m.expires_at, m.workspace, m.created, m.updated, bm25(memory_notes_fts) AS _bm25 FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE memory_notes_fts MATCH ? AND {' AND '.join(where)} ORDER BY bm25(memory_notes_fts) ASC, m.updated DESC LIMIT ?",
+                            (fts_expr, *params, max(lim * 2, lim)),
                         ).fetchall()
                 except Exception as exc:
                     print(f"[mcp_server.list_memory_notes] FTS fallback: {exc}", file=sys.stderr)
@@ -3211,10 +3593,23 @@ def _call_tool_raw(name: str, args: dict):
                     params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
             if rows is None:
                 rows = con.execute(
-                    f"SELECT m.id, m.title, m.content, m.tags, m.category, m.entity_key, m.status, m.superseded_by, m.valid_from, m.valid_to, m.expires_at, m.workspace, m.created, m.updated FROM memory_notes m WHERE {' AND '.join(where)} ORDER BY m.updated DESC LIMIT ?",
+                    f"SELECT m.id, m.title, m.content, m.tags, m.category, m.entity_key, m.status, m.superseded_by, m.valid_from, m.valid_to, m.expires_at, m.workspace, m.created, m.updated FROM memory_notes m WHERE {' AND '.join(where)} ORDER BY CASE WHEN m.superseded_by IS NOT NULL OR COALESCE(m.status,'active') != 'active' THEN 1 ELSE 0 END ASC, m.updated DESC LIMIT ?",
                     (*params, lim),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            out_notes = []
+            for r in rows:
+                d = dict(r)
+                raw_bm25 = d.pop("_bm25", None)
+                is_sup = bool(d.get("superseded_by") is not None or str(d.get("status") or "active").lower() in ("superseded", "cancelled", "retired"))
+                d["is_superseded"] = is_sup
+                if raw_bm25 is not None:
+                    # SQLite bm25() is negative (more negative = better match).
+                    base = abs(float(raw_bm25)) / (1.0 + abs(float(raw_bm25)))
+                    d["recall_score"] = round(base - (0.4 if is_sup else 0.0), 4)
+                out_notes.append(d)
+            if q and any("recall_score" in d for d in out_notes):
+                out_notes.sort(key=lambda d: (d.get("recall_score", 0.0), str(d.get("updated") or "")), reverse=True)
+            return out_notes[:lim]
 
         if name == "get_digest":
             cid = (args.get("chat_id") or "").strip()
@@ -3497,6 +3892,7 @@ def _call_tool_raw(name: str, args: dict):
             roots = get_allowed_folders()
             req_path = str(args.get("path") or "").strip()
             glob_pat = str(args.get("glob") or "*").strip() or "*"
+            query_pat = str(args.get("query") or "").strip().lower()
             lim = min(200, max(1, int(args.get("limit") or 50)))
             offset_n = max(0, int(args.get("offset") or 0))
             recursive = bool(args.get("recursive")) if "recursive" in args else (glob_pat != "*")
@@ -3537,6 +3933,8 @@ def _call_tool_raw(name: str, args: dict):
                         elif entry.is_file():
                             if glob_pat != "*" and not fnmatch.fnmatch(entry.name.lower(), glob_pat.lower()):
                                 continue
+                            if query_pat and query_pat not in str(entry).lower():
+                                continue
                             try:
                                 st = entry.stat()
                             except OSError:
@@ -3558,6 +3956,8 @@ def _call_tool_raw(name: str, args: dict):
                             if fn.startswith("."):
                                 continue
                             if glob_pat != "*" and not fnmatch.fnmatch(fn.lower(), glob_pat.lower()):
+                                continue
+                            if query_pat and query_pat not in str(Path(dirpath) / fn).lower():
                                 continue
                             fp = Path(dirpath) / fn
                             try:
@@ -3896,9 +4296,16 @@ def _call_tool_raw(name: str, args: dict):
                             entries = [
                                 {"name": info.filename, "size": info.file_size, "compressed_size": info.compress_size}
                                 for info in zf.infolist()
-                                if not info.is_dir()
+                                if not info.is_dir() and not _is_protected_path(Path(info.filename))
                             ]
                             return {"path": str(cand), "type": "zip", "entry_count": len(entries), "entries": entries[:200]}
+                        norm_entry = str(zip_entry).replace("\\", "/")
+                        if (
+                            norm_entry.startswith("/")
+                            or ".." in norm_entry.split("/")
+                            or _is_protected_path(Path(norm_entry))
+                        ):
+                            return {"error": f"Access denied to protected or unsafe zip entry: {zip_entry}"}
                         try:
                             zf.getinfo(zip_entry)
                         except KeyError:
@@ -3945,7 +4352,7 @@ def _call_tool_raw(name: str, args: dict):
                 if len(body) > budget_chars:
                     body = body[:budget_chars] + f"\n...[truncated at {budget_chars} chars]..."
                 elif byte_truncated:
-                    body = body + "\n...[truncated at 256KB stream cap]..."
+                    body = body + f"\n...[truncated at {max_stream_bytes // 1024}KB stream cap]..."
                 return {
                     "path": str(cand),
                     "zip_entry": zip_entry or None,
@@ -4144,6 +4551,19 @@ def _call_tool_raw(name: str, args: dict):
                 root_dir=db.ROOT,
             )
 
+        if name == "export_canvas":
+            from .doc_export import export_document
+            return export_document(
+                con=con,
+                canvas_id=str(args.get("canvas_id") or ""),
+                content=str(args.get("content") or ""),
+                title=str(args.get("title") or ""),
+                artifact_type=str(args.get("artifact_type") or ""),
+                fmt=str(args.get("format") or "pdf"),
+                out_path=str(args.get("out_path") or ""),
+                engine=str(args.get("engine") or "auto"),
+            )
+
         if name == "upload_zip_artifact":
             from .arm_organize import upload_zip_artifact
             return upload_zip_artifact(
@@ -4220,7 +4640,10 @@ def _inject_default_agent_id(tname: str, targs: dict, default_agent_id: str) -> 
     if not d or str(targs.get("agent_id") or "").strip():
         return targs
     mode = str(targs.get("mode") or "").strip().lower()
-    if (tname == "canvases" and mode in ("patch_file", "apply_staged", "drop_staged")) or tname == "patch_file":
+    if (
+        (tname == "canvases" and mode in ("patch_file", "apply_staged", "drop_staged", "save", "patch_node"))
+        or tname in ("patch_file", "save_canvas", "patch_canvas_node")
+    ):
         out = dict(targs)
         out["agent_id"] = d
         return out
@@ -4575,6 +4998,8 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                             )
                             if ro_chats and (not target_cid or target_cid not in ro_chats):
                                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Chat outside share key chat_ids scope"}}
+                            if not target_cid and (ro_ws or ro_topics):
+                                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "Explicit chat_id, url, or chat_name required under scoped share key"}}
                             if target_cid:
                                 crow = chk_con.execute(
                                     "SELECT COALESCE(workspace, 'default'), topic_id FROM chats WHERE id = ?",
@@ -4591,30 +5016,40 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 if tname in ("search_chats", "list_recent") and len(ro_topics) == 1:
                     targs["topic_id"] = ro_topics[0]
                 out = _call_tool(tname, targs)
-                if tname in ("search_chats", "list_recent") and (ro_topics or ro_chats) and isinstance(out, dict):
+                if tname in ("search_chats", "list_recent") and (ro_topics or ro_chats or ro_ws):
                     allowed_tset = set(ro_topics)
-                    for lk in ("results", "chats", "items"):
-                        if isinstance(out.get(lk), list):
-                            filtered_items = []
-                            for item in out[lk]:
-                                if not isinstance(item, dict):
-                                    continue
-                                item_cid = str(item.get("chat_id") or item.get("id") or "").strip()
-                                if ro_chats and item_cid not in ro_chats:
-                                    continue
-                                if allowed_tset and (item.get("topic_id") is None or int(item["topic_id"]) not in allowed_tset):
-                                    continue
-                                filtered_items.append(item)
-                            out[lk] = filtered_items
-                if tname == "list_memory_notes" and ro_memory and isinstance(out, dict):
-                    for lk in ("notes", "items", "results"):
-                        if isinstance(out.get(lk), list):
-                            out[lk] = [
-                                item for item in out[lk]
-                                if isinstance(item, dict) and str(item.get("id") or "").isdigit() and int(item["id"]) in ro_memory
-                            ]
-                            if "count" in out:
-                                out["count"] = len(out[lk])
+                    def _keep_chat_item(item: Any) -> bool:
+                        if not isinstance(item, dict):
+                            return False
+                        item_cid = str(item.get("chat_id") or item.get("id") or "").strip()
+                        if ro_chats and item_cid not in ro_chats:
+                            return False
+                        if allowed_tset and (item.get("topic_id") is None or int(item["topic_id"]) not in allowed_tset):
+                            return False
+                        if ro_ws and item.get("workspace") is not None and str(item.get("workspace") or "default") != ro_ws:
+                            return False
+                        return True
+                    if isinstance(out, list):
+                        out = [it for it in out if _keep_chat_item(it)]
+                    elif isinstance(out, dict):
+                        for lk in ("results", "chats", "items"):
+                            if isinstance(out.get(lk), list):
+                                out[lk] = [it for it in out[lk] if _keep_chat_item(it)]
+                if tname == "list_memory_notes" and ro_memory:
+                    if isinstance(out, list):
+                        out = [
+                            item for item in out
+                            if isinstance(item, dict) and str(item.get("id") or "").isdigit() and int(item["id"]) in ro_memory
+                        ]
+                    elif isinstance(out, dict):
+                        for lk in ("notes", "items", "results"):
+                            if isinstance(out.get(lk), list):
+                                out[lk] = [
+                                    item for item in out[lk]
+                                    if isinstance(item, dict) and str(item.get("id") or "").isdigit() and int(item["id"]) in ro_memory
+                                ]
+                                if "count" in out:
+                                    out["count"] = len(out[lk])
                 if tname == "list_skills" and ro_skills and isinstance(out, dict) and isinstance(out.get("skills"), list):
                     out["skills"] = [
                         s for s in out["skills"]
@@ -4682,6 +5117,7 @@ _TIER_CANVAS_MODES = frozenset({
     "list",
     "get",
     "save",
+    "export",
     "outline",
     "get_node",
     "patch_node",
@@ -4701,6 +5137,7 @@ _TIER_CANVAS_DIRECT_TOOLS = frozenset({
     "get_canvas_node",
     "patch_canvas_node",
     "save_canvas",
+    "export_canvas",
     "upload_zip_artifact",
     "organize_items",
     "orphaned_canvases",
@@ -4792,7 +5229,7 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
         return True, ""
 
     # Explicitly block server restart, test runner, console logs, frame capture & shortcut setup on all scoped tiers
-    if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "capture_frames", "setup_app_shortcuts"):
+    if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "capture_frames", "capture_dom", "setup_app_shortcuts"):
         return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
 
     # Unified canvases tool: strictly enforce mode allowlist

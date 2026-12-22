@@ -2030,20 +2030,16 @@ class ProductionSearchEngine:
                                 fin_mask = finite_rows[cand_pos] if allowed_mask is not None else finite_rows
                                 bg_sample_scores = cand_dots[fin_mask & np.isfinite(cand_dots)].astype(np.float64)
                             else:
-                                abtt_i8 = np.clip(np.rint(abtt_mat * 127.0), -127, 127).astype(np.int8)
-                                q_i8 = np.clip(np.rint(q_abtt * 127.0), -127, 127).astype(np.float32)
-                                approx = np.empty(len(abtt_i8), dtype=np.float32)
-                                for _s in range(0, len(abtt_i8), 8192):
-                                    _e = min(_s + 8192, len(abtt_i8))
-                                    approx[_s:_e] = abtt_i8[_s:_e].astype(np.float32) @ q_i8
+                                approx = abtt_mat @ q_abtt
                                 if allowed_mask is not None:
+                                    approx = approx.copy()
                                     approx[~allowed_mask] = np.float32(-np.inf)
                                 k_over = min(self.int8_oversample, n_valid - 1)
                                 top_idx = np.argpartition(approx, -k_over)[-k_over:]
                                 rng = np.random.default_rng(20261210)
                                 bg_idx = np.sort(rng.choice(valid_pos, size=min(n_valid, 256), replace=False)).astype(np.int32)
                                 cand_pos = np.unique(np.concatenate([top_idx, bg_idx]))
-                                cand_dots = abtt_mat[cand_pos] @ q_abtt
+                                cand_dots = approx[cand_pos]
                                 bg_mask = np.isin(cand_pos, bg_idx)
                                 bg_raw = cand_dots[bg_mask]
                                 bg_sample_scores = bg_raw[np.isfinite(bg_raw)].astype(np.float64)

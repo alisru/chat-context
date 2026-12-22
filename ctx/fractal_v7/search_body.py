@@ -60,7 +60,7 @@ class FractalV7PDX74SIMDIndex(StorageCodec):
 
     @property
     def backend(self) -> str:
-        return "c_simd" if getattr(self._impl, "use_c_simd", False) else "numpy_fallback"
+        return "c_simd" if getattr(self._impl, "c_simd_active", False) else "numpy_fallback"
 
     def fit(
         self,

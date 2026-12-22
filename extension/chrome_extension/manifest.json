@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Chat Context Sync",
-  "version": "2.11.7",
-  "description": "Automatically syncs Gemini, Claude, and ChatGPT conversations & Living Canvases and provides an offline context drawer.",
+  "version": "2.11.8",
+  "description": "Automatically syncs Gemini, Claude, ChatGPT, NotebookLM, Perplexity, Grok, DeepSeek, Mistral, AI Studio, Copilot, Poe, Qwen, Kimi, Meta AI, HuggingChat & Duck.ai conversations and provides an offline context drawer.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -13,7 +13,8 @@
     "storage",
     "nativeMessaging",
     "downloads",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -39,10 +40,27 @@
         "https://chat.openai.com/*",
         "https://claude.ai/*",
         "https://notebooklm.google.com/*",
-        "https://notebook.google.com/*"
+        "https://notebook.google.com/*",
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*",
+        "https://grok.com/*",
+        "https://chat.deepseek.com/*",
+        "https://chat.mistral.ai/*",
+        "https://aistudio.google.com/*",
+        "https://copilot.microsoft.com/*",
+        "https://poe.com/*",
+        "https://chat.qwen.ai/*",
+        "https://kimi.moonshot.cn/*",
+        "https://www.kimi.com/*",
+        "https://kimi.ai/*",
+        "https://www.meta.ai/*",
+        "https://meta.ai/*",
+        "https://huggingface.co/chat/*",
+        "https://duck.ai/*"
       ],
       "js": [
         "canvas_patch_bridge.js",
+        "auto_dom_learner.js",
         "content.js"
       ],
       "run_at": "document_idle"
@@ -68,6 +86,22 @@
         "https://claude.ai/*",
         "https://notebooklm.google.com/*",
         "https://notebook.google.com/*",
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*",
+        "https://grok.com/*",
+        "https://chat.deepseek.com/*",
+        "https://chat.mistral.ai/*",
+        "https://aistudio.google.com/*",
+        "https://copilot.microsoft.com/*",
+        "https://poe.com/*",
+        "https://chat.qwen.ai/*",
+        "https://kimi.moonshot.cn/*",
+        "https://www.kimi.com/*",
+        "https://kimi.ai/*",
+        "https://www.meta.ai/*",
+        "https://meta.ai/*",
+        "https://huggingface.co/chat/*",
+        "https://duck.ai/*",
         "https://*.claudeusercontent.com/*",
         "http://127.0.0.1/*",
         "http://localhost/*"

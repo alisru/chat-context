@@ -191,7 +191,11 @@ class Gen6PDX:
         if self.macro is not None:
             m_dots = self.macro["m_centers"] @ q
             m_sin = np.sqrt(np.maximum(0.0, 1.0 - m_dots * m_dots))
-            m_ub = np.minimum(1.0, m_dots * self.macro["cos_alpha_m"] + m_sin * self.macro["sin_alpha_m"])
+            m_ub = np.where(
+                m_dots >= self.macro["cos_alpha_m"],
+                1.0,
+                np.minimum(1.0, m_dots * self.macro["cos_alpha_m"] + m_sin * self.macro["sin_alpha_m"]),
+            )
             m_score = 0.72 * m_dots + 0.28 * m_ub
             n_macro = len(m_score)
             m_probe = min(n_macro, max(64, int(round(0.65 * n_macro))))

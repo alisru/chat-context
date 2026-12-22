@@ -767,15 +767,21 @@ class IndexProvenanceGuard:
                 recon_texts = reconstruct_chunks(self.con, empty_ids)
 
             fts_deletes: list[tuple[int, str, str]] = []
+            fts_needs_rebuild = False
             id_params: list[tuple[int]] = []
             for cid, chat_id, raw_text in decoded_rows:
                 text = raw_text if raw_text else recon_texts.get(cid, "")
                 affected_chat_ids.add(chat_id)
                 if has_fts and (fts_present is None or cid in fts_present):
-                    fts_deletes.append((cid, text, chat_id))
+                    if not text:
+                        # Span-deduped orphan whose backing messages are gone; external-content
+                        # FTS5 cannot remove postings with empty text, so rebuild once after delete.
+                        fts_needs_rebuild = True
+                    else:
+                        fts_deletes.append((cid, text, chat_id))
                 id_params.append((cid,))
 
-            if fts_deletes:
+            if fts_deletes and not fts_needs_rebuild:
                 self.con.executemany(
                     """
                     INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id)
@@ -801,6 +807,11 @@ class IndexProvenanceGuard:
                     id_params,
                 )
                 removed_chunks = len(id_params)
+
+            if fts_needs_rebuild:
+                from .db import _rebuild_chunks_fts
+                _rebuild_chunks_fts(self.con)
+                removed_fts = len(id_params)
 
             if has_hashes:
                 cur = self.con.execute(

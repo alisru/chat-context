@@ -117,8 +117,15 @@ def split_sentences(text: str) -> list[str]:
     return [normalize_whitespace(p) for p in _SENTENCE_SPLIT_RE.split(text.strip()) if normalize_whitespace(p)]
 
 
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+
+
 def _xml_attr(value: str) -> str:
-    return (value or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    return _XML_CTRL_RE.sub("", value or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _xml_text(value: str) -> str:
+    return _XML_CTRL_RE.sub("", value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _rows_to_dicts(cursor: sqlite3.Cursor, rows: Sequence[Any]) -> list[dict[str, Any]]:
@@ -225,21 +232,21 @@ class ClaudeCodeFormatter(HandoffFormatter):
     def format(self, packet: HandoffPacket) -> str:
         parts = [
             f'<handoff_context chat_id="{_xml_attr(packet.chat_id)}" source="{_xml_attr(packet.source or "unknown")}" title="{_xml_attr(packet.title or packet.chat_id)}">',
-            f"  <original_goal>{packet.original_goal or 'No opening goal captured.'}</original_goal>",
+            f"  <original_goal>{_xml_text(packet.original_goal or 'No opening goal captured.')}</original_goal>",
         ]
         if packet.locked_decisions:
             parts.append("  <locked_decisions>")
-            parts.extend(f"    <decision>{d}</decision>" for d in packet.locked_decisions)
+            parts.extend(f"    <decision>{_xml_text(str(d))}</decision>" for d in packet.locked_decisions)
             parts.append("  </locked_decisions>")
         if packet.linked_canvases:
             parts.append("  <linked_canvases>")
             for cv in packet.linked_canvases:
-                parts.append(f'    <canvas id="{_xml_attr(str(cv.get("id", "")))}" title="{_xml_attr(str(cv.get("title", "")))}">{cv.get("excerpt", "")}</canvas>')
+                parts.append(f'    <canvas id="{_xml_attr(str(cv.get("id", "")))}" title="{_xml_attr(str(cv.get("title", "")))}">{_xml_text(str(cv.get("excerpt", "")))}</canvas>')
             parts.append("  </linked_canvases>")
         if packet.last_turns:
             parts.append("  <recent_turns>")
             for t in packet.last_turns:
-                parts.append(f'    <turn idx="{t.get("idx", "")}" role="{_xml_attr(str(t.get("role", "")))}">{t.get("text", "")}</turn>')
+                parts.append(f'    <turn idx="{_xml_attr(str(t.get("idx", "")))}" role="{_xml_attr(str(t.get("role", "")))}">{_xml_text(str(t.get("text", "")))}</turn>')
             parts.append("  </recent_turns>")
         parts.append("</handoff_context>")
         return "\n".join(parts)

@@ -14,6 +14,7 @@ Lets you:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import platform
@@ -33,6 +34,63 @@ from typing import Any, Callable
 
 DEFAULT_PORT = 8767
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+_APP_HARNESS_RELOAD_LOCK = threading.Lock()
+_APP_HARNESS_LOADED_STAT: tuple[int, int] | None = None
+
+
+def _get_fresh_app_harness(*, force: bool = False):
+    """Return ctx.app_harness, reloading it when ctx/app_harness.py changes on disk or force=True."""
+    global _APP_HARNESS_LOADED_STAT
+    pkg = __package__ or "ctx"
+    mod_name = f"{pkg}.app_harness"
+    with _APP_HARNESS_RELOAD_LOCK:
+        was_loaded = mod_name in sys.modules
+        mod = sys.modules[mod_name] if was_loaded else importlib.import_module(mod_name)
+        mod_file = getattr(mod, "__file__", None)
+        cur_stat: tuple[int, int] | None = None
+        if mod_file:
+            try:
+                st = os.stat(mod_file)
+                cur_stat = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                cur_stat = None
+
+        need_reload = False
+        if force and was_loaded:
+            need_reload = True
+        elif (
+            was_loaded
+            and cur_stat is not None
+            and _APP_HARNESS_LOADED_STAT is not None
+            and cur_stat != _APP_HARNESS_LOADED_STAT
+        ):
+            need_reload = True
+
+        if need_reload:
+            try:
+                mod = importlib.reload(mod)
+                if cur_stat is not None:
+                    _APP_HARNESS_LOADED_STAT = cur_stat
+            except Exception as exc:
+                # Keep previous working module if app_harness.py is transiently invalid mid-edit
+                print(f"[control_panel] app_harness reload failed: {exc}", flush=True)
+        elif cur_stat is not None and _APP_HARNESS_LOADED_STAT is None:
+            _APP_HARNESS_LOADED_STAT = cur_stat
+        return mod
+
+
+def _reload_app_harness_if_loaded() -> bool:
+    """Force-reload ctx.app_harness if it is already cached in this Control Panel process."""
+    pkg = __package__ or "ctx"
+    mod_name = f"{pkg}.app_harness"
+    if mod_name not in sys.modules:
+        return False
+    try:
+        _get_fresh_app_harness(force=True)
+        return True
+    except Exception:
+        return False
 
 def mask_log_secrets(line: str, api_token: str = "", show_api_key: bool = False) -> str:
     """Mask query tokens, Bearer tokens, and exact API_TOKEN matches in Console log lines."""
@@ -664,14 +722,18 @@ def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int
                     buf = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buf, length + 1)
                     wtitle = buf.value.strip().lower()
-                    # Exact match avoids touching normal Brave/Chrome tabs like
-                    # "Chat Context Showcase - Google Gemini - Brave".
-                    if wtitle == needle:
+                    # Match exact Main Workspace title OR Canvas Harness popup suffix
+                    # (never touches normal Brave/Chrome tabs like "Chat Context ... - Brave").
+                    is_match = (
+                        wtitle == needle
+                        or wtitle.endswith("chat context harness")
+                    )
+                    if is_match:
                         cbuf = ctypes.create_unicode_buffer(64)
                         user32.GetClassNameW(hwnd, cbuf, 64)
                         if "chrome_widgetwin" in cbuf.value.lower():
                             if int(hwnd) not in aumid_done:
-                                _set_window_aumid_and_icon_win32(int(hwnd), ico_path)
+                                _set_window_aumid_and_icon_win32(int(hwnd), ico_path, aumid="ChatContext.App")
                                 aumid_done.add(int(hwnd))
                             if h_small:
                                 user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
@@ -875,6 +937,7 @@ class ProcessController:
         except Exception:
             pass
         self.stop_server()
+        _reload_app_harness_if_loaded()
         time.sleep(0.35)
         return self.start_server()
 
@@ -927,6 +990,20 @@ class ProcessController:
         self.stop_ngrok()
         time.sleep(0.4)
         return self.start_ngrok()
+
+    def restart_all(self) -> bool:
+        self._log("Full restart: stopping tunnel and Chat Context server...")
+        self.stop_ngrok()
+        self.stop_server()
+        _reload_app_harness_if_loaded()
+        time.sleep(0.4)
+        ok_srv = self.start_server()
+        if ok_srv:
+            deadline = time.time() + 10.0
+            while time.time() < deadline and not is_port_open(self.port):
+                time.sleep(0.2)
+        ok_ng = self.start_ngrok()
+        return bool(ok_srv and ok_ng)
 
     def shutdown_all(self) -> bool:
         self._log("Shutting down tunnel and Chat Context server/MCP...")
@@ -1013,7 +1090,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     cmd_path = ctrl.root_dir / "data" / "supervisor_cmd.json"
                     cmd_path.parent.mkdir(parents=True, exist_ok=True)
                     cmd_path.write_text(
-                        json.dumps({"action": "show_console", "ts": time.time()}),
+                        json.dumps({"action": "show_console" if show_console else "open_workspace", "ts": time.time()}),
                         encoding="utf-8",
                     )
                     return 0
@@ -1038,6 +1115,19 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         if _ico_path.is_file():
             root.iconbitmap(default=str(_ico_path))
             root.after(50, lambda: _apply_windows_app_icon(title=root.title(), ico_path=_ico_path))
+            if platform.system().lower() == "windows":
+                def _bind_tk_aumid() -> None:
+                    try:
+                        import ctypes
+                        top_hwnd = int(root.wm_frame(), 16) if root.wm_frame() else 0
+                        if not top_hwnd:
+                            top_hwnd = int(ctypes.windll.user32.GetParent(int(root.winfo_id())) or 0)
+                        if not top_hwnd:
+                            top_hwnd = int(root.winfo_id())
+                        _set_window_aumid_and_icon_win32(top_hwnd, _ico_path, aumid="ChatContext.App")
+                    except Exception:
+                        pass
+                root.after(120, _bind_tk_aumid)
     except Exception:
         pass
     root.geometry("980x680")
@@ -1106,6 +1196,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
 
     right2 = tk.Frame(row2, bg=PANEL)
     right2.pack(side="right")
+    make_btn(right2, "Restart Tunnel", lambda: run_bg(ctrl.restart_ngrok), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
+    make_btn(right2, "Full Restart", lambda: run_bg(ctrl.restart_all), bg="#3b0764", fg="#e9d5ff").pack(side="left", padx=3)
     make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
 
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
@@ -1281,6 +1373,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=3)
     make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left", padx=3)
 
+    quit_to_bg_var = tk.BooleanVar(value=True)
+
     tk.Label(row3, text="MCP Dev Safety:", bg=PANEL, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
     for lbl, var in [
         ("Allow MCP File Edits", allow_write_var),
@@ -1299,6 +1393,17 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             activeforeground=CYAN,
             font=("Segoe UI", 8),
         ).pack(side="left", padx=(0, 8))
+    tk.Checkbutton(
+        row3,
+        text="Quit to background",
+        variable=quit_to_bg_var,
+        bg=PANEL,
+        fg=FG,
+        selectcolor=BG,
+        activebackground=PANEL,
+        activeforeground=CYAN,
+        font=("Segoe UI", 8),
+    ).pack(side="left", padx=(0, 8))
 
     def do_git_checkpoint() -> None:
         res = git_checkpoint(ctrl.root_dir, "chore(checkpoint): manual Control Panel snapshot")
@@ -1506,6 +1611,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                         ctrl.restart_ngrok()
                     elif act_name == "stop_ngrok":
                         ctrl.stop_ngrok()
+                    elif act_name == "restart_all":
+                        ctrl.restart_all()
                     elif act_name == "shutdown_all":
                         root.after(0, lambda: shutdown_app(force=True))
                         return
@@ -1542,12 +1649,23 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                                         root.after(0, shutdown_app)
                                 threading.Thread(target=_watch_new, daemon=True).start()
                             else:
-                                root.after(0, _restore_console)
+                                log_q.put("[ui] Opened in shared browser / tab mode (Console stays hidden; click Console in workspace to show).")
                         root.after(250, _launch_new_ui)
+                    elif act_name == "open_workspace":
+                        def _open_ws() -> None:
+                            ui_mode = get_ui_window_mode(ctrl.root_dir)
+                            import tempfile
+                            prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile" if ui_mode == "app_isolated" else None
+                            new_p = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof, mode=ui_mode)
+                            if new_p is not None:
+                                main_app_proc["proc"] = new_p
+                        root.after(0, _open_ws)
                     elif act_name == "show_console":
                         def _show_front() -> None:
                             root.deiconify()
                             root.state("normal")
+                            if platform.system().lower() == "windows":
+                                root.after(80, _bind_tk_aumid)
                             try:
                                 root.attributes("-topmost", True)
                             except Exception:
@@ -1719,22 +1837,26 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     auto_pop = bool(load_self_dev_config(ctrl.root_dir).get("auto_popup_on_edit", False))
                     if auto_pop and cid:
                         focused = False
-                        if cid in open_viewers:
-                            log_q.put(f"[mcp] Viewer already open for {cid} — bringing window to focus.")
-                            try:
-                                from .app_harness import focus_canvas_window_win32
-                                popup_pids = state_cache.get("popup_pids") or {}
-                                known_pid = popup_pids.get(cid)
-                                focused = focus_canvas_window_win32(
-                                    title_hint=title,
-                                    canvas_id=cid,
-                                    pids=[known_pid] if known_pid else None,
-                                    bypass_throttle=True,
-                                )
-                                if not focused:
-                                    log_q.put(f"[popup] No matching window focused for {cid}; falling back to auto-open.")
-                            except Exception as focus_err:
-                                log_q.put(f"[popup] Focus failed for {cid}: {focus_err}")
+                        # Always try focusing an existing Canvas Harness window first —
+                        # do not rely solely on open_viewers heartbeat, which can be stale.
+                        try:
+                            focus_canvas_window_win32 = _get_fresh_app_harness().focus_canvas_window_win32
+                            popup_pids = state_cache.get("popup_pids") or {}
+                            known_pid = popup_pids.get(cid)
+                            ui_mode = get_ui_window_mode(ctrl.root_dir)
+                            use_pids = None if ui_mode == "app_shared" else ([known_pid] if known_pid else None)
+                            focused = focus_canvas_window_win32(
+                                title_hint=title,
+                                canvas_id=cid,
+                                pids=use_pids,
+                                bypass_throttle=True,
+                            )
+                            if focused:
+                                log_q.put(f"[mcp] Focused existing canvas window for {cid}.")
+                            elif cid in open_viewers:
+                                log_q.put(f"[popup] No matching window focused for {cid}; falling back to auto-open.")
+                        except Exception as focus_err:
+                            log_q.put(f"[popup] Focus failed for {cid}: {focus_err}")
                         if not focused:
                             try:
                                 p_pop = open_app_popup(f"{ctrl.base_url}/app/{cid}", title=title)
@@ -1743,6 +1865,18 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                                     spawned_popups.append(p_pop)
                                     state_cache.setdefault("popup_pids", {})[cid] = p_pop.pid
                                 log_q.put(f"[popup] Auto-opened canvas window: {title} ({cid})")
+                                # In Shared Browser mode, Chromium often spawns the new --app window
+                                # behind the active window due to Windows foreground lock; force-focus once.
+                                def _bring_new_popup_front(_t: str = title, _c: str = cid) -> None:
+                                    try:
+                                        focus_canvas_window_win32 = _get_fresh_app_harness().focus_canvas_window_win32
+                                        for _delay in (0.7, 1.0):
+                                            time.sleep(_delay)
+                                            if focus_canvas_window_win32(title_hint=_t, canvas_id=_c, bypass_throttle=True):
+                                                break
+                                    except Exception:
+                                        pass
+                                threading.Thread(target=_bring_new_popup_front, name="cc-focus-popup", daemon=True).start()
                             except Exception as pop_err:
                                 log_q.put(f"[popup] Failed to auto-open {cid}: {pop_err}")
             else:
@@ -1780,6 +1914,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         def _bring() -> None:
             root.deiconify()
             root.state("normal")
+            if platform.system().lower() == "windows":
+                root.after(80, _bind_tk_aumid)
             try:
                 root.attributes("-topmost", True)
             except Exception:
@@ -1794,15 +1930,194 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 pass
         root.after(0, _bring)
 
+    def _open_main_workspace_from_tray() -> None:
+        def _launch() -> None:
+            ui_mode = get_ui_window_mode(ctrl.root_dir)
+            import tempfile
+            prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile" if ui_mode == "app_isolated" else None
+            new_p = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof, mode=ui_mode)
+            if new_p is not None:
+                main_app_proc["proc"] = new_p
+        root.after(0, _launch)
+
+    def _start_win32_tray_fallback() -> Any | None:
+        """Zero-dependency native Windows system tray icon via Shell_NotifyIconW."""
+        if platform.system().lower() != "windows":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+
+            LRESULT = ctypes.c_ssize_t
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = LRESULT
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+
+            class WNDCLASSW(ctypes.Structure):
+                _fields_ = [
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                ]
+
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", ctypes.c_wchar * 128),
+                ]
+
+            WM_TRAY = 0x0414
+            WM_CLOSE = 0x0010
+            WM_DESTROY = 0x0002
+            WM_NULL = 0x0000
+            WM_LBUTTONUP = 0x0202
+            WM_LBUTTONDBLCLK = 0x0203
+            WM_RBUTTONUP = 0x0205
+            NIM_ADD = 0x00000000
+            NIM_DELETE = 0x00000002
+            NIF_MESSAGE = 0x00000001
+            NIF_ICON = 0x00000002
+            NIF_TIP = 0x00000004
+            MF_STRING = 0x00000000
+            MF_SEPARATOR = 0x00000800
+            TPM_LEFTALIGN = 0x0000
+            TPM_BOTTOMALIGN = 0x0020
+            TPM_RETURNCMD = 0x0100
+            TPM_RIGHTBUTTON = 0x0002
+
+            state: dict[str, Any] = {"hwnd": None, "nid": None}
+
+            def _show_menu(hwnd: int) -> None:
+                hmenu = user32.CreatePopupMenu()
+                if not hmenu:
+                    return
+                try:
+                    user32.AppendMenuW(hmenu, MF_STRING, 1001, "Open Main Workspace")
+                    user32.AppendMenuW(hmenu, MF_STRING, 1002, "Open Console")
+                    user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+                    user32.AppendMenuW(hmenu, MF_STRING, 1003, "Quit")
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd)
+                    cmd = user32.TrackPopupMenu(
+                        hmenu,
+                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x, pt.y, 0, hwnd, None,
+                    )
+                    user32.PostMessageW(hwnd, WM_NULL, 0, 0)
+                    if cmd == 1001:
+                        _open_main_workspace_from_tray()
+                    elif cmd == 1002:
+                        _restore_console()
+                    elif cmd == 1003:
+                        root.after(0, lambda: shutdown_app(force=True))
+                finally:
+                    user32.DestroyMenu(hmenu)
+
+            @WNDPROC
+            def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+                if msg == WM_TRAY:
+                    ev = lparam & 0xFFFF
+                    if ev in (WM_LBUTTONDBLCLK, WM_LBUTTONUP):
+                        _open_main_workspace_from_tray()
+                    elif ev == WM_RBUTTONUP:
+                        _show_menu(hwnd)
+                    return 0
+                if msg == WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            class _Win32TrayHandle:
+                def stop(self) -> None:
+                    try:
+                        if state.get("nid") is not None:
+                            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
+                            state["nid"] = None
+                        if state.get("hwnd"):
+                            user32.PostMessageW(state["hwnd"], WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
+
+            def _thread_main() -> None:
+                hinst = kernel32.GetModuleHandleW(None)
+                cls_name = f"ChatContextTray_{os.getpid()}"
+                wc = WNDCLASSW()
+                wc.lpfnWndProc = _wnd_proc
+                wc.hInstance = hinst
+                wc.lpszClassName = cls_name
+                user32.RegisterClassW(ctypes.byref(wc))
+                hwnd = user32.CreateWindowExW(0, cls_name, "Chat Context Tray", 0, 0, 0, 0, 0, None, None, hinst, None)
+                if not hwnd:
+                    return
+                state["hwnd"] = hwnd
+                hicon = None
+                ico_path = ctrl.root_dir / "ui" / "icon.ico"
+                if ico_path.is_file():
+                    hicon = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x0010 | 0x0040)
+                if not hicon:
+                    hicon = user32.LoadIconW(None, 32512)
+                nid = NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+                nid.hWnd = hwnd
+                nid.uID = 1
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+                nid.uCallbackMessage = WM_TRAY
+                nid.hIcon = hicon
+                nid.szTip = f"Chat Context v{app_ver}"[:127]
+                state["nid"] = nid
+                shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+                if state.get("nid") is not None:
+                    shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
+                    state["nid"] = None
+
+            threading.Thread(target=_thread_main, daemon=True, name="chat-context-win32-tray").start()
+            return _Win32TrayHandle()
+        except Exception as exc:
+            log_q.put(f"[tray] Win32 tray fallback failed: {exc}")
+            return None
+
     def _ensure_tray_icon() -> bool:
         if tray_state["icon"] is not None:
             return True
         try:
             import pystray
             from PIL import Image, ImageDraw
-        except ImportError:
-            return False
-        try:
             _icon_png = ctrl.root_dir / "ui" / "icon.png"
             if _icon_png.is_file():
                 img = Image.open(_icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
@@ -1812,8 +2127,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 draw.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(34, 211, 238, 255))
                 draw.rounded_rectangle([18, 18, 46, 46], radius=6, fill=(11, 18, 32, 255))
             menu = pystray.Menu(
-                pystray.MenuItem("Open Console", lambda _icon, _item: _restore_console(), default=True),
-                pystray.MenuItem("Open Main Workspace", lambda _icon, _item: root.after(0, lambda: open_app_popup(f"{ctrl.base_url}/"))),
+                pystray.MenuItem("Open Main Workspace", lambda _icon, _item: _open_main_workspace_from_tray(), default=True),
+                pystray.MenuItem("Open Console", lambda _icon, _item: _restore_console()),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", lambda _icon, _item: root.after(0, lambda: shutdown_app(force=True))),
             )
@@ -1822,6 +2137,10 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             threading.Thread(target=icon.run, daemon=True).start()
             return True
         except Exception:
+            win_tray = _start_win32_tray_fallback()
+            if win_tray is not None:
+                tray_state["icon"] = win_tray
+                return True
             tray_state["icon"] = None
             return False
 
@@ -1854,18 +2173,55 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         except Exception:
             pass
 
-    def on_close() -> None:
-        # If Main Workspace is still open, keep Console alive in the taskbar
+    def _is_main_workspace_window_open() -> bool:
         mp = main_app_proc.get("proc")
         if mp is not None and mp.poll() is None:
-            root.iconify()
+            return True
+        if platform.system().lower() == "windows":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                u = ctypes.windll.user32
+                EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                found = False
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    nonlocal found
+                    if not u.IsWindowVisible(hwnd):
+                        return True
+                    n = u.GetWindowTextLengthW(hwnd)
+                    if n <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    u.GetWindowTextW(hwnd, buf, n + 1)
+                    if buf.value.strip().lower() == "chat context":
+                        cbuf = ctypes.create_unicode_buffer(64)
+                        u.GetClassNameW(hwnd, cbuf, 64)
+                        if "chrome_widgetwin" in cbuf.value.lower():
+                            found = True
+                            return False
+                    return True
+
+                u.EnumWindows(EnumWindowsProc(_cb), 0)
+                return found
+            except Exception:
+                return False
+        return False
+
+    def on_close() -> None:
+        # When "Quit to background" is checked and Main Workspace is still open,
+        # hide Console cleanly instead of killing the server; click Console in the
+        # Main Workspace anytime to restore it. When unchecked, shut everything down.
+        if quit_to_bg_var.get() and _is_main_workspace_window_open():
+            root.withdraw()
             return
-        shutdown_app()
+        shutdown_app(force=not quit_to_bg_var.get())
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
     log_q.put(f"Chat Context Console v{app_ver} ready.")
     log_q.put(f"Main Workspace: {ctrl.base_url}/ — click Console in Main Workspace anytime to focus this log window.")
+    _ensure_tray_icon()
 
     def _boot_main_workspace() -> None:
         try:
@@ -1892,10 +2248,9 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     # In shared-browser / tab mode, the launched process hands off to the browser
                     # and exits immediately — keep Console alive so the server stays running.
                     if proc is None:
-                        log_q.put("[ui] Opened in browser; keeping Console running.")
+                        log_q.put("[ui] Opened in browser (Console stays hidden; click Console in workspace to show).")
                     else:
-                        log_q.put("[ui] Opened in shared browser app window; keeping Console running.")
-                    root.after(0, _restore_console)
+                        log_q.put("[ui] Opened in shared browser app window (Console stays hidden; click Console in workspace to show).")
             else:
                 log_q.put(f"[ui] Server did not open port {port} in time; showing Console.")
                 root.after(0, _restore_console)

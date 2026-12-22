@@ -809,7 +809,11 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
 
 
 def _maybe_decompress(val):
-    if isinstance(val, (bytes, bytearray, memoryview)):
+    if type(val) is bytes:
+        if len(val) >= 4 and val[:4] == TEXT_ZLIB_MAGIC:
+            return decompress_text(val, raw_on_error=True)
+        return val
+    if isinstance(val, (bytearray, memoryview)):
         mv = memoryview(val)
         if len(mv) >= 4 and mv[:4].tobytes() == TEXT_ZLIB_MAGIC:
             return decompress_text(val, raw_on_error=True)
@@ -1077,7 +1081,9 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA temp_store = MEMORY")
         con.execute("PRAGMA cache_size = -16384")
-        con.execute("PRAGMA mmap_size = 0")
+        con.execute("PRAGMA journal_size_limit = 67108864")
+        _mmap_mb = int(os.environ.get("CHAT_CONTEXT_MMAP_MB", "0") or 0)
+        con.execute(f"PRAGMA mmap_size = {max(0, _mmap_mb) * 1024 * 1024}")
         if db_path is None and (not workspace or workspace == "default") and is_separate_canvases_db():
             cv_db = get_canvases_db_path()
             if cv_db.resolve() != target_db.resolve():
@@ -1103,11 +1109,151 @@ def connect_canvases(init: bool = False):
         con.execute("PRAGMA busy_timeout = 30000")
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA cache_size = -16384")
-        con.execute("PRAGMA mmap_size = 0")
+        con.execute("PRAGMA journal_size_limit = 67108864")
+        _mmap_mb = int(os.environ.get("CHAT_CONTEXT_MMAP_MB", "0") or 0)
+        con.execute(f"PRAGMA mmap_size = {max(0, _mmap_mb) * 1024 * 1024}")
         return con
     except Exception:
         con.close()
         raise
+
+
+import threading as _threading
+import time as _time
+
+# Shared in-process write lock so background threads (ingest_antigravity, watchers,
+# API ingest) queue up cleanly instead of colliding on SQLite's busy_timeout.
+CHATS_WRITE_LOCK = _threading.RLock()
+
+
+def run_with_sqlite_retry(fn, *, con=None, lock=None, delays=(0.3, 0.8, 1.5, 3.0)):
+    """Execute a SQLite write callable under a shared lock with backoff retry on lock errors."""
+    eff_lock = CHATS_WRITE_LOCK if lock is None else lock
+    last_err = None
+    for attempt in range(len(delays) + 1):
+        with eff_lock:
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    raise
+                last_err = exc
+                if con is not None and getattr(con, "in_transaction", False):
+                    try:
+                        con.rollback()
+                    except Exception:
+                        pass
+        if attempt < len(delays):
+            _time.sleep(delays[attempt])
+    raise last_err
+
+
+WRITE_MODE_SCOPES = {
+    "memory": "memory_write_mode",
+    "board": "board_write_mode",
+    "file": "file_write_mode",
+    "canvas": "canvas_write_mode",
+}
+
+
+def get_write_mode(scope: str = "memory", root_dir: Path | None = None) -> str:
+    """Return 'auto' or 'review' for scope ('memory', 'board', 'file', 'canvas')."""
+    key = WRITE_MODE_SCOPES.get(str(scope or "memory").strip().lower())
+    if not key:
+        return "auto"
+    base = Path(root_dir) if root_dir is not None else ROOT
+    cfg_path = base / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                raw = str(cfg.get(key) or "").strip().lower()
+                if raw in ("auto", "review"):
+                    return raw
+        except Exception:
+            pass
+    return "auto"
+
+
+def get_all_write_modes(root_dir: Path | None = None) -> dict[str, str]:
+    return {scope: get_write_mode(scope, root_dir=root_dir) for scope in WRITE_MODE_SCOPES}
+
+
+def set_write_mode(scope: str, mode: str, root_dir: Path | None = None) -> str:
+    """Persist write mode ('auto' or 'review') for a given scope into config.json."""
+    key = WRITE_MODE_SCOPES.get(str(scope or "").strip().lower())
+    if not key:
+        raise ValueError(f"Unknown write mode scope: {scope}")
+    norm = str(mode or "").strip().lower()
+    if norm not in ("auto", "review"):
+        norm = "auto"
+    base = Path(root_dir) if root_dir is not None else ROOT
+    cfg_path = base / "config.json"
+    cfg: dict = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+    cfg[key] = norm
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return norm
+
+
+def get_memory_write_mode(root_dir: Path | None = None) -> str:
+    """Return 'auto' or 'review' from config.json (default 'auto')."""
+    return get_write_mode("memory", root_dir=root_dir)
+
+
+def set_memory_write_mode(mode: str, root_dir: Path | None = None) -> str:
+    """Persist memory_write_mode ('auto' or 'review') to config.json."""
+    return set_write_mode("memory", mode, root_dir=root_dir)
+
+
+def ensure_pending_memory_writes_schema(con) -> None:
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS pending_memory_writes (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               title TEXT NOT NULL,
+               content TEXT NOT NULL,
+               tags TEXT DEFAULT '',
+               category TEXT DEFAULT 'general',
+               entity_key TEXT DEFAULT '',
+               workspace TEXT DEFAULT 'default',
+               payload_json TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending',
+               created TEXT NOT NULL,
+               reviewed_at TEXT
+           )"""
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_pmw_status ON pending_memory_writes(status, id DESC)")
+
+
+def stage_pending_memory_write(
+    con,
+    *,
+    title: str,
+    content: str,
+    tags: str = "",
+    category: str = "general",
+    entity_key: str = "",
+    workspace: str = "default",
+    payload: dict | None = None,
+) -> dict:
+    from datetime import datetime, timezone
+    ensure_pending_memory_writes_schema(con)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pj = json.dumps(payload or {"title": title, "content": content, "tags": tags, "category": category, "entity_key": entity_key, "workspace": workspace})
+    cur = con.execute(
+        """INSERT INTO pending_memory_writes(title, content, tags, category, entity_key, workspace, payload_json, status, created)
+           VALUES(?,?,?,?,?,?,?, 'pending', ?)""",
+        (title, content, tags, category, entity_key, workspace, pj, now),
+    )
+    con.commit()
+    return {"id": int(cur.lastrowid), "status": "pending", "created": now}
 
 
 def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict[str, Any]:

@@ -626,9 +626,11 @@ def _run_git(repo_dir: Path, args: list[str], timeout: float = 20.0) -> subproce
 
 
 def _find_enclosing_git_repo(start_dir: Path) -> Path | None:
-    """Walk upward from start_dir and return the nearest directory containing .git."""
+    """Walk upward from start_dir and return the nearest directory containing .git (ignoring drive/filesystem roots)."""
     start = Path(start_dir).resolve()
     for parent in (start, *start.parents):
+        if parent == parent.parent:
+            continue
         if (parent / ".git").exists():
             return parent
     return None
@@ -696,8 +698,9 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
     ts = ts_utc.strftime("%Y-%m-%d %H:%M:%SZ")
     msg = (message or "").strip() or f"chore(checkpoint): pre-MCP snapshot {ts}"
 
-    head = _run_git(repo, ["rev-parse", "--short", "HEAD"])
-    head_hash = head.stdout.strip() if head.returncode == 0 else ""
+    head_full = _run_git(repo, ["rev-parse", "--verify", "HEAD"])
+    head_oid = head_full.stdout.strip() if head_full.returncode == 0 else ""
+    head_hash = head_oid[:7]
 
     if not st.stdout.strip():
         return {
@@ -710,20 +713,34 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
         }
 
     # Build a temporary index snapshot so HEAD and the active branch index stay untouched.
+    # Seeding from .git/index preserves Git's stat cache so `git add -A` only re-hashes dirty files.
     tmp_index = Path(tempfile.gettempdir()) / f"ctx_ckpt_idx_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     env = dict(os.environ)
     env["GIT_INDEX_FILE"] = str(tmp_index)
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
-        head_full = _run_git(repo, ["rev-parse", "--verify", "HEAD"])
-        if head_full.returncode == 0 and head_full.stdout.strip():
+        real_index = repo / ".git" / "index"
+        has_unmerged = any(
+            ln[:2] in ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
+            for ln in st.stdout.splitlines()
+            if len(ln) >= 2
+        )
+        seeded_from_real = False
+        if real_index.is_file() and not has_unmerged:
+            try:
+                shutil.copy2(real_index, tmp_index)
+                seeded_from_real = True
+            except OSError:
+                seeded_from_real = False
+        if not seeded_from_real and head_oid:
             subprocess.run(
-                ["git", "read-tree", head_full.stdout.strip()],
+                ["git", "read-tree", head_oid],
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=20.0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                creationflags=win_flags,
             )
         add_r = subprocess.run(
             ["git", "add", "-A"],
@@ -732,8 +749,33 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
             capture_output=True,
             text=True,
             timeout=30.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            creationflags=win_flags,
         )
+        if add_r.returncode != 0 and seeded_from_real:
+            # Fallback to a clean read-tree index if the copied index could not be updated.
+            try:
+                tmp_index.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if head_oid:
+                subprocess.run(
+                    ["git", "read-tree", head_oid],
+                    cwd=str(repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                    creationflags=win_flags,
+                )
+            add_r = subprocess.run(
+                ["git", "add", "-A"],
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                creationflags=win_flags,
+            )
         if add_r.returncode != 0:
             return {"ok": False, "error": (add_r.stderr or add_r.stdout or "git add failed").strip()}
 
@@ -744,15 +786,15 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
             capture_output=True,
             text=True,
             timeout=20.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            creationflags=win_flags,
         )
         if tree_r.returncode != 0 or not tree_r.stdout.strip():
             return {"ok": False, "error": (tree_r.stderr or tree_r.stdout or "git write-tree failed").strip()}
         tree_oid = tree_r.stdout.strip()
 
         commit_args = ["git", "commit-tree", tree_oid, "-m", msg]
-        if head_full.returncode == 0 and head_full.stdout.strip():
-            commit_args.extend(["-p", head_full.stdout.strip()])
+        if head_oid:
+            commit_args.extend(["-p", head_oid])
         ct_r = subprocess.run(
             commit_args,
             cwd=str(repo),
@@ -760,7 +802,7 @@ def git_checkpoint(repo_dir: Path | None = None, message: str = "") -> dict[str,
             capture_output=True,
             text=True,
             timeout=20.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            creationflags=win_flags,
         )
         if ct_r.returncode != 0 or not ct_r.stdout.strip():
             return {"ok": False, "error": (ct_r.stderr or ct_r.stdout or "git commit-tree failed").strip()}
@@ -1256,7 +1298,7 @@ def patch_local_file(
         _atomic_write_text(target, updated)
         syntax_ok, syntax_err = _validate_syntax(target)
         if not syntax_ok:
-            target.write_text(original, encoding="utf-8")
+            _atomic_write_text(target, original)
             return {
                 "ok": False,
                 "rolled_back": True,
@@ -1294,6 +1336,7 @@ def patch_local_files_batch(
     *,
     reason: str = "",
     agent_id: str = "",
+    stage: bool = False,
     root_dir: Path | None = None,
 ) -> dict[str, Any]:
     """All-or-nothing multi-file atomic batch edit with deadlock-free sorted per-file locking.
@@ -1314,9 +1357,39 @@ def patch_local_files_batch(
     if not isinstance(patches, list) or not patches:
         return {"ok": False, "error": "patches must be a non-empty list of objects"}
 
+    # stage=true (batch-wide or on any item) parks every patch; nothing is written to disk.
+    if stage or any(isinstance(it, dict) and it.get("stage") for it in patches):
+        queued: list[dict[str, Any]] = []
+        for p_idx, item in enumerate(patches):
+            if isinstance(item, dict):
+                res = patch_local_file(
+                    path=str(item.get("path") or ""),
+                    old_text=str(item.get("old_text") or ""),
+                    new_text=str(item.get("new_text") or ""),
+                    start_line=int(item.get("start_line") or 0),
+                    end_line=int(item.get("end_line") or 0),
+                    expected_sha256=str(item.get("expected_sha256") or ""),
+                    create_if_missing=bool(item.get("create_if_missing", False)),
+                    edits=item.get("edits"),
+                    reason=reason,
+                    agent_id=str(item.get("agent_id") or "") or agent_id,
+                    stage=True,
+                    root_dir=repo,
+                )
+            else:
+                res = {"ok": False, "error": "must be an object"}
+            if res.get("status") != "staged":
+                # All-or-nothing: remove what this batch already queued.
+                for q in queued:
+                    drop_staged_edit(q["staged_id"], root_dir=repo)
+                return {"ok": False, "error": f"patches[{p_idx}]: {res.get('error') or 'could not stage'}"}
+            queued.append({"staged_id": res["staged_id"], "path": res["path"]})
+        return {"ok": True, "status": "staged", "count": len(queued), "staged": queued}
+
     batch_caller_id = _sanitize_agent_id(agent_id)
     resolved_items: list[tuple[int, dict[str, Any], Path, Path]] = []
     seen_targets: set[str] = set()
+    grouped: dict[str, list[tuple[int, dict[str, Any], Path, Path]]] = {}
     for p_idx, item in enumerate(patches):
         if not isinstance(item, dict):
             return {"ok": False, "error": f"patches[{p_idx}] must be an object"}
@@ -1325,10 +1398,43 @@ def patch_local_files_batch(
         if err or target is None or matched_root is None:
             return {"ok": False, "error": f"patches[{p_idx}] ({raw_path}): {err or 'Path rejected'}", "failed_path": raw_path}
         norm_t = _norm_lock_key(target)
-        if norm_t in seen_targets:
-            return {"ok": False, "error": f"Duplicate target path in batch: {target}", "failed_path": str(target)}
+        grouped.setdefault(norm_t, []).append((p_idx, item, target, matched_root))
         seen_targets.add(norm_t)
-        resolved_items.append((p_idx, item, target, matched_root))
+    for norm_t, group in grouped.items():
+        if len(group) == 1:
+            p_idx, item, target, matched_root = group[0]
+            resolved_items.append((p_idx, item, target, matched_root))
+            continue
+        # Multiple hunks for the same file: merge into one multi-hunk (edits) item
+        first_idx, first_item, target, matched_root = group[0]
+        edits: list[dict[str, Any]] = []
+        sha_values: set[str] = set()
+        for p_idx, item, _t, _r in group:
+            if (
+                item.get("edits") is not None
+                or int(item.get("start_line") or 0) > 0
+                or int(item.get("end_line") or 0) > 0
+                or bool(item.get("create_if_missing"))
+            ):
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): multiple hunks for one file must be old_text/new_text pairs; combine them into one patches item with edits=[...]", "failed_path": str(target)}
+            old_text = str(item.get("old_text") or "")
+            if not old_text:
+                return {"ok": False, "error": f"patches[{p_idx}] ({target}): same-file hunk is missing old_text", "failed_path": str(target)}
+            edits.append({"old_text": old_text, "new_text": str(item.get("new_text") or "")})
+            sha = str(item.get("expected_sha256") or "").strip()
+            if sha:
+                sha_values.add(sha)
+        if len(sha_values) > 1:
+            return {"ok": False, "error": f"patches for {target}: conflicting expected_sha256 values across same-file hunks", "failed_path": str(target)}
+        merged = dict(first_item)
+        merged.pop("old_text", None)
+        merged.pop("new_text", None)
+        merged["edits"] = edits
+        if sha_values:
+            merged["expected_sha256"] = next(iter(sha_values))
+        else:
+            merged.pop("expected_sha256", None)
+        resolved_items.append((first_idx, merged, target, matched_root))
 
     staged: list[dict[str, Any]] = []
     with contextlib.ExitStack() as lock_stack:
@@ -1540,10 +1646,28 @@ def write_server_state(
     return payload
 
 
+def _resolve_server_state_path(root_dir: Path | None = None) -> Path:
+    """Resolve server_state.json path, honoring CHAT_CONTEXT_SERVER_STATE_PATH override."""
+    override = str(os.environ.get("CHAT_CONTEXT_SERVER_STATE_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    repo = Path(root_dir or ROOT_DIR).resolve()
+    return repo / "data" / "server_state.json"
+
+
+def _waiting_room_bypassed_for_tests() -> bool:
+    """Return True when running inside a unittest subprocess unless explicitly disabled."""
+    raw = str(os.environ.get("CHAT_CONTEXT_SKIP_WAITING_ROOM") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(os.environ.get("CHAT_CONTEXT_UNITTEST") == "1")
+
+
 def read_server_state(root_dir: Path | None = None) -> dict[str, Any]:
     """Read data/server_state.json and report waiting-room guidance ('running', 'restarting', 'stopped')."""
-    repo = Path(root_dir or ROOT_DIR).resolve()
-    state_path = repo / "data" / "server_state.json"
+    state_path = _resolve_server_state_path(root_dir)
     if not state_path.is_file():
         return {
             "ok": True,
@@ -1597,6 +1721,15 @@ def wait_for_server_ready(
     import urllib.request
 
     repo = Path(root_dir or ROOT_DIR).resolve()
+    if _waiting_room_bypassed_for_tests():
+        return {
+            "ok": True,
+            "state": "test_isolated",
+            "wait": False,
+            "retry": True,
+            "waited_s": 0.0,
+            "message": "Bypassed waiting room for isolated unit test run",
+        }
     snap = read_server_state(repo)
     st = str(snap.get("state") or "unknown").strip().lower()
     target_port = int(port or snap.get("port") or os.environ.get("CHAT_CONTEXT_PORT") or 8767)
@@ -1681,7 +1814,7 @@ def run_local_tests(
     *,
     pattern: str = "test_*.py",
     root_dir: Path | None = None,
-    timeout: float = 60.0,
+    timeout: float = 45.0,
 ) -> dict[str, Any]:
     repo = Path(root_dir or ROOT_DIR).resolve()
     cfg = load_self_dev_config(repo)
@@ -1704,11 +1837,14 @@ def run_local_tests(
         cand = py[:-11] + "python.exe"
         if os.path.isfile(cand):
             py = cand
+    env = dict(os.environ)
+    env["CHAT_CONTEXT_UNITTEST"] = "1"
     kwargs: dict[str, Any] = {
         "cwd": str(repo),
         "capture_output": True,
         "text": True,
         "timeout": timeout,
+        "env": env,
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1724,7 +1860,28 @@ def run_local_tests(
             "raise SystemExit(0 if res.wasSuccessful() else 1)"
         )
         cmd = [py, "-c", runner_code, *patterns]
-    res = subprocess.run(cmd, **kwargs)
+    try:
+        res = subprocess.run(cmd, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        def _as_text(val: Any) -> str:
+            if isinstance(val, bytes):
+                return val.decode("utf-8", errors="replace")
+            return str(val or "")
+
+        partial = (_as_text(exc.stdout) + "\n" + _as_text(exc.stderr)).strip()
+        return {
+            "ok": False,
+            "timed_out": True,
+            "timeout_s": timeout,
+            "returncode": -1,
+            "patterns": patterns,
+            "elapsed_s": round(time.time() - t0, 2),
+            "error": (
+                f"Test run exceeded {timeout:.1f}s timeout. "
+                "Pass targeted comma-separated test files (e.g. pattern='test_a.py,test_b.py') for faster runs."
+            ),
+            "output": partial[-4000:],
+        }
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
     return {
         "ok": res.returncode == 0,
@@ -1876,7 +2033,15 @@ _ZIP_EXCLUDE_REL_PATHS = {
     "ui/timeline.html",
     "mcp_skill_pack/skills/chat-context-vft-research/SKILL.md",
 }
-_ZIP_EXCLUDE_EXTS = {".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".log", ".zip"}
+_ZIP_EXCLUDE_EXTS = {".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".log", ".zip", ".bak"}
+_ZIP_EXCLUDE_FILENAMES = {
+    ".env",
+    "config.json",
+    "api_token.txt",
+    "rclone.conf",
+    "sessions.json",
+    "share_keys.json",
+}
 
 
 def package_version_zip(
@@ -1911,6 +2076,9 @@ def package_version_zip(
         for dirpath, dirnames, filenames in os.walk(repo):
             dirnames[:] = sorted(d for d in dirnames if d not in _ZIP_EXCLUDE_DIRS)
             for fn in sorted(filenames):
+                fn_low = fn.lower()
+                if fn_low in _ZIP_EXCLUDE_FILENAMES or fn_low.startswith(".env."):
+                    continue
                 fp = Path(dirpath) / fn
                 if fp.suffix.lower() in _ZIP_EXCLUDE_EXTS:
                     continue

@@ -40,12 +40,22 @@ def _plugin_dirs() -> list[Path]:
     for base in (DATA_ROOT / "dev_archive" / "plugins", ROOT / "plugins"):
         if not base.is_dir():
             continue
+        base_res = base.resolve()
         for child in sorted(base.iterdir()):
-            if child.is_dir() and (child / "plugin.py").is_file():
-                key = child.name.lower()
-                if key not in seen:
-                    seen.add(key)
-                    dirs.append(child)
+            if child.is_symlink() or not child.is_dir():
+                continue
+            pfile = child / "plugin.py"
+            if pfile.is_symlink() or not pfile.is_file():
+                continue
+            try:
+                if not child.resolve().is_relative_to(base_res) or not pfile.resolve().is_relative_to(base_res):
+                    continue
+            except OSError:
+                continue
+            key = child.name.lower()
+            if key not in seen:
+                seen.add(key)
+                dirs.append(child)
     return dirs
 
 

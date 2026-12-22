@@ -3,8 +3,6 @@
 <head>
 <meta charset="utf-8">
 <title>Chat Context</title>
-<link rel="icon" type="image/svg+xml" href="/icon.svg">
-<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <style>
   :root { --bg:#0b0f17; --panel:#101624; --line:#243047; --text:#e5edf7; --dim:#8b9bb4; --acc:#38bdf8; }
@@ -281,6 +279,10 @@
     <button type="button" class="rail-btn" data-nav="scribe" title="Auto-Scribe Web &amp; Forum Drafts">
       <span class="rail-ico">✍️</span><span>Scribe</span>
     </button>
+    <button type="button" class="rail-btn" data-nav="reviews" title="Pending AI Memory Writes &amp; Staged File Edits" style="position:relative;">
+      <span class="rail-ico">🛡️</span><span>Reviews</span>
+      <span id="rail-reviews-badge" style="display:none;position:absolute;top:4px;right:10px;background:#f59e0b;color:#0b1120;font-size:10px;font-weight:700;padding:0 5px;border-radius:999px;line-height:15px;">0</span>
+    </button>
     <div class="rail-sep"></div>
     <button type="button" class="rail-btn" data-nav="system" title="Server, Media Storage, Setup, Skills &amp; Exports">
       <span class="rail-ico">⚙️</span><span>System</span>
@@ -504,7 +506,66 @@
       </div>
     </div>
 
-    <!-- 6. SYSTEM & MEDIA (Overview + Media Manager + Setup + Skills + Exports/Prompts) -->
+    <!-- 6. REVIEWS (Pending AI Memory Writes & Staged File Edits) -->
+    <div class="shell-view" id="view-reviews">
+      <div class="sv-bar" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong>🛡️ Pending Changes &amp; Reviews</strong>
+          <label style="color:#94a3b8;font-size:11.5px;">Memory:
+            <select class="rev-mode-sel" data-scope="memory" id="rev-mem-write-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:2px 6px;border-radius:5px;margin-left:3px;">
+              <option value="auto">Auto</option>
+              <option value="review">Review</option>
+            </select>
+          </label>
+          <label style="color:#94a3b8;font-size:11.5px;">Project Board:
+            <select class="rev-mode-sel" data-scope="board" id="rev-board-write-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:2px 6px;border-radius:5px;margin-left:3px;">
+              <option value="auto">Auto</option>
+              <option value="review">Review</option>
+            </select>
+          </label>
+          <label style="color:#94a3b8;font-size:11.5px;">File Edits:
+            <select class="rev-mode-sel" data-scope="file" id="rev-file-write-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:2px 6px;border-radius:5px;margin-left:3px;">
+              <option value="auto">Auto</option>
+              <option value="review">Review</option>
+            </select>
+          </label>
+          <label style="color:#94a3b8;font-size:11.5px;">Canvas Edits:
+            <select class="rev-mode-sel" data-scope="canvas" id="rev-canvas-write-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:2px 6px;border-radius:5px;margin-left:3px;">
+              <option value="auto">Auto</option>
+              <option value="review">Review</option>
+            </select>
+          </label>
+          <span id="rev-mode-status" class="dim" style="font-size:11px;"></span>
+        </div>
+        <button type="button" class="rt-btn blue" id="rev-refresh-btn">↻ Refresh</button>
+      </div>
+      <div style="flex:1;overflow-y:auto;padding:16px 20px;display:flex;flex-direction:column;gap:18px;">
+        <div class="sv-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div class="sv-card-title">🧠 Pending AI Memory Writes</div>
+              <div class="sv-card-desc">When <strong>Request Review</strong> is enabled, AI memory notes wait here with full diff preview until you approve or reject them.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="rt-btn blue" id="rev-approve-all-btn">✓ Approve All</button>
+              <button type="button" class="rt-btn" id="rev-reject-all-btn" style="border-color:#7f1d1d;color:#fca5a5;">✕ Reject All</button>
+            </div>
+          </div>
+          <div id="rev-pending-writes" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <span class="dim" style="font-size:12px;">Loading pending memory writes...</span>
+          </div>
+        </div>
+        <div class="sv-card">
+          <div class="sv-card-title">📝 Staged Local File Edits</div>
+          <div class="sv-card-desc">Conflicted or queued edits from <code>local_dev</code> waiting to be applied or dropped by <code>staged_id</code>.</div>
+          <div id="rev-staged-edits" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <span class="dim" style="font-size:12px;">Loading staged file edits...</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 7. SYSTEM & MEDIA (Overview + Media Manager + Setup + Skills + Exports/Prompts) -->
     <div class="shell-view" id="view-system">
       <div class="sv-bar">
         <strong>⚙️ System, Media &amp; Setup</strong>
@@ -567,6 +628,18 @@
             </div>
             <div id="sys-optional-deps" style="display:flex;flex-direction:column;gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;">
               <span class="dim">Checking optional components...</span>
+            </div>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px;font-size:12px;">
+              <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
+                <label style="color:#94a3b8;">AI Memory Writes:
+                  <select id="sys-mem-write-mode" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:4px 8px;border-radius:5px;">
+                    <option value="auto">Auto (commit immediately)</option>
+                    <option value="review">Request Review (stage in queue)</option>
+                  </select>
+                </label>
+                <span id="sys-mem-write-status" class="dim" style="font-size:11px;"></span>
+              </div>
+              <div id="sys-pending-writes" style="display:flex;flex-direction:column;gap:6px;"></div>
             </div>
           </div>
           <div class="sv-card" style="grid-column:1 / -1;min-width:260px;">
@@ -851,6 +924,25 @@ function chatRow(c) {
     row.append(cvBadge);
   }
   row.append(el('small', null, (c.updated || '').slice(5, 10)));
+  const del = el('button', null, '\u{1F5D1}');
+  del.title = 'Delete chat';
+  del.style.cssText = 'margin-left:4px;padding:0 4px;border:none;background:transparent;cursor:pointer;font-size:11px;opacity:0.6';
+  del.onmouseenter = () => { del.style.opacity = '1'; };
+  del.onmouseleave = () => { del.style.opacity = '0.6'; };
+  del.onclick = async e => {
+    e.stopPropagation();
+    if (!confirm('Delete chat "' + (c.title || c.id) + '"? This cannot be undone.')) return;
+    try {
+      await api('/api/chat/' + encodeURIComponent(c.id), { method: 'DELETE' });
+      picked.delete(c.id);
+      if (current === c.id) current = '';
+      load();
+    } catch (err) {
+      const st = $('#status');
+      if (st) st.textContent = 'delete failed: ' + (err?.message || err);
+    }
+  };
+  row.append(del);
   row.onclick = () => openChat(c.id);
   return row;
 }
@@ -1528,7 +1620,10 @@ async function renderChat(c, signal) {
 
   actions.append(copyFullBtn, copyPtrBtn, packFileBtn, detailsBtn, expGroup);
   const msgsList = Array.isArray(c.messages) ? c.messages : [];
-  const meta = el('p', 'dim', `${(c.source || 'chat').toUpperCase()} · ${(c.started || '').slice(0, 10)} · ${msgsList.length} messages`);
+  const totalChars = msgsList.reduce((acc, m) => acc + String(m.text || m.content || '').length, 0);
+  const estTok = Math.max(0, Math.round(totalChars / 3.8));
+  const tokStr = estTok >= 1000 ? `~${(estTok / 1000).toFixed(1)}k tok` : `~${estTok} tok`;
+  const meta = el('p', 'dim', `${(c.source || 'chat').toUpperCase()} · ${(c.started || '').slice(0, 10)} · ${msgsList.length} messages · ${tokStr}`);
 
   const detailsPanel = el('div', 'details-panel');
   detailsPanel.style.display = 'none';
@@ -5416,7 +5511,7 @@ if (_skillsBtn) {
   .pm-banner.guardrails { background: rgba(239,68,68,0.08); color: #fecaca; display: block; }
   .pm-banner.conflict { background: rgba(245,158,11,0.14); color: #fde68a; display: block; }
   .pm-columns {
-    flex: 1; display: flex; gap: 10px; padding: 12px; overflow-x: auto; align-items: stretch;
+    flex: 1; display: flex; gap: 10px; padding: 12px; overflow-x: auto; align-items: flex-start;
   }
   .pm-col {
     flex: 1 1 0; min-width: 185px; max-height: 100%; display: flex; flex-direction: column;
@@ -5651,9 +5746,12 @@ if (_skillsBtn) {
         const scopeTag = g.sub_project ? `[${escPm(g.sub_project)}]` : '[Project-Wide]';
         return `<span class="pm-pill pm-p0" style="margin-left:6px;">#${g.id} ${escPm(g.gluon_vertex)} ${scopeTag}: ${escPm(g.title)}</span>`;
       }).join('');
-    } else if (!pmState.includeDone && activeCount === 0 && scopeProjTotal > 0) {
+    } else if (!pmState.includeDone && scopeProjTotal > activeCount) {
+      const hiddenCnt = scopeProjTotal - activeCount;
       pmGuardBanner.className = 'pm-banner conflict';
-      pmGuardBanner.innerHTML = `All <strong>${scopeProjTotal}</strong> task(s) in <strong>${escPm(label)}</strong> are hidden (Done / Cancelled). <button id="pm-inline-show-done" class="pm-btn active" style="margin-left:8px;padding:2px 8px;font-size:11px;">✓ Show Done</button>`;
+      pmGuardBanner.innerHTML = activeCount === 0
+        ? `All <strong>${scopeProjTotal}</strong> task(s) in <strong>${escPm(label)}</strong> are hidden (Done / Cancelled). <button id="pm-inline-show-done" class="pm-btn active" style="margin-left:8px;padding:2px 8px;font-size:11px;">✓ Show Done</button>`
+        : `Showing <strong>${activeCount}</strong> active · <strong>${hiddenCnt}</strong> hidden (Done / Cancelled) in <strong>${escPm(label)}</strong>. <button id="pm-inline-show-done" class="pm-btn" style="margin-left:8px;padding:2px 8px;font-size:11px;">✓ Show Done</button>`;
       document.getElementById('pm-inline-show-done')?.addEventListener('click', () => {
         pmState.includeDone = true;
         document.getElementById('pm-btn-done')?.classList.add('active');
@@ -6262,9 +6360,233 @@ if (_skillsBtn) {
     projects: document.getElementById('view-projects'),
     analytics: document.getElementById('view-analytics'),
     scribe: document.getElementById('view-scribe'),
+    reviews: document.getElementById('view-reviews'),
     system: document.getElementById('view-system'),
   };
   let activeNav = 'chats';
+
+  async function refreshReviewsTab() {
+    const modeSel = document.getElementById('rev-mem-write-mode');
+    const memBox = document.getElementById('rev-pending-writes');
+    const stagedBox = document.getElementById('rev-staged-edits');
+    const badge = document.getElementById('rail-reviews-badge');
+    let totalPending = 0;
+
+    try {
+      const m = await api('/api/reviews/modes').then(r => r.json());
+      const modes = (m && m.modes) || {};
+      document.querySelectorAll('.rev-mode-sel').forEach(sel => {
+        const sc = sel.getAttribute('data-scope');
+        if (sc && modes[sc]) sel.value = modes[sc];
+      });
+    } catch (_) {}
+
+    if (memBox) {
+      try {
+        const d = await api('/api/memory/pending').then(r => r.json());
+        const items = (d && d.items) || [];
+        totalPending += items.length;
+        memBox.replaceChildren();
+        if (!items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'dim';
+          empty.style.fontSize = '12px';
+          empty.textContent = 'No pending AI memory writes awaiting review.';
+          memBox.appendChild(empty);
+        } else {
+          items.forEach(it => {
+            const card = document.createElement('div');
+            card.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;';
+            const txt = document.createElement('div');
+            txt.style.cssText = 'flex:1;min-width:220px;';
+            const title = document.createElement('div');
+            title.style.cssText = 'font-weight:600;font-size:13px;';
+            title.textContent = `#${it.id} ${it.title} (${it.category || 'general'})`;
+            const meta = document.createElement('div');
+            meta.className = 'dim';
+            meta.style.cssText = 'font-size:11px;margin-top:2px;';
+            const kindTag = it.is_update ? `UPDATE #${it.existing_id}` : 'NEW NOTE';
+            meta.textContent = `${kindTag} · +${it.added_lines || 0}/-${it.removed_lines || 0} · ${it.workspace || 'default'}${it.tags ? ' · ' + it.tags : ''} · ${it.created || ''}`;
+            const diffPre = document.createElement('pre');
+            diffPre.style.cssText = 'margin:8px 0 0;padding:8px 10px;background:#090e1a;border:1px solid #1e293b;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.45;overflow:auto;max-height:220px;white-space:pre-wrap;';
+            const diffTxt = String(it.unified_diff || '');
+            if (diffTxt) {
+              diffTxt.split('\n').forEach(ln => {
+                const sp = document.createElement('span');
+                sp.style.display = 'block';
+                if (ln.startsWith('@@')) { sp.style.color = '#7dd3fc'; sp.style.background = 'rgba(56,189,248,0.10)'; }
+                else if (ln.startsWith('+') && !ln.startsWith('+++')) { sp.style.color = '#86efac'; sp.style.background = 'rgba(34,197,94,0.12)'; }
+                else if (ln.startsWith('-') && !ln.startsWith('---')) { sp.style.color = '#fca5a5'; sp.style.background = 'rgba(239,68,68,0.14)'; }
+                else { sp.style.color = '#94a3b8'; }
+                sp.textContent = ln;
+                diffPre.appendChild(sp);
+              });
+            } else {
+              diffPre.textContent = it.content || '';
+            }
+            txt.append(title, meta, diffPre);
+
+            const btns = document.createElement('div');
+            btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0;';
+            const okBtn = document.createElement('button');
+            okBtn.type = 'button';
+            okBtn.className = 'rt-btn blue';
+            okBtn.textContent = '✓ Approve';
+            okBtn.onclick = async () => {
+              okBtn.disabled = true;
+              try {
+                const r = await api(`/api/memory/pending/${it.id}/approve`, { method: 'POST' });
+                const j = await r.json();
+                if (!r.ok || !j.ok) {
+                  meta.textContent += ` · ERROR: ${(j && (j.error || j.detail)) || r.status}`;
+                  okBtn.disabled = false;
+                  return;
+                }
+              } catch (err) {
+                meta.textContent += ` · ERROR: ${err?.message || err}`;
+                okBtn.disabled = false;
+                return;
+              }
+              refreshReviewsTab();
+              if (typeof refreshSysMemoryReview === 'function') refreshSysMemoryReview();
+            };
+            const noBtn = document.createElement('button');
+            noBtn.type = 'button';
+            noBtn.className = 'rt-btn';
+            noBtn.style.cssText = 'border-color:#7f1d1d;color:#fca5a5;';
+            noBtn.textContent = '✕ Reject';
+            noBtn.onclick = async () => {
+              noBtn.disabled = true;
+              await api(`/api/memory/pending/${it.id}/reject`, { method: 'POST' });
+              refreshReviewsTab();
+              if (typeof refreshSysMemoryReview === 'function') refreshSysMemoryReview();
+            };
+            btns.append(okBtn, noBtn);
+            card.append(txt, btns);
+            memBox.appendChild(card);
+          });
+        }
+      } catch (_) {
+        memBox.textContent = 'Failed to load pending memory writes.';
+      }
+    }
+
+    if (stagedBox) {
+      try {
+        const d = await api('/api/staged-edits').then(r => r.json());
+        const items = (d && d.staged) || [];
+        totalPending += items.length;
+        stagedBox.replaceChildren();
+        if (!items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'dim';
+          empty.style.fontSize = '12px';
+          empty.textContent = 'No staged local file edits.';
+          stagedBox.appendChild(empty);
+        } else {
+          items.forEach(it => {
+            const card = document.createElement('div');
+            card.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;';
+            const txt = document.createElement('div');
+            txt.style.cssText = 'flex:1;min-width:220px;';
+            const title = document.createElement('div');
+            title.style.cssText = 'font-weight:600;font-size:13px;';
+            title.textContent = `[${it.status || 'pending'}] ${it.path || ''}`;
+            const meta = document.createElement('div');
+            meta.className = 'dim';
+            meta.style.cssText = 'font-size:11px;margin-top:2px;';
+            meta.textContent = `staged_id: ${it.id || ''} · agent: ${it.agent_id || 'unknown'}${it.reason ? ' · ' + it.reason : ''}`;
+            txt.append(title, meta);
+
+            const btns = document.createElement('div');
+            btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0;';
+            const apBtn = document.createElement('button');
+            apBtn.type = 'button';
+            apBtn.className = 'rt-btn blue';
+            apBtn.textContent = '▶ Apply';
+            apBtn.onclick = async () => {
+              apBtn.disabled = true;
+              const res = await api(`/api/staged-edits/${encodeURIComponent(it.id)}/apply`, { method: 'POST' }).then(r => r.json());
+              if (res && !res.ok && res.error) meta.textContent += ` · ERROR: ${res.error}`;
+              refreshReviewsTab();
+            };
+            const drBtn = document.createElement('button');
+            drBtn.type = 'button';
+            drBtn.className = 'rt-btn';
+            drBtn.style.cssText = 'border-color:#7f1d1d;color:#fca5a5;';
+            drBtn.textContent = '✕ Drop';
+            drBtn.onclick = async () => {
+              drBtn.disabled = true;
+              await api(`/api/staged-edits/${encodeURIComponent(it.id)}/drop`, { method: 'POST' });
+              refreshReviewsTab();
+            };
+            btns.append(apBtn, drBtn);
+            card.append(txt, btns);
+            stagedBox.appendChild(card);
+          });
+        }
+      } catch (_) {
+        stagedBox.textContent = 'Failed to load staged file edits.';
+      }
+    }
+
+    if (badge) {
+      badge.textContent = String(totalPending);
+      badge.style.display = totalPending > 0 ? 'inline-block' : 'none';
+    }
+  }
+  document.getElementById('rev-refresh-btn')?.addEventListener('click', refreshReviewsTab);
+  document.getElementById('rev-approve-all-btn')?.addEventListener('click', async () => {
+    const b = document.getElementById('rev-approve-all-btn');
+    const st = document.getElementById('rev-mode-status');
+    if (b) b.disabled = true;
+    try {
+      const d = await api('/api/memory/pending/approve-all', { method: 'POST' }).then(r => r.json());
+      if (st) st.textContent = `Approved ${d.approved || 0}` + ((d.errors && d.errors.length) ? ` (${d.errors.length} failed)` : '');
+      refreshReviewsTab();
+      if (typeof refreshSysMemoryReview === 'function') refreshSysMemoryReview();
+    } catch (_) {
+      if (st) st.textContent = 'Approve All failed.';
+    } finally {
+      if (b) b.disabled = false;
+    }
+  });
+  document.getElementById('rev-reject-all-btn')?.addEventListener('click', async () => {
+    const b = document.getElementById('rev-reject-all-btn');
+    const st = document.getElementById('rev-mode-status');
+    if (b) b.disabled = true;
+    try {
+      const d = await api('/api/memory/pending/reject-all', { method: 'POST' }).then(r => r.json());
+      if (st) st.textContent = `Rejected ${d.rejected || 0}`;
+      refreshReviewsTab();
+      if (typeof refreshSysMemoryReview === 'function') refreshSysMemoryReview();
+    } catch (_) {
+      if (st) st.textContent = 'Reject All failed.';
+    } finally {
+      if (b) b.disabled = false;
+    }
+  });
+  document.querySelectorAll('.rev-mode-sel').forEach(sel => {
+    sel.addEventListener('change', async (e) => {
+      const scope = sel.getAttribute('data-scope');
+      const st = document.getElementById('rev-mode-status');
+      try {
+        const d = await api('/api/reviews/modes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope, mode: e.target.value }),
+        }).then(r => r.json());
+        if (st && d.ok) {
+          st.textContent = `${scope}: ${d.mode === 'review' ? 'Review required' : 'Auto commit'}`;
+          setTimeout(() => { st.textContent = ''; }, 2400);
+        }
+        if (scope === 'memory' && typeof refreshSysMemoryReview === 'function') refreshSysMemoryReview();
+      } catch (_) {
+        if (st) st.textContent = 'Failed to save mode.';
+      }
+    });
+  });
+  setTimeout(refreshReviewsTab, 800);
   let cvItems = [];
   let cvTypeFilter = 'all';
   let activeCvId = '';
@@ -6351,6 +6673,8 @@ if (_skillsBtn) {
       else ensureLazyIframe(`an-plugin-frame-${targetSub}`);
     } else if (activeNav === 'scribe') {
       loadShellScribe();
+    } else if (activeNav === 'reviews') {
+      refreshReviewsTab();
     } else if (activeNav === 'system') {
       const targetSub = sub || 'overview';
       setSubTab('#sys-subtabs', 'sys-pane', targetSub);
@@ -6886,8 +7210,94 @@ if (_skillsBtn) {
       if (document.getElementById('sys-img-fmt')) document.getElementById('sys-img-fmt').value = cfg.image_format_mode || 'original';
       refreshSysRam();
       refreshSysWindowAndDeps();
+      refreshSysMemoryReview();
     } catch (_) {}
   }
+
+  async function refreshSysMemoryReview() {
+    const sel = document.getElementById('sys-mem-write-mode');
+    const box = document.getElementById('sys-pending-writes');
+    if (sel) {
+      try {
+        const d = await api('/api/memory/write-mode').then(r => r.json());
+        if (d && d.mode) sel.value = d.mode;
+      } catch (_) {}
+    }
+    if (box) {
+      try {
+        const d = await api('/api/memory/pending').then(r => r.json());
+        const items = (d && d.items) || [];
+        box.replaceChildren();
+        if (!items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'dim';
+          empty.style.fontSize = '11px';
+          empty.textContent = 'No pending AI memory writes awaiting review.';
+          box.appendChild(empty);
+        } else {
+          items.forEach(it => {
+            const card = document.createElement('div');
+            card.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;gap:10px;align-items:flex-start;flex-wrap:wrap;';
+            const txt = document.createElement('div');
+            txt.style.cssText = 'flex:1;min-width:180px;';
+            const title = document.createElement('div');
+            title.style.cssText = 'font-weight:600;font-size:12px;';
+            title.textContent = `#${it.id} ${it.title} (${it.category || 'general'})`;
+            const body = document.createElement('div');
+            body.className = 'dim';
+            body.style.cssText = 'font-size:11px;margin-top:2px;white-space:pre-wrap;max-height:60px;overflow:hidden;';
+            body.textContent = it.content || '';
+            txt.appendChild(title);
+            txt.appendChild(body);
+            const btns = document.createElement('div');
+            btns.style.cssText = 'display:flex;gap:6px;';
+            const okBtn = document.createElement('button');
+            okBtn.type = 'button';
+            okBtn.className = 'rt-btn blue';
+            okBtn.style.cssText = 'padding:3px 9px;font-size:11px;';
+            okBtn.textContent = '✓ Approve';
+            okBtn.onclick = async () => {
+              okBtn.disabled = true;
+              await api(`/api/memory/pending/${it.id}/approve`, { method: 'POST' });
+              refreshSysMemoryReview();
+            };
+            const noBtn = document.createElement('button');
+            noBtn.type = 'button';
+            noBtn.className = 'rt-btn';
+            noBtn.style.cssText = 'padding:3px 9px;font-size:11px;border-color:#7f1d1d;color:#fca5a5;';
+            noBtn.textContent = '✕ Reject';
+            noBtn.onclick = async () => {
+              noBtn.disabled = true;
+              await api(`/api/memory/pending/${it.id}/reject`, { method: 'POST' });
+              refreshSysMemoryReview();
+            };
+            btns.appendChild(okBtn);
+            btns.appendChild(noBtn);
+            card.appendChild(txt);
+            card.appendChild(btns);
+            box.appendChild(card);
+          });
+        }
+      } catch (_) {}
+    }
+  }
+  document.getElementById('sys-mem-write-mode')?.addEventListener('change', async (e) => {
+    const st = document.getElementById('sys-mem-write-status');
+    try {
+      const d = await api('/api/memory/write-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: e.target.value }),
+      }).then(r => r.json());
+      if (st && d.ok) {
+        st.textContent = d.mode === 'review' ? 'AI writes will wait for approval' : 'AI writes commit automatically';
+        setTimeout(() => { st.textContent = ''; }, 2400);
+      }
+      refreshSysMemoryReview();
+    } catch (_) {
+      if (st) st.textContent = 'Failed to save mode.';
+    }
+  });
 
   async function refreshSysWindowAndDeps() {
     const sel = document.getElementById('sys-ui-window-mode');
@@ -6907,7 +7317,16 @@ if (_skillsBtn) {
           const row = document.createElement('div');
           row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;';
           const info = document.createElement('div');
-          info.innerHTML = `<strong>${dep.label}</strong> <code style="color:#94a3b8;font-size:11px;">(${dep.pip})</code> <span class="dim" style="font-size:11px;">— ${dep.desc}</span>`;
+          const strong = document.createElement('strong');
+          strong.textContent = String(dep.label || '');
+          const codeEl = document.createElement('code');
+          codeEl.style.cssText = 'color:#94a3b8;font-size:11px;';
+          codeEl.textContent = `(${dep.pip || ''})`;
+          const descEl = document.createElement('span');
+          descEl.className = 'dim';
+          descEl.style.cssText = 'font-size:11px;';
+          descEl.textContent = ` — ${dep.desc || ''}`;
+          info.append(strong, ' ', codeEl, ' ', descEl);
           const act = document.createElement('div');
           act.style.cssText = 'display:flex;align-items:center;gap:8px;';
           if (dep.installed) {

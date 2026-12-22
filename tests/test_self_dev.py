@@ -556,6 +556,33 @@ class TestAtomicBatchPatch(unittest.TestCase):
         self.assertIn("ALPHA = 99", (self.repo / "a.py").read_text(encoding="utf-8"))
         self.assertIn('"version": 2', (self.repo / "b.json").read_text(encoding="utf-8"))
 
+    def test_batch_same_file_hunks_merge(self):
+        from ctx.self_dev import patch_local_files_batch
+
+        # Multiple hunks for the SAME file in one batch merge into one multi-hunk edit
+        res = patch_local_files_batch(
+            [
+                {"path": "a.py", "old_text": "ALPHA = 1", "new_text": "ALPHA = 99"},
+                {"path": "a.py", "old_text": "GAMMA = 3", "new_text": "GAMMA = 33"},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertTrue(res["ok"], res)
+        content = (self.repo / "a.py").read_text(encoding="utf-8")
+        self.assertIn("ALPHA = 99", content)
+        self.assertIn("GAMMA = 33", content)
+
+        # Mixed modes (line ranges) for one file are rejected with guidance
+        bad = patch_local_files_batch(
+            [
+                {"path": "a.py", "old_text": "ALPHA = 99", "new_text": "ALPHA = 100"},
+                {"path": "a.py", "start_line": 1, "end_line": 1, "new_text": "X = 1"},
+            ],
+            root_dir=self.repo,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertIn("edits", bad["error"])
+
     def test_single_hunk_backwards_compat(self):
         from ctx.self_dev import patch_local_file
 

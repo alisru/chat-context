@@ -22,6 +22,7 @@ import json
 import math
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -34,6 +35,7 @@ _BYTE_SIGNS_LE = (2.0 * _BITS_U8.astype(np.float32) - 1.0)  # (256, 8)
 
 _SIMD_LIB: Optional[ctypes.CDLL] = None
 _SIMD_LOAD_ATTEMPTED: bool = False
+_SIMD_LOAD_LOCK = threading.Lock()
 
 
 def _load_simd_lib() -> Optional[ctypes.CDLL]:
@@ -41,84 +43,98 @@ def _load_simd_lib() -> Optional[ctypes.CDLL]:
     global _SIMD_LIB, _SIMD_LOAD_ATTEMPTED
     if _SIMD_LOAD_ATTEMPTED:
         return _SIMD_LIB
-    _SIMD_LOAD_ATTEMPTED = True
+    with _SIMD_LOAD_LOCK:
+        if _SIMD_LOAD_ATTEMPTED:
+            return _SIMD_LIB
+        _SIMD_LOAD_ATTEMPTED = True
 
-    here = Path(__file__).resolve().parent
-    c_src = here / "pdx_tail_simd.c"
-    so_path = here / "libpdx_tail_simd.so"
+        here = Path(__file__).resolve().parent
+        c_src = here / "pdx_tail_simd.c"
+        so_path = here / "libpdx_tail_simd.so"
 
-    need_compile = not so_path.exists()
-    if not need_compile and c_src.exists():
-        if c_src.stat().st_mtime > so_path.stat().st_mtime:
-            need_compile = True
+        need_compile = not so_path.exists()
+        if not need_compile and c_src.exists():
+            if c_src.stat().st_mtime > so_path.stat().st_mtime:
+                need_compile = True
 
-    if need_compile and c_src.exists():
-        try:
-            subprocess.run(
-                [
-                    "gcc",
-                    "-O3",
-                    "-march=native",
-                    "-shared",
-                    "-fPIC",
-                    str(c_src),
-                    "-o",
-                    str(so_path),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        if need_compile and c_src.exists():
+            tmp_so = here / f"libpdx_tail_simd.{os.getpid()}.tmp.so"
+            try:
+                subprocess.run(
+                    [
+                        "gcc",
+                        "-O3",
+                        "-march=native",
+                        "-Wall",
+                        "-Wextra",
+                        "-shared",
+                        "-fPIC",
+                        str(c_src),
+                        "-o",
+                        str(tmp_so),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                os.replace(tmp_so, so_path)
+            except (FileNotFoundError, subprocess.SubprocessError, OSError):
+                try:
+                    if tmp_so.exists():
+                        tmp_so.unlink()
+                except OSError:
+                    pass
+                _SIMD_LIB = None
+                return None
+
+        if not so_path.exists():
             _SIMD_LIB = None
             return None
 
-    if not so_path.exists():
-        _SIMD_LIB = None
-        return None
+        try:
+            lib = ctypes.CDLL(str(so_path))
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            c_u16_p = ctypes.POINTER(ctypes.c_uint16)
+            c_i32_p = ctypes.POINTER(ctypes.c_int32)
+            c_i64_p = ctypes.POINTER(ctypes.c_int64)
+            c_f32_p = ctypes.POINTER(ctypes.c_float)
 
-    try:
-        lib = ctypes.CDLL(str(so_path))
-        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
-        c_u16_p = ctypes.POINTER(ctypes.c_uint16)
-        c_i32_p = ctypes.POINTER(ctypes.c_int32)
-        c_i64_p = ctypes.POINTER(ctypes.c_int64)
-        c_f32_p = ctypes.POINTER(ctypes.c_float)
+            lib.pdx_score_head_csr_unfiltered.argtypes = [
+                c_u8_p, c_i64_p, c_i32_p, ctypes.c_int32,
+                c_i32_p, c_f32_p, ctypes.c_int32,
+                c_f32_p, c_f32_p, ctypes.c_float,
+                c_i32_p, c_f32_p,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ]
+            lib.pdx_score_head_csr_unfiltered.restype = ctypes.c_int32
 
-        lib.pdx_score_head_csr_unfiltered.argtypes = [
-            c_u8_p, c_i64_p, c_i32_p, ctypes.c_int32,
-            c_i32_p, c_f32_p, ctypes.c_int32,
-            c_f32_p, c_f32_p, ctypes.c_float,
-            c_i32_p, c_f32_p,
-        ]
-        lib.pdx_score_head_csr_unfiltered.restype = ctypes.c_int32
+            lib.pdx_score_head_csr_filtered.argtypes = [
+                c_u8_p, c_i64_p, c_i32_p, ctypes.c_int32,
+                c_i32_p, ctypes.c_uint64,
+                c_i32_p, c_f32_p, ctypes.c_int32,
+                c_f32_p, c_f32_p, ctypes.c_float,
+                c_i32_p, c_f32_p,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ]
+            lib.pdx_score_head_csr_filtered.restype = ctypes.c_int32
 
-        lib.pdx_score_head_csr_filtered.argtypes = [
-            c_u8_p, c_i64_p, c_i32_p, ctypes.c_int32,
-            c_i32_p, ctypes.c_uint64,
-            c_i32_p, c_f32_p, ctypes.c_int32,
-            c_f32_p, c_f32_p, ctypes.c_float,
-            c_i32_p, c_f32_p,
-        ]
-        lib.pdx_score_head_csr_filtered.restype = ctypes.c_int32
+            lib.pdx_score_tail_lut.argtypes = [
+                c_u8_p, c_u16_p, c_f32_p,
+                c_i32_p, c_f32_p, ctypes.c_int32,
+                c_f32_p,
+            ]
+            lib.pdx_score_tail_lut.restype = None
 
-        lib.pdx_score_tail_lut.argtypes = [
-            c_u8_p, c_u16_p, c_f32_p,
-            c_i32_p, c_f32_p, ctypes.c_int32,
-            c_f32_p,
-        ]
-        lib.pdx_score_tail_lut.restype = None
+            lib.pdx_rerank_f16_dot.argtypes = [
+                c_u16_p, c_f32_p, c_i32_p,
+                ctypes.c_int32, ctypes.c_int32, c_f32_p,
+            ]
+            lib.pdx_rerank_f16_dot.restype = None
 
-        lib.pdx_rerank_f16_dot.argtypes = [
-            c_u16_p, c_f32_p, c_i32_p,
-            ctypes.c_int32, ctypes.c_int32, c_f32_p,
-        ]
-        lib.pdx_rerank_f16_dot.restype = None
-
-        _SIMD_LIB = lib
-    except (OSError, AttributeError):
-        _SIMD_LIB = None
-    return _SIMD_LIB
+            _SIMD_LIB = lib
+        except (OSError, AttributeError):
+            _SIMD_LIB = None
+        return _SIMD_LIB
 
 
 def _norm_rows(x: np.ndarray) -> np.ndarray:
@@ -597,7 +613,8 @@ class KadanoffBakerSIMDPDX74:
         self._step_vec: Optional[np.ndarray] = None
         self._simd: Optional[ctypes.CDLL] = _load_simd_lib() if use_c_simd else None
 
-        # Pre-allocated C-SIMD scratch buffers (initialized in _init_search_caches)
+        # Thread-local C-SIMD scratch buffers (prevents concurrent search() races)
+        self._tls = threading.local()
         self._buf_cap: int = 0
         self._c_pos_buf: Optional[np.ndarray] = None
         self._c_head_buf: Optional[np.ndarray] = None
@@ -632,15 +649,22 @@ class KadanoffBakerSIMDPDX74:
         self._step_vec = sv
         self._ensure_c_buffers(min(self.n_vecs, 65536))
 
-    def _ensure_c_buffers(self, needed: int) -> None:
-        if needed <= self._buf_cap and self._c_pos_buf is not None:
-            return
-        cap = max(needed, max(65536, self._buf_cap * 2))
-        self._buf_cap = cap
-        self._c_pos_buf = np.empty(cap, dtype=np.int32)
-        self._c_head_buf = np.empty(cap, dtype=np.float32)
-        self._c_tail_buf = np.empty(cap, dtype=np.float32)
-        self._c_rr_buf = np.empty(max(2048, self.ion_rerank_k + 256), dtype=np.float32)
+    def _ensure_c_buffers(self, needed: int):
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        cur_cap = getattr(tls, "buf_cap", 0)
+        pos_buf = getattr(tls, "c_pos_buf", None)
+        if needed <= cur_cap and pos_buf is not None:
+            return tls.c_pos_buf, tls.c_head_buf, tls.c_tail_buf, tls.c_rr_buf
+        cap = max(needed, max(65536, cur_cap * 2))
+        tls.buf_cap = cap
+        tls.c_pos_buf = np.empty(cap, dtype=np.int32)
+        tls.c_head_buf = np.empty(cap, dtype=np.float32)
+        tls.c_tail_buf = np.empty(cap, dtype=np.float32)
+        tls.c_rr_buf = np.empty(max(2048, self.ion_rerank_k + 256), dtype=np.float32)
+        return tls.c_pos_buf, tls.c_head_buf, tls.c_tail_buf, tls.c_rr_buf
 
     def fit(
         self,
@@ -827,7 +851,7 @@ class KadanoffBakerSIMDPDX74:
     ) -> np.ndarray:
         coarse = spins @ q
         sin_t = np.sqrt(np.maximum(0.0, 1.0 - coarse * coarse))
-        ub = coarse * cos_r + sin_t * sin_r
+        ub = np.where(coarse >= cos_r, 1.0, np.minimum(1.0, coarse * cos_r + sin_t * sin_r))
         proj = (subs.reshape(-1, self.dim) @ q).reshape(spins.shape[0], self.local_rank)
         aniso = np.sqrt(np.sum((stds * proj) ** 2, axis=1))
         sc = (1.0 - gamma_ub) * coarse + gamma_ub * ub + alpha_sub * aniso + beta_res * res * sin_t
@@ -1006,7 +1030,8 @@ class KadanoffBakerSIMDPDX74:
             max_scan = int(np.sum(self.csr_offsets[p_lids_arr + 1] - self.csr_offsets[p_lids_arr]))
             if max_scan <= 0:
                 return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32), 0
-            self._ensure_c_buffers(max_scan)
+            c_pos_buf, c_head_buf, c_tail_buf, c_rr_buf = self._ensure_c_buffers(max_scan)
+            out_cap = int(len(c_pos_buf))
 
             c_u8_p = ctypes.POINTER(ctypes.c_uint8)
             c_u16_p = ctypes.POINTER(ctypes.c_uint16)
@@ -1026,8 +1051,11 @@ class KadanoffBakerSIMDPDX74:
                     qh.ctypes.data_as(c_f32_p),
                     delta_b.ctypes.data_as(c_f32_p),
                     ctypes.c_float(qh_bias),
-                    self._c_pos_buf.ctypes.data_as(c_i32_p),
-                    self._c_head_buf.ctypes.data_as(c_f32_p),
+                    c_pos_buf.ctypes.data_as(c_i32_p),
+                    c_head_buf.ctypes.data_as(c_f32_p),
+                    ctypes.c_int32(self.n_leaves),
+                    ctypes.c_int32(self.n_vecs),
+                    ctypes.c_int32(out_cap),
                 ))
             else:
                 scanned = int(lib.pdx_score_head_csr_filtered(
@@ -1043,15 +1071,18 @@ class KadanoffBakerSIMDPDX74:
                     qh.ctypes.data_as(c_f32_p),
                     delta_b.ctypes.data_as(c_f32_p),
                     ctypes.c_float(qh_bias),
-                    self._c_pos_buf.ctypes.data_as(c_i32_p),
-                    self._c_head_buf.ctypes.data_as(c_f32_p),
+                    c_pos_buf.ctypes.data_as(c_i32_p),
+                    c_head_buf.ctypes.data_as(c_f32_p),
+                    ctypes.c_int32(self.n_leaves),
+                    ctypes.c_int32(self.n_vecs),
+                    ctypes.c_int32(out_cap),
                 ))
 
             if scanned <= 0:
                 return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32), 0
 
-            all_pos = self._c_pos_buf[:scanned]
-            head_sc = self._c_head_buf[:scanned]
+            all_pos = c_pos_buf[:scanned]
+            head_sc = c_head_buf[:scanned]
 
             # Stage 2b: Head-prune + C-SIMD 40-byte 1-bit Tail Byte-LUT + F16C
             keep_n = max(min(scanned, eff_rr_k), int(round(scanned * eff_keep_frac)))
@@ -1065,7 +1096,7 @@ class KadanoffBakerSIMDPDX74:
 
             n_tail = len(pos2)
             q_tail = np.ascontiguousarray(q_rot[64:], dtype=np.float32)
-            tail_out = self._c_tail_buf[:n_tail]
+            tail_out = c_tail_buf[:n_tail]
             lib.pdx_score_tail_lut(
                 self.packed_tail.ctypes.data_as(c_u8_p),
                 self.tail_scale.ctypes.data_as(c_u16_p),
@@ -1084,9 +1115,10 @@ class KadanoffBakerSIMDPDX74:
             else:
                 rr_pos = np.ascontiguousarray(pos2, dtype=np.int32)
 
-            if len(self._c_rr_buf) < rr_k:
-                self._c_rr_buf = np.empty(rr_k + 256, dtype=np.float32)
-            exact_scores = self._c_rr_buf[:rr_k]
+            if len(c_rr_buf) < rr_k:
+                c_rr_buf = np.empty(rr_k + 256, dtype=np.float32)
+                self._tls.c_rr_buf = c_rr_buf
+            exact_scores = c_rr_buf[:rr_k]
             lib.pdx_rerank_f16_dot(
                 self.rerank_f16.ctypes.data_as(c_u16_p),
                 q.ctypes.data_as(c_f32_p),

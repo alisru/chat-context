@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "chat-context",
   "display_name": "Chat Context",
-  "version": "2.11.7",
+  "version": "2.11.8",
   "description": "Local-first AI conversation memory, v2.2 Hybrid Search & OS-CFAR Related Matching, Cross-AI Skills Library, bi-temporal notes, knowledge graph, and Living Canvases.",
   "author": {
     "name": "Chat Context"

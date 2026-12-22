@@ -18,6 +18,8 @@ from .db import DATA_ROOT, ROOT, get_data_root
 CONFIG_PATH = DATA_ROOT / "config.json"
 EXAMPLE_CONFIG_PATH = ROOT / "config.example.json"
 _CONFIG_LOCK = threading.Lock()
+_CONFIG_CACHE_KEY: tuple[str, int, int] | None = None
+_CONFIG_CACHE_VAL: Dict[str, Any] | None = None
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "allowed_folders": [],
@@ -61,33 +63,49 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 
 def load_config() -> Dict[str, Any]:
-    """Loads configuration from config.json, merging with safe defaults."""
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    """Loads configuration from config.json, merging with safe defaults (mtime/size-cached)."""
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_VAL
     with _CONFIG_LOCK:
-        if CONFIG_PATH.exists():
+        try:
+            st = CONFIG_PATH.stat()
+            cache_key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        except OSError:
+            _CONFIG_CACHE_KEY = None
+            _CONFIG_CACHE_VAL = None
+            return copy.deepcopy(DEFAULT_CONFIG)
+
+        if _CONFIG_CACHE_KEY == cache_key and _CONFIG_CACHE_VAL is not None:
+            return copy.deepcopy(_CONFIG_CACHE_VAL)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        try:
+            user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            if isinstance(user_cfg, dict):
+                for k, v in user_cfg.items():
+                    if k in cfg and isinstance(cfg[k], dict):
+                        if isinstance(v, dict):
+                            cfg[k].update(v)
+                    else:
+                        cfg[k] = v
+            else:
+                raise ValueError(f"Expected JSON object in {CONFIG_PATH}, got {type(user_cfg).__name__}")
+            _CONFIG_CACHE_KEY = cache_key
+            _CONFIG_CACHE_VAL = copy.deepcopy(cfg)
+        except Exception as e:
+            _CONFIG_CACHE_KEY = None
+            _CONFIG_CACHE_VAL = None
+            print(f"[config] Warning: Failed to parse {CONFIG_PATH}: {e}", file=sys.stderr, flush=True)
+            bak_path = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.bak")
             try:
-                user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-                if isinstance(user_cfg, dict):
-                    for k, v in user_cfg.items():
-                        if k in cfg and isinstance(cfg[k], dict):
-                            if isinstance(v, dict):
-                                cfg[k].update(v)
-                        else:
-                            cfg[k] = v
-                else:
-                    raise ValueError(f"Expected JSON object in {CONFIG_PATH}, got {type(user_cfg).__name__}")
-            except Exception as e:
-                print(f"[config] Warning: Failed to parse {CONFIG_PATH}: {e}", file=sys.stderr, flush=True)
-                bak_path = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.bak")
-                try:
-                    shutil.copy2(CONFIG_PATH, bak_path)
-                except OSError as bak_err:
-                    print(f"[config] Warning: Failed to back up corrupt {CONFIG_PATH}: {bak_err}", file=sys.stderr, flush=True)
-    return cfg
+                shutil.copy2(CONFIG_PATH, bak_path)
+            except OSError as bak_err:
+                print(f"[config] Warning: Failed to back up corrupt {CONFIG_PATH}: {bak_err}", file=sys.stderr, flush=True)
+        return cfg
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
     """Atomically saves updated configuration to config.json."""
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_VAL
     with _CONFIG_LOCK:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(cfg, indent=2)
@@ -100,6 +118,8 @@ def save_config(cfg: Dict[str, Any]) -> None:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_name, CONFIG_PATH)
+            _CONFIG_CACHE_KEY = None
+            _CONFIG_CACHE_VAL = None
         except Exception:
             if not fd_closed:
                 try:

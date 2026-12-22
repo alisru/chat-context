@@ -22,6 +22,11 @@ try:
     from ctx.text_hygiene import clean_bridge_tokens, is_uuid_like, sanitize_title, strip_ui_chrome
 except ImportError:  # pragma: no cover
     from text_hygiene import clean_bridge_tokens, is_uuid_like, sanitize_title, strip_ui_chrome  # type: ignore
+try:
+    from ctx.storage_codec import decompress_text
+except ImportError:  # pragma: no cover
+    def decompress_text(val: Any) -> str:  # type: ignore
+        return val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val or "")
 import sqlite3
 from typing import Any, Sequence
 
@@ -254,7 +259,7 @@ class NotebookBridge:
         included_chats = 0
         for c in chats:
             m_rows = _fetch_dicts(self.conn, "SELECT role, text FROM messages WHERE chat_id = ? ORDER BY idx ASC", (c["id"],))
-            body = "\n\n".join(f"**{m['role']}**: {m['text']}" for m in m_rows)
+            body = "\n\n".join(f"**{m['role']}**: {decompress_text(m['text'])}" for m in m_rows)
             block = f"## {c.get('title') or c['id']}\n- Source: `{c.get('source', 'unknown')}` | Date: `{c.get('updated', '')}` | ID: `{c['id']}`\n\n{body}\n"
             bw = len(block.split())
             if words_used + bw > max_words and included_chats > 0:
@@ -306,7 +311,7 @@ class MemoryCapsuleExporter:
             sql += " LIMIT ?"
             params.append(limit)
             for r in _fetch_dicts(self.conn, sql, params):
-                items.append({"kind": "memory_note", "title": _clean(str(r["title"])), "body": _clean(str(r["content"])), "meta": str(r.get("category", "general"))})
+                items.append({"kind": "memory_note", "title": _clean(decompress_text(r["title"])), "body": _clean(decompress_text(r["content"])), "meta": str(r.get("category", "general"))})
 
         if _table_exists(self.conn, "canvases"):
             sql = "SELECT id, title, content, updated FROM canvases"
@@ -317,7 +322,7 @@ class MemoryCapsuleExporter:
             sql += " ORDER BY updated DESC LIMIT ?"
             params.append(limit)
             for r in _fetch_dicts(self.conn, sql, params):
-                items.append({"kind": "canvas", "title": _clean(str(r["title"])), "body": _clean(str(r["content"])[:2500]), "meta": str(r.get("updated", ""))})
+                items.append({"kind": "canvas", "title": _clean(decompress_text(r["title"])), "body": _clean(decompress_text(r["content"])[:2500]), "meta": str(r.get("updated", ""))})
 
         if _table_exists(self.conn, "chats"):
             sql = "SELECT id, source, title, updated FROM chats"
@@ -348,10 +353,13 @@ pre{{white-space:pre-wrap;font-family:inherit;color:#cbd5e1;margin:.5rem 0 0}}
 <script>
 const ITEMS = {safe_json};
 const list = document.getElementById('list');
+function escHtml(s){{
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}}
 function render(q){{
   const ql = (q||'').toLowerCase();
   const rows = ITEMS.filter(it => !ql || (it.title+' '+it.body).toLowerCase().includes(ql));
-  list.innerHTML = rows.map(it => `<div class="card"><span class="badge">${{it.kind}}</span><strong>${{it.title}}</strong><pre>${{it.body}}</pre></div>`).join('') || '<p>No matches.</p>';
+  list.innerHTML = rows.map(it => `<div class="card"><span class="badge">${{escHtml(it.kind)}}</span><strong>${{escHtml(it.title)}}</strong><pre>${{escHtml(it.body)}}</pre></div>`).join('') || '<p>No matches.</p>';
 }}
 document.getElementById('q').addEventListener('input', e => render(e.target.value));
 render('');

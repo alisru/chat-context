@@ -143,6 +143,7 @@
         const foundUrl = await probePort(port);
         if (foundUrl) {
           cachedBaseUrl = foundUrl;
+          cachedBaseUrlVerifiedAt = Date.now();
           try {
             if (typeof GM_setValue === 'function') GM_setValue(PORT_CACHE_KEY, port);
           } catch {}
@@ -164,7 +165,9 @@
     let baseUrl = await discoverBaseUrl(false);
     if (!baseUrl) throw new Error('Chat Context server not found on candidate ports');
     try {
-      return await gmRequest({ ...options, url: `${baseUrl}${path}` });
+      const res = await gmRequest({ ...options, url: `${baseUrl}${path}` });
+      cachedBaseUrlVerifiedAt = Date.now();
+      return res;
     } catch (err) {
       cachedBaseUrl = null;
       baseUrl = await discoverBaseUrl(true);

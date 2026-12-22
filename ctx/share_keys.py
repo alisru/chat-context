@@ -263,9 +263,8 @@ def verify_share_key(
         matched_idx = None
         for idx, k in enumerate(keys):
             stored_tok = str(k.get("token") or "")
-            if stored_tok and secrets.compare_digest(stored_tok, tok):
+            if stored_tok and secrets.compare_digest(stored_tok, tok) and matched_idx is None:
                 matched_idx = idx
-                break
         if matched_idx is None:
             return None
         rec = keys[matched_idx]

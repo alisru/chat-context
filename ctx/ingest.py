@@ -283,12 +283,6 @@ def ingest_antigravity(con, brain: Path = BRAIN):
             msgs = _read_transcript(f)
             if not msgs:
                 continue
-            if row and row["n_msgs"] == len(msgs):
-                # No new messages; update mtime to avoid repeatedly re-reading and leave embeddings intact
-                con.execute("UPDATE chats SET src_mtime=? WHERE id=?", (mtime, d.name))
-                con.commit()
-                n_skip += 1
-                continue
             msgs = [(r, ts, redact_secrets(tx)) for r, ts, tx in msgs]
             existing_rows = con.execute(
                 "SELECT role, ts, text FROM messages WHERE chat_id=? ORDER BY idx", (d.name,)
@@ -300,31 +294,39 @@ def ingest_antigravity(con, brain: Path = BRAIN):
             if not title or title == "Untitled Chat":
                 first_any = next((strip_ui_chrome(m[2]) for m in merged_msgs if not is_chrome_only(m[2])), "")
                 title = redact_secrets(first_any.splitlines()[0][:90]) if first_any else f"Agent Task {d.name[:8]}"
+            from .db import run_with_sqlite_retry
+
             if existing_rows and merged_msgs == existing_msgs:
-                con.execute("UPDATE chats SET src_mtime=?, updated=? WHERE id=?", (mtime, merged_msgs[-1][1], d.name))
-                con.commit()
+                def _touch_mtime():
+                    con.execute("UPDATE chats SET src_mtime=?, updated=? WHERE id=?", (mtime, merged_msgs[-1][1], d.name))
+                    con.commit()
+                run_with_sqlite_retry(_touch_mtime, con=con)
                 n_skip += 1
                 continue
-            con.execute(
-                """INSERT INTO chats(id, source, title, started, updated, n_msgs, src_mtime)
-                   VALUES(?,?,?,?,?,?,?)
-                   ON CONFLICT(id) DO UPDATE SET title=excluded.title, started=excluded.started,
-                   updated=excluded.updated, n_msgs=excluded.n_msgs, src_mtime=excluded.src_mtime,
-                   emb=NULL""",
-                (d.name, "antigravity", title, merged_msgs[0][1], merged_msgs[-1][1], len(merged_msgs), mtime),
-            )
-            _delete_chat_chunks_guarded(con, d.name)
-            con.executemany(
-                """INSERT INTO messages(chat_id, idx, role, ts, text)
-                   VALUES(?,?,?,?,?)
-                   ON CONFLICT(chat_id, idx) DO UPDATE SET
-                       role=excluded.role,
-                       ts=COALESCE(excluded.ts, messages.ts),
-                       text=excluded.text""",
-                [(d.name, i, r, ts, tx) for i, (r, ts, tx) in enumerate(merged_msgs)],
-            )
-            con.execute("DELETE FROM messages WHERE chat_id=? AND idx >= ?", (d.name, len(merged_msgs)))
-            con.commit()
+
+            def _write_ag():
+                con.execute(
+                    """INSERT INTO chats(id, source, title, started, updated, n_msgs, src_mtime)
+                       VALUES(?,?,?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET title=excluded.title, started=excluded.started,
+                       updated=excluded.updated, n_msgs=excluded.n_msgs, src_mtime=excluded.src_mtime,
+                       emb=NULL""",
+                    (d.name, "antigravity", title, merged_msgs[0][1], merged_msgs[-1][1], len(merged_msgs), mtime),
+                )
+                _delete_chat_chunks_guarded(con, d.name)
+                con.executemany(
+                    """INSERT INTO messages(chat_id, idx, role, ts, text)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(chat_id, idx) DO UPDATE SET
+                           role=excluded.role,
+                           ts=COALESCE(excluded.ts, messages.ts),
+                           text=excluded.text""",
+                    [(d.name, i, r, ts, tx) for i, (r, ts, tx) in enumerate(merged_msgs)],
+                )
+                con.execute("DELETE FROM messages WHERE chat_id=? AND idx >= ?", (d.name, len(merged_msgs)))
+                con.commit()
+
+            run_with_sqlite_retry(_write_ag, con=con)
             n_new += 1
         except Exception as e:
             if con.in_transaction:
@@ -551,15 +553,19 @@ def ingest_file(con, file_path: Path):
 
 
 def ingest_folder(con, folder: Path):
-    """Scans and ingests all recognizable chat files in a directory."""
+    """Scans and ingests all recognizable chat files in a directory, committing per file to avoid hogging the DB write lock."""
     if not folder.exists():
         return 0, 0, 0
+    from .db import CHATS_WRITE_LOCK
     n_new = n_skip = n_fail = 0
     for p in sorted(folder.iterdir()):
         if not p.is_file() or p.name.startswith("."):
             continue
         try:
-            ok, status = ingest_file(con, p)
+            with CHATS_WRITE_LOCK:
+                ok, status = ingest_file(con, p)
+                if con.in_transaction:
+                    con.commit()
             if ok is True:
                 n_new += 1
             elif ok is None:
@@ -582,16 +588,39 @@ def merge_messages(existing_msgs: list, incoming_msgs: list) -> list:
     3. Appends only genuinely new trailing turns after aligning the longest suffix/prefix overlap.
     """
     inc = [(r, ts, txt) for r, ts, txt in (incoming_msgs or []) if txt and str(txt).strip()]
-    if not existing_msgs:
-        return inc
-    if not inc:
-        return list(existing_msgs)
+    if not existing_msgs and not inc:
+        return []
 
     def _norm(t: str) -> str:
         s = (t or "").strip()
         s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u2032", "'")
         s = s.replace("\u201c", '"').replace("\u201d", '"').replace("\u2033", '"')
         return re.sub(r"\s+", " ", s)
+
+    def _strip_with_users(msgs: list) -> list:
+        out = []
+        seen_long = set()
+        for r, ts, t in msgs:
+            n = _norm(t)
+            if r != "user" and n in user_norms:
+                continue
+            key = (r, n)
+            if len(n) > 40:
+                if key in seen_long:
+                    continue
+                seen_long.add(key)
+            elif out and out[-1][0] == r and _norm(out[-1][2]) == n:
+                continue
+            out.append((r, ts, t))
+        return out
+
+    user_norms = {_norm(t) for r, _, t in list(existing_msgs or []) + inc if r == "user"}
+    existing_msgs = _strip_with_users(list(existing_msgs or []))
+    inc = _strip_with_users(inc)
+    if not existing_msgs:
+        return inc
+    if not inc:
+        return list(existing_msgs)
 
     merged = list(existing_msgs)
 
@@ -625,8 +654,11 @@ def merge_messages(existing_msgs: list, incoming_msgs: list) -> list:
                 merged.append((r, ts, txt))
             return merged
 
-    # Case 3: Virtualized DOM window shifted forward — anchor on last matching turn inside existing history
-    for idx_ex in range(len(ex_keys) - 1, max(-1, len(ex_keys) - 30), -1):
+    # Case 3: Virtualized DOM window shifted forward, or a full-document
+    # scrape re-sent after history grew — anchor on the last matching turn
+    # anywhere in existing history so the scrape aligns instead of falling
+    # through to case 4 (append everything).
+    for idx_ex in range(len(ex_keys) - 1, -1, -1):
         if ex_keys[idx_ex] == in_keys[0]:
             overlap_len = 0
             while (
@@ -703,6 +735,56 @@ def merge_messages(existing_msgs: list, incoming_msgs: list) -> list:
             for r, ts, txt in inc[span:]:
                 merged.append((r, ts, txt))
         return merged
+
+    # Case 3c: scrolled-up window. Incoming is oldest-first; if its tail
+    # is the start of stored history, the unseen head is older and belongs
+    # at the top instead of being appended.
+    for head in range(1, len(in_keys)):
+        tail = in_keys[head:]
+        if not tail or len(tail) > len(ex_keys):
+            continue
+        if ex_keys[: len(tail)] == tail:
+            return list(inc[:head]) + merged
+
+    def _unglue(t: str) -> str:
+        s = _norm(t)
+        m_u = re.match(r"^(?:you|grok)(\S.*)$", s, flags=re.I)
+        if m_u and len(m_u.group(1)) >= 8:
+            return m_u.group(1)
+        return s
+
+    _STATUS = {
+        "planning next moves",
+        "working through it",
+        "generating special creative content",
+        "exploring generative art algorithms",
+    }
+
+    def _is_stub(t: str) -> bool:
+        u = _unglue(t).lower()
+        return u in _STATUS or _norm(t).lower() in _STATUS
+
+    # Case 3d: stored thread is role-glued / status noise, incoming is the
+    # chronological DOM snapshot. Rebuild in DOM order (older messages up
+    # top). Keep real stored turns the snapshot does not contain.
+    in_loose = {(r, _unglue(t)) for r, t in in_keys}
+    ex_loose = [(r, _unglue(t)) for r, t in ex_keys]
+    matched = [i for i, pair in enumerate(ex_loose) if pair in in_loose]
+    real_idx = [i for i in range(len(ex_keys)) if not _is_stub(ex_keys[i][1])]
+    if matched and real_idx and (len(matched) / len(real_idx)) >= 0.5:
+        first_m, last_m = matched[0], matched[-1]
+        matched_set = set(matched)
+        head_keep = [
+            merged[i]
+            for i in range(first_m)
+            if i not in matched_set and not _is_stub(ex_keys[i][1])
+        ]
+        tail_keep = [
+            merged[i]
+            for i in range(last_m + 1, len(merged))
+            if i not in matched_set and not _is_stub(ex_keys[i][1])
+        ]
+        return head_keep + list(inc) + tail_keep
 
     # Case 4: Completely new turns appended after existing history
     for r, ts, txt in inc:
@@ -801,7 +883,7 @@ def is_chat_censored(con, chat_id: str = "", url: str = "") -> bool:
     return False
 
 
-def ingest_payload(con, payload: dict, changed_out: dict = None):
+def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out: list = None):
     """
     Ingests live JSON payload from browser extension / userscript:
     {
@@ -1262,31 +1344,34 @@ def ingest_payload(con, payload: dict, changed_out: dict = None):
                     pass
 
         if (msgs_changed or changed_canvases) and not used_savepoint:
-            try:
-                graph_chunks = [
-                    {"idx": i, "text": tx, "created_at": ts or now_iso}
-                    for i, (_r, ts, tx) in enumerate(merged_msgs)
-                ]
-                graph_canvases = [
-                    {"title": ct, "content": "", "created_at": now_iso}
-                    for ct, _rp in changed_canvases
-                ]
-                for _attempt, _delay in enumerate((0.15, 0.35, 0.75, None)):
-                    try:
-                        index_chat_graph(con, chat_id, graph_chunks, graph_canvases)
-                        break
-                    except sqlite3.OperationalError as _oe:
-                        if _delay is not None and any(k in str(_oe).lower() for k in ("locked", "busy")):
-                            if con.in_transaction:
-                                try:
-                                    con.rollback()
-                                except Exception:
-                                    pass
-                            time.sleep(_delay)
-                            continue
-                        raise
-            except Exception as ge:
-                print(f"[graph] Non-fatal graph indexing notice for {chat_id}: {ge}")
+            graph_chunks = [
+                {"idx": i, "text": tx, "created_at": ts or now_iso}
+                for i, (_r, ts, tx) in enumerate(merged_msgs)
+            ]
+            graph_canvases = [
+                {"title": ct, "content": "", "created_at": now_iso}
+                for ct, _rp in changed_canvases
+            ]
+            if defer_graph_out is not None:
+                defer_graph_out.append((chat_id, graph_chunks, graph_canvases))
+            else:
+                try:
+                    for _attempt, _delay in enumerate((0.15, 0.35, 0.75, None)):
+                        try:
+                            index_chat_graph(con, chat_id, graph_chunks, graph_canvases)
+                            break
+                        except sqlite3.OperationalError as _oe:
+                            if _delay is not None and any(k in str(_oe).lower() for k in ("locked", "busy")):
+                                if con.in_transaction:
+                                    try:
+                                        con.rollback()
+                                    except Exception:
+                                        pass
+                                time.sleep(_delay)
+                                continue
+                            raise
+                except Exception as ge:
+                    print(f"[graph] Non-fatal graph indexing notice for {chat_id}: {ge}")
         if changed_canvases:
             if payload.get("is_manual"):
                 for c_title, rel_canvas_path in changed_canvases:

@@ -409,8 +409,8 @@ def _optimize_fts(con: sqlite3.Connection, dry_run: bool) -> list[str]:
                 con.commit()
             optimized.append(tbl)
     try:
-        from .db import connect_canvases, use_separate_canvases_db
-        if use_separate_canvases_db():
+        from .db import connect_canvases, is_separate_canvases_db
+        if is_separate_canvases_db():
             ccon = connect_canvases()
             try:
                 if _table_exists(ccon, "canvases_fts"):

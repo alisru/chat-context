@@ -142,6 +142,7 @@ def get_client_targets() -> list[ClientTarget]:
             ClientTarget(id="gemini-cli", name="Gemini CLI", config_path=home / ".gemini" / "settings.json"),
             ClientTarget(id="cline", name="Cline (VS Code)", config_path=vsc_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json"),
             ClientTarget(id="roo-code", name="Roo Code (VS Code)", config_path=vsc_user / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json"),
+            ClientTarget(id="kilo-code", name="Kilo Code (VS Code)", config_path=vsc_user / "globalStorage" / "kilocode.kilo-code" / "settings" / "mcp_settings.json"),
             ClientTarget(id="vscode", name="VS Code (Copilot MCP)", config_path=vsc_user / "mcp.json"),
             ClientTarget(id="lm-studio", name="LM Studio", config_path=home / ".lmstudio" / "mcp.json"),
         ]

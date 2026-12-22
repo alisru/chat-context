@@ -34,12 +34,13 @@ def _already_current(con, chat_id: str, mtime: float) -> bool:
     return bool(row and row["src_mtime"] is not None and float(row["src_mtime"]) >= mtime)
 
 
-def _mark_mtime(con, chat_id: str, mtime: float, src_path: str) -> None:
+def _mark_mtime(con, chat_id: str, mtime: float, src_path: str, commit: bool = True) -> None:
     con.execute(
         "UPDATE chats SET src_mtime=?, src_path=? WHERE id=?",
         (mtime, src_path, chat_id),
     )
-    con.commit()
+    if commit:
+        con.commit()
 
 
 def _pick_config_dir(rel: str | Path) -> Path:
@@ -97,23 +98,24 @@ def watch_claude_code(con, root: Path | None = None, workspace: str = "default")
                 continue
 
             msgs = []
-            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-                role = (msg_obj.get("role") or obj.get("type") or "").lower()
-                if role not in ("user", "assistant", "human", "model"):
-                    continue
-                norm_role = "user" if role in ("user", "human") else "assistant"
-                txt = _extract_text_content(msg_obj.get("content") or obj.get("content") or obj.get("text") or "")
-                txt = redact_secrets(txt)
-                if txt:
-                    msgs.append({"role": norm_role, "text": txt, "ts": obj.get("timestamp") or obj.get("ts")})
+            with f.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                    role = (msg_obj.get("role") or obj.get("type") or "").lower()
+                    if role not in ("user", "assistant", "human", "model"):
+                        continue
+                    norm_role = "user" if role in ("user", "human") else "assistant"
+                    txt = _extract_text_content(msg_obj.get("content") or obj.get("content") or obj.get("text") or "")
+                    txt = redact_secrets(txt)
+                    if txt:
+                        msgs.append({"role": norm_role, "text": txt, "ts": obj.get("timestamp") or obj.get("ts")})
 
             if not msgs:
                 stats["skipped"] += 1
@@ -128,13 +130,15 @@ def watch_claude_code(con, root: Path | None = None, workspace: str = "default")
                 "workspace": workspace,
             })
             if ok and not str(info).startswith("censored-"):
-                _mark_mtime(con, chat_id, mtime, str(f))
+                _mark_mtime(con, chat_id, mtime, str(f), commit=False)
                 stats["new"] += 1
             else:
                 stats["skipped"] += 1
         except Exception as exc:
             print(f"[watchers.claude_code] failed on {f}: {exc}", file=sys.stderr)
             stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -145,31 +149,33 @@ def watch_codex_cli(con, root: Path | None = None, workspace: str = "default") -
     if not base.exists():
         return stats
 
+    mtime_cache = _load_source_mtimes(con, "codex-cli")
     for f in sorted(base.rglob("*.jsonl")):
         try:
             mtime = f.stat().st_mtime
             chat_id = "codex-cli-" + hashlib.sha1(str(f.resolve()).encode()).hexdigest()[:16]
-            if _already_current(con, chat_id, mtime):
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
 
             msgs = []
-            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
-                role = (payload.get("role") or obj.get("role") or "").lower()
-                if role not in ("user", "assistant"):
-                    continue
-                txt = _extract_text_content(payload.get("content") or payload.get("text") or obj.get("text") or "")
-                txt = redact_secrets(txt)
-                if txt:
-                    msgs.append({"role": role, "text": txt, "ts": obj.get("timestamp")})
+            with f.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+                    role = (payload.get("role") or obj.get("role") or "").lower()
+                    if role not in ("user", "assistant"):
+                        continue
+                    txt = _extract_text_content(payload.get("content") or payload.get("text") or obj.get("text") or "")
+                    txt = redact_secrets(txt)
+                    if txt:
+                        msgs.append({"role": role, "text": txt, "ts": obj.get("timestamp")})
 
             if not msgs:
                 stats["skipped"] += 1
@@ -184,13 +190,15 @@ def watch_codex_cli(con, root: Path | None = None, workspace: str = "default") -
                 "workspace": workspace,
             })
             if ok and not str(info).startswith("censored-"):
-                _mark_mtime(con, chat_id, mtime, str(f))
+                _mark_mtime(con, chat_id, mtime, str(f), commit=False)
                 stats["new"] += 1
             else:
                 stats["skipped"] += 1
         except Exception as exc:
             print(f"[watchers.codex_cli] failed on {f}: {exc}", file=sys.stderr)
             stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -240,13 +248,15 @@ def watch_gemini_cli(con, root: Path | None = None, workspace: str = "default") 
                 "workspace": workspace,
             })
             if ok and not str(info).startswith("censored-"):
-                _mark_mtime(con, chat_id, mtime, str(f))
+                _mark_mtime(con, chat_id, mtime, str(f), commit=False)
                 stats["new"] += 1
             else:
                 stats["skipped"] += 1
         except Exception as exc:
             print(f"[watchers.gemini_cli] failed on {f}: {exc}", file=sys.stderr)
             stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -265,7 +275,10 @@ def _watch_vscdb(
     mtime_cache = _load_source_mtimes(con, source)
     for db_file in sorted(base.rglob("state.vscdb")):
         try:
+            wal_file = db_file.with_name(db_file.name + "-wal")
             mtime = db_file.stat().st_mtime
+            if wal_file.exists():
+                mtime = max(mtime, wal_file.stat().st_mtime)
             try:
                 existing_rows = con.execute(
                     "SELECT src_mtime FROM chats WHERE source = ? AND src_path = ? AND src_mtime IS NOT NULL",
@@ -325,7 +338,7 @@ def _watch_vscdb(
                         "workspace": workspace,
                     })
                     if ok and not str(info).startswith("censored-"):
-                        _mark_mtime(con, chat_id, mtime, str(db_file))
+                        _mark_mtime(con, chat_id, mtime, str(db_file), commit=False)
                         stats["new"] += 1
                     else:
                         stats["skipped"] += 1
@@ -335,6 +348,8 @@ def _watch_vscdb(
         except Exception as exc:
             print(f"[watchers.{source}] failed on {db_file}: {exc}", file=sys.stderr)
             stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -421,13 +436,15 @@ def watch_cline_tasks(
                     "messages": msgs,
                 })
                 if ok and not str(info).startswith("censored-"):
-                    _mark_mtime(con, chat_id, mtime, str(hist))
+                    _mark_mtime(con, chat_id, mtime, str(hist), commit=False)
                     stats["new"] += 1
                 else:
                     stats["skipped"] += 1
             except Exception as exc:
                 print(f"[watchers.{src_name}] failed on {hist}: {exc}", file=sys.stderr)
                 stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -487,13 +504,291 @@ def watch_lm_studio(con, root: Path | None = None, workspace: str = "default") -
                 "messages": msgs,
             })
             if ok and not str(info).startswith("censored-"):
-                _mark_mtime(con, chat_id, mtime, str(cf))
+                _mark_mtime(con, chat_id, mtime, str(cf), commit=False)
                 stats["new"] += 1
             else:
                 stats["skipped"] += 1
         except Exception as exc:
             print(f"[watchers.lm_studio] failed on {cf}: {exc}", file=sys.stderr)
             stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_jan_threads_dir() -> Path:
+    home = Path.home()
+    if sys.platform == "win32" or os.name == "nt":
+        appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        return appdata / "Jan" / "data" / "threads"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "Jan" / "data" / "threads"
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+    return xdg_data / "Jan" / "data" / "threads"
+
+
+def watch_jan(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Jan local conversations (<Jan>/data/threads/*/messages.jsonl + thread.json)."""
+    base = Path(root).expanduser() if root is not None else _default_jan_threads_dir()
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not base.exists():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "jan")
+    for msg_file in sorted(base.glob("*/messages.jsonl")):
+        try:
+            thread_dir = msg_file.parent
+            mtime = msg_file.stat().st_mtime
+            chat_id = f"jan:{thread_dir.name}"
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
+                stats["skipped"] += 1
+                continue
+            msgs = []
+            with msg_file.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    raw_role = str(obj.get("role") or "").lower()
+                    if raw_role not in ("user", "assistant", "human", "model"):
+                        continue
+                    role = "user" if raw_role in ("user", "human") else "assistant"
+                    txt = redact_secrets(_extract_text_content(obj.get("content") or obj.get("text") or ""))
+                    if txt:
+                        msgs.append({"role": role, "text": txt[:8000]})
+            if not msgs:
+                stats["skipped"] += 1
+                continue
+            title = ""
+            meta_file = thread_dir / "thread.json"
+            if meta_file.is_file():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(meta, dict):
+                        title = str(meta.get("title") or meta.get("metadata", {}).get("title") or "").strip()
+                except Exception:
+                    title = ""
+            if not title:
+                title = f"Jan: {msgs[0]['text'].splitlines()[0][:64]}"
+            ok, info = ingest_payload(con, {
+                "id": chat_id,
+                "source": "jan",
+                "title": title,
+                "workspace": workspace,
+                "messages": msgs,
+            })
+            if ok and not str(info).startswith("censored-"):
+                _mark_mtime(con, chat_id, mtime, str(msg_file), commit=False)
+                stats["new"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            print(f"[watchers.jan] failed on {msg_file}: {exc}", file=sys.stderr)
+            stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def watch_continue_dev(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Continue.dev session JSON logs (~/.continue/sessions/*.json)."""
+    base = Path(root).expanduser() if root is not None else (Path.home() / ".continue" / "sessions")
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not base.exists():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "continue-dev")
+    for sf in sorted(base.glob("*.json")):
+        if sf.name == "sessions.json":
+            continue
+        try:
+            mtime = sf.stat().st_mtime
+            chat_id = f"continue-dev:{sf.stem}"
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
+                stats["skipped"] += 1
+                continue
+            data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                stats["skipped"] += 1
+                continue
+            history = data.get("history") if isinstance(data.get("history"), list) else []
+            msgs = []
+            for item in history:
+                if not isinstance(item, dict):
+                    continue
+                m = item.get("message") if isinstance(item.get("message"), dict) else item
+                raw_role = str(m.get("role") or "").lower()
+                if raw_role not in ("user", "assistant", "human", "model"):
+                    continue
+                role = "user" if raw_role in ("user", "human") else "assistant"
+                txt = redact_secrets(_extract_text_content(m.get("content") or ""))
+                if txt:
+                    msgs.append({"role": role, "text": txt[:8000]})
+            if not msgs:
+                stats["skipped"] += 1
+                continue
+            title = str(data.get("title") or "").strip() or f"Continue: {msgs[0]['text'].splitlines()[0][:64]}"
+            ok, info = ingest_payload(con, {
+                "id": chat_id,
+                "source": "continue-dev",
+                "title": title,
+                "workspace": workspace,
+                "messages": msgs,
+            })
+            if ok and not str(info).startswith("censored-"):
+                _mark_mtime(con, chat_id, mtime, str(sf), commit=False)
+                stats["new"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            print(f"[watchers.continue_dev] failed on {sf}: {exc}", file=sys.stderr)
+            stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_open_webui_db() -> Path:
+    home = Path.home()
+    candidates = [
+        home / ".open-webui" / "webui.db",
+        _pick_config_dir(Path("open-webui/webui.db")),
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+def watch_open_webui(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Open WebUI / Ollama local conversations from SQLite webui.db (read-only)."""
+    target = Path(root).expanduser() if root is not None else _default_open_webui_db()
+    db_path = (target / "webui.db") if target.is_dir() else target
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not db_path.is_file():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "open-webui")
+    ro_con = None
+    try:
+        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con.row_factory = sqlite3.Row
+        rows = ro_con.execute("SELECT id, title, chat, updated_at FROM chat").fetchall()
+        for row in rows:
+            try:
+                raw_id = str(row["id"])
+                chat_id = f"open-webui:{raw_id}"
+                upd = float(row["updated_at"] or 0)
+                if _is_mtime_current(mtime_cache, chat_id, upd):
+                    stats["skipped"] += 1
+                    continue
+                payload = json.loads(row["chat"]) if isinstance(row["chat"], str) else {}
+                if not isinstance(payload, dict):
+                    stats["skipped"] += 1
+                    continue
+                raw_msgs = payload.get("messages")
+                if not isinstance(raw_msgs, list):
+                    hist_msgs = (payload.get("history") or {}).get("messages")
+                    raw_msgs = list(hist_msgs.values()) if isinstance(hist_msgs, dict) else []
+                msgs = []
+                for m in raw_msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    raw_role = str(m.get("role") or "").lower()
+                    if raw_role not in ("user", "assistant", "human", "model"):
+                        continue
+                    role = "user" if raw_role in ("user", "human") else "assistant"
+                    txt = redact_secrets(_extract_text_content(m.get("content") or ""))
+                    if txt:
+                        msgs.append({"role": role, "text": txt[:8000]})
+                if not msgs:
+                    stats["skipped"] += 1
+                    continue
+                title = str(row["title"] or payload.get("title") or "").strip() or f"Open WebUI: {msgs[0]['text'].splitlines()[0][:64]}"
+                ok, info = ingest_payload(con, {
+                    "id": chat_id,
+                    "source": "open-webui",
+                    "title": title,
+                    "workspace": workspace,
+                    "messages": msgs,
+                })
+                if ok and not str(info).startswith("censored-"):
+                    _mark_mtime(con, chat_id, upd, str(db_path), commit=False)
+                    stats["new"] += 1
+                else:
+                    stats["skipped"] += 1
+            except Exception as exc:
+                print(f"[watchers.open_webui] failed on chat row: {exc}", file=sys.stderr)
+                stats["failed"] += 1
+    except Exception as exc:
+        print(f"[watchers.open_webui] failed opening {db_path}: {exc}", file=sys.stderr)
+        stats["failed"] += 1
+    finally:
+        if ro_con is not None:
+            ro_con.close()
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def watch_kilo_code(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Kilo Code (VS Code) task conversations (api_conversation_history.json)."""
+    base = Path(root).expanduser() if root is not None else _pick_config_dir(Path("Code/User/globalStorage/kilocode.kilo-code/tasks"))
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not base.exists():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "kilo-code")
+    for hist in sorted(base.glob("*/api_conversation_history.json")):
+        try:
+            mtime = hist.stat().st_mtime
+            chat_id = f"kilo-code:{hist.parent.name}"
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
+                stats["skipped"] += 1
+                continue
+            raw = json.loads(hist.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, list) or not raw:
+                stats["skipped"] += 1
+                continue
+            msgs = []
+            for turn in raw:
+                if not isinstance(turn, dict):
+                    continue
+                role = "user" if turn.get("role") == "user" else "assistant"
+                content = turn.get("content")
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    parts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    text = "\n".join(x for x in parts if x).strip()
+                else:
+                    text = ""
+                clean_txt = redact_secrets(text.strip())
+                if clean_txt:
+                    msgs.append({"role": role, "text": clean_txt[:8000]})
+            if not msgs:
+                stats["skipped"] += 1
+                continue
+            title = f"Kilo Code: {msgs[0]['text'].splitlines()[0][:72]}"
+            ok, info = ingest_payload(con, {
+                "id": chat_id,
+                "source": "kilo-code",
+                "title": title,
+                "workspace": workspace,
+                "messages": msgs,
+            })
+            if ok and not str(info).startswith("censored-"):
+                _mark_mtime(con, chat_id, mtime, str(hist), commit=False)
+                stats["new"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            print(f"[watchers.kilo_code] failed on {hist}: {exc}", file=sys.stderr)
+            stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
     return stats
 
 
@@ -538,8 +833,16 @@ def run_all_watchers(
             include_cline=("cline" not in off),
             include_roo_code=("roo_code" not in off),
         )
+    if "kilo_code" not in off:
+        out["kilo_code"] = watch_kilo_code(con, root=r.get("kilo_code"), workspace=workspace)
+    if "continue_dev" not in off:
+        out["continue_dev"] = watch_continue_dev(con, root=r.get("continue_dev"), workspace=workspace)
     if "lm_studio" not in off:
         out["lm_studio"] = watch_lm_studio(con, root=r.get("lm_studio"), workspace=workspace)
+    if "jan" not in off:
+        out["jan"] = watch_jan(con, root=r.get("jan"), workspace=workspace)
+    if "open_webui" not in off:
+        out["open_webui"] = watch_open_webui(con, root=r.get("open_webui"), workspace=workspace)
     return out
 
 
@@ -561,7 +864,11 @@ def get_watcher_targets(
         ("windsurf", "Windsurf", _pick_config_dir(Path("Windsurf/User/workspaceStorage")), "state.vscdb"),
         ("cline", "Cline", _pick_config_dir(Path("Code/User/globalStorage/saoudrizwan.claude-dev/tasks")), "api_conversation_history.json"),
         ("roo_code", "Roo Code", _pick_config_dir(Path("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks")), "api_conversation_history.json"),
+        ("kilo_code", "Kilo Code", _pick_config_dir(Path("Code/User/globalStorage/kilocode.kilo-code/tasks")), "api_conversation_history.json"),
+        ("continue_dev", "Continue.dev", home / ".continue" / "sessions", "*.json"),
         ("lm_studio", "LM Studio", home / ".lmstudio" / "conversations", "*.conversation.json"),
+        ("jan", "Jan (Local LM)", _default_jan_threads_dir(), "*/messages.jsonl"),
+        ("open_webui", "Open WebUI (Ollama)", _default_open_webui_db(), "webui.db"),
     ]
     out = []
     for cid, name, default_p, pat in specs:

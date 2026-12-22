@@ -252,11 +252,26 @@ def get_trello_board(
         (*params, min(300, max(1, int(limit or 100)))),
     ).fetchall()
 
-    # Map note_id -> task_status for dependency resolution
-    all_status_map = {
-        int(r["id"]): str(r["task_status"] or "").lower()
-        for r in con.execute("SELECT id, task_status FROM memory_notes WHERE status='active'").fetchall()
-    }
+    # Map note_id -> task_status only for dependency IDs referenced by the visible rows
+    needed_dep_ids: set[int] = set()
+    parsed_deps: dict[int, list[int]] = {}
+    for r in rows:
+        rid = int(r["id"])
+        deps = normalize_depends_on(r["depends_on_json"])
+        parsed_deps[rid] = deps
+        needed_dep_ids.update(deps)
+
+    all_status_map: dict[int, str] = {}
+    if needed_dep_ids:
+        dep_list = sorted(needed_dep_ids)
+        for off in range(0, len(dep_list), 500):
+            batch = dep_list[off : off + 500]
+            ph = ",".join("?" for _ in batch)
+            for r in con.execute(
+                f"SELECT id, task_status FROM memory_notes WHERE status='active' AND id IN ({ph})",
+                tuple(batch),
+            ).fetchall():
+                all_status_map[int(r["id"])] = str(r["task_status"] or "").lower()
 
     columns: dict[str, list[dict[str, Any]]] = {
         "backlog": [],
@@ -272,7 +287,7 @@ def get_trello_board(
     for r in rows:
         gv = str(r["gluon_vertex"] or "").strip().lower()
         st = str(r["task_status"] or "").strip().lower()
-        deps = normalize_depends_on(r["depends_on_json"])
+        deps = parsed_deps.get(int(r["id"]), [])
         unmet_deps = [d for d in deps if all_status_map.get(d) != "done"]
 
         item = {

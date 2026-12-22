@@ -949,8 +949,8 @@ class ClipboardPackager:
     def _table_exists(self, table_name: str) -> bool:
         try:
             from .db import table_exists_any
-            return table_exists_any(self.conn, table_name)
-        except Exception:
+            return table_exists_any(self.con, table_name)
+        except (ImportError, sqlite3.Error):
             try:
                 cur = self._cursor()
                 row = cur.execute(

@@ -67,7 +67,13 @@ from .topics import _words, assign_new_chats_to_topics, recluster
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _start_worker()
-    yield
+    try:
+        yield
+    finally:
+        try:
+            _QUERY_EMBED_POOL.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
 
 _APP_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").is_file() else "0.0.0"
@@ -742,6 +748,74 @@ def _ts_prefix() -> str:
     return datetime.datetime.now().strftime("[%H:%M:%S]")
 
 
+from collections import deque as _deque
+
+_MCP_TOKEN_LOCK = threading.Lock()
+_MCP_TOKEN_STATS: dict[str, object] = {
+    "calls": 0,
+    "est_in_tok": 0,
+    "est_out_tok": 0,
+    "recent": _deque(maxlen=30),
+    "heaviest": [],
+}
+
+
+def _mcp_record_and_attach_tokens(
+    payload: object,
+    resp: object,
+    *,
+    method: str,
+    meta: str,
+    dt_ms: float,
+    route: str = "/mcp",
+) -> str:
+    """Estimate in/out tokens for an MCP call, attach _meta.token_estimate, and update rolling stats."""
+    import json as _json
+    try:
+        in_chars = len(_json.dumps(payload, ensure_ascii=False, default=str)) if payload is not None else 0
+    except Exception:
+        in_chars = 0
+    try:
+        out_chars = len(_json.dumps(resp, ensure_ascii=False, default=str)) if resp is not None else 0
+    except Exception:
+        out_chars = 0
+    est_in_tok = max(0, round(in_chars / 3.8))
+    est_out_tok = max(0, round(out_chars / 3.8))
+
+    if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+        res_meta = resp["result"].setdefault("_meta", {})
+        if isinstance(res_meta, dict):
+            res_meta["token_estimate"] = {
+                "est_in_tok": est_in_tok,
+                "est_out_tok": est_out_tok,
+                "in_chars": in_chars,
+                "out_chars": out_chars,
+            }
+
+    entry = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "route": route,
+        "method": method,
+        "meta": meta.strip(),
+        "dt_ms": round(dt_ms, 1),
+        "est_in_tok": est_in_tok,
+        "est_out_tok": est_out_tok,
+        "out_chars": out_chars,
+    }
+    with _MCP_TOKEN_LOCK:
+        _MCP_TOKEN_STATS["calls"] = int(_MCP_TOKEN_STATS["calls"]) + 1
+        _MCP_TOKEN_STATS["est_in_tok"] = int(_MCP_TOKEN_STATS["est_in_tok"]) + est_in_tok
+        _MCP_TOKEN_STATS["est_out_tok"] = int(_MCP_TOKEN_STATS["est_out_tok"]) + est_out_tok
+        recent_dq = _MCP_TOKEN_STATS["recent"]
+        recent_dq.append(entry)  # type: ignore[attr-defined]
+        heaviest: list[dict] = list(_MCP_TOKEN_STATS["heaviest"])  # type: ignore[arg-type]
+        heaviest.append(entry)
+        heaviest.sort(key=lambda r: r.get("est_out_tok", 0), reverse=True)
+        _MCP_TOKEN_STATS["heaviest"] = heaviest[:10]
+
+    return f" tok_in=~{est_in_tok} tok_out=~{est_out_tok}"
+
+
 @app.delete("/mcp")
 def mcp_delete_session():
     """Acknowledge MCP Streamable HTTP session termination cleanly."""
@@ -781,7 +855,8 @@ def mcp_http(request: Request, payload: dict = Body(...)):
     err_info = _mcp_extract_error_text(resp)
     is_err = bool(err_info)
     err_part = f" {err_info}" if err_info else ""
-    print(f"{_ts_prefix()} [mcp{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+    tok_part = _mcp_record_and_attach_tokens(payload, resp, method=method, meta=meta, dt_ms=dt_ms, route="/mcp")
+    print(f"{_ts_prefix()} [mcp{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms has_resp={resp is not None}{tok_part}{err_part}", flush=True)
     if dt_ms >= 2000.0:
         print(f"{_ts_prefix()} [mcp:slow{tag_suffix}] method={method}{meta} ro={bool(share_key)} dt={dt_ms:.1f}ms{err_part}", flush=True)
     elif is_err:
@@ -834,7 +909,8 @@ def mcp_readonly_http(request: Request, payload: dict = Body(...)):
     dt_ms = (time.perf_counter() - t0) * 1000.0
     err_info = _mcp_extract_error_text(resp)
     err_part = f" {err_info}" if err_info else ""
-    print(f"{_ts_prefix()} [mcp/ro{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+    tok_part = _mcp_record_and_attach_tokens(payload, resp, method=method, meta=meta, dt_ms=dt_ms, route="/mcp/readonly")
+    print(f"{_ts_prefix()} [mcp/ro{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms has_resp={resp is not None}{tok_part}{err_part}", flush=True)
     if dt_ms >= 2000.0:
         print(f"{_ts_prefix()} [mcp/ro:slow{tag_suffix}] method={method}{meta} ro=True dt={dt_ms:.1f}ms{err_part}", flush=True)
     elif err_info:
@@ -910,7 +986,8 @@ def _register_scoped_mcp_routes(tier: str):
         dt_ms = (time.perf_counter() - t0) * 1000.0
         err_info = _mcp_extract_error_text(resp)
         err_part = f" {err_info}" if err_info else ""
-        print(f"{_ts_prefix()} [mcp/{tier}{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}{err_part}", flush=True)
+        tok_part = _mcp_record_and_attach_tokens(payload, resp, method=method, meta=meta, dt_ms=dt_ms, route=route_path)
+        print(f"{_ts_prefix()} [mcp/{tier}{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms has_resp={resp is not None}{tok_part}{err_part}", flush=True)
         if dt_ms >= 2000.0:
             print(f"{_ts_prefix()} [mcp/{tier}:slow{tag_suffix}] method={method}{meta} dt={dt_ms:.1f}ms{err_part}", flush=True)
         elif err_info:
@@ -923,6 +1000,21 @@ def _register_scoped_mcp_routes(tier: str):
 
 for _mcp_tier in ("chats", "canvases", "files", "git"):
     _register_scoped_mcp_routes(_mcp_tier)
+
+
+@app.get("/api/mcp/stats")
+def api_mcp_token_stats():
+    """Return rolling MCP call counts, estimated tokens in/out, recent calls, and heaviest calls."""
+    with _MCP_TOKEN_LOCK:
+        return {
+            "ok": True,
+            "calls": _MCP_TOKEN_STATS["calls"],
+            "est_in_tok": _MCP_TOKEN_STATS["est_in_tok"],
+            "est_out_tok": _MCP_TOKEN_STATS["est_out_tok"],
+            "est_total_tok": int(_MCP_TOKEN_STATS["est_in_tok"]) + int(_MCP_TOKEN_STATS["est_out_tok"]),
+            "heaviest": list(_MCP_TOKEN_STATS["heaviest"]),  # type: ignore[arg-type]
+            "recent": list(_MCP_TOKEN_STATS["recent"]),  # type: ignore[arg-type]
+        }
 
 
 # ── Optional Companion dev_runner_mcp Reverse Proxy (/mcp/dev) ───────────
@@ -2321,6 +2413,85 @@ def censor_chat(body: dict = Body(...), con=Depends(get_con)):
     return {"ok": True, "chat_id": resolved_id, "censored": True}
 
 
+@app.delete("/api/chat/{chat_id}")
+def delete_chat(chat_id: str, con=Depends(get_con)):
+    """Deletes a chat and all dependent records/files. Does NOT blacklist future ingestion."""
+    chat_id = chat_id.strip()
+    row = con.execute("SELECT id FROM chats WHERE id=?", (chat_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+    safe_roots = (CANVASES_DIR.resolve(), ROOT.resolve())
+    existing_tables = {
+        r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+    # 1. Delete canvas files (only within allowed roots)
+    canvas_rows = con.execute("SELECT id, file_path FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()
+    canvas_ids = [r["id"] for r in canvas_rows]
+    for cr in canvas_rows:
+        fp = cr["file_path"]
+        if fp:
+            try:
+                p = Path(fp).resolve()
+                if not any(p.is_relative_to(base) for base in safe_roots):
+                    continue
+                if p.is_file():
+                    p.unlink()
+                meta_p = p.with_name(p.stem + ".meta.json")
+                if meta_p.is_file():
+                    meta_p.unlink()
+            except OSError as exc:
+                logger.warning("Failed to unlink canvas file %s during delete: %s", fp, exc)
+
+    # 2. Canvas dependent records
+    if canvas_ids:
+        ph = ",".join("?" for _ in canvas_ids)
+        if "canvas_versions" in existing_tables:
+            con.execute(f"DELETE FROM canvas_versions WHERE canvas_id IN ({ph})", tuple(canvas_ids))
+        if "canvas_patch_events" in existing_tables:
+            con.execute(f"DELETE FROM canvas_patch_events WHERE canvas_id IN ({ph})", tuple(canvas_ids))
+
+    # 3. Media assets (also removes stored files)
+    if "media_assets" in existing_tables:
+        try:
+            from .media_store import delete_media_asset
+            media_ids = [r[0] for r in con.execute("SELECT id FROM media_assets WHERE chat_id=?", (chat_id,)).fetchall()]
+            for mid in media_ids:
+                delete_media_asset(con, mid)
+        except Exception as exc:
+            logger.warning("Failed to delete media_assets during delete for %s: %s", chat_id, exc)
+
+    # 4. FTS index entries for chunks
+    if "chunks_fts" in existing_tables:
+        try:
+            chunk_rows = con.execute("SELECT id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
+            if chunk_rows:
+                cids_del = [int(r[0]) for r in chunk_rows]
+                texts_del = reconstruct_chunks(con, cids_del)
+                con.executemany(
+                    "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
+                    [(cid_d, texts_del.get(cid_d, ""), chat_id) for cid_d in cids_del],
+                )
+        except Exception as exc:
+            logger.warning("Failed to prune chunks_fts during delete for %s: %s", chat_id, exc)
+
+    # 5. Any table with a chat_id column (messages, chunks, drafts, scribe_entries,
+    #    topic membership, geo edges, etc.)
+    for table in sorted(existing_tables):
+        if table in ("chats", "chunks_fts", "sqlite_sequence"):
+            continue
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "chat_id" in cols:
+            con.execute(f"DELETE FROM {table} WHERE chat_id=?", (chat_id,))
+
+    # 6. The chat row itself
+    con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+    con.commit()
+    _bump_rev()
+    return {"ok": True, "chat_id": chat_id, "deleted": True}
+
+
 
 def _ensure_scribe_table(con):
     con.execute(
@@ -2706,6 +2877,31 @@ def canvas_detail(canvas_id: str, con=Depends(get_con)):
     return dict(row)
 
 
+@app.get("/api/canvas/{canvas_id}/export")
+def api_canvas_export(
+    canvas_id: str,
+    format: str = "pdf",
+    engine: str = "auto",
+    con=Depends(get_con),
+):
+    from .doc_export import export_document
+    res = export_document(con=con, canvas_id=canvas_id, fmt=format, engine=engine)
+    if not res.get("ok"):
+        err = str(res.get("error") or "Export failed")
+        raise HTTPException(404 if "not found" in err.lower() else 400, err)
+    out_file = Path(res["path"])
+    media_types = {
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "html": "text/html; charset=utf-8",
+    }
+    return FileResponse(
+        path=str(out_file),
+        media_type=media_types.get(res.get("format", "pdf"), "application/octet-stream"),
+        filename=out_file.name,
+    )
+
+
 @app.get("/api/canvas/{canvas_id}/outline")
 def api_canvas_outline(canvas_id: str, con=Depends(get_con)):
     from .canvas_tree import get_canvas_outline
@@ -2751,6 +2947,52 @@ def api_canvas_patches_pending(since_seq: int = 0, limit: int = 20, con=Depends(
     """Lightweight poll endpoint for the Chrome extension CanvasPatchBridge to receive surgical MCP patches."""
     from .canvas_tree import list_pending_canvas_patches
     return list_pending_canvas_patches(con, since_seq=since_seq, limit=limit)
+
+
+@app.post("/api/dom-snapshot/save")
+async def api_dom_snapshot_save(request: Request):
+    """Save a stripped DOM snapshot from the Chrome extension into data/exports/dom_samples/."""
+    from .dom_snapshot import save_dom_snapshot
+    body = await request.json()
+    return save_dom_snapshot(
+        html=str(body.get("html") or ""),
+        url=str(body.get("url") or ""),
+        host=str(body.get("host") or ""),
+        title=str(body.get("title") or ""),
+        selector=str(body.get("selector") or "main"),
+        learned_rule=body.get("learned_rule"),
+        extracted_preview=body.get("extracted_preview"),
+        req_id=str(body.get("req_id") or ""),
+    )
+
+
+@app.get("/api/dom-snapshot/list")
+def api_dom_snapshot_list(limit: int = 25, host: str = ""):
+    """List saved DOM snapshots in data/exports/dom_samples/."""
+    from .dom_snapshot import list_dom_snapshots
+    return list_dom_snapshots(limit=limit, host_filter=host)
+
+
+@app.get("/api/dom-snapshot/pending")
+async def api_dom_snapshot_pending(wait_s: float = 0.0):
+    """Return pending live DOM capture requests queued by the MCP server (supports optional long-poll)."""
+    from .dom_snapshot import list_pending_dom_requests
+    if wait_s and wait_s > 0:
+        return await asyncio.to_thread(list_pending_dom_requests, wait_s=wait_s)
+    return list_pending_dom_requests()
+
+
+@app.post("/api/dom-snapshot/request")
+async def api_dom_snapshot_request(request: Request):
+    """Request a live DOM snapshot from an open Chrome tab via the extension."""
+    from .dom_snapshot import request_live_dom_snapshot
+    body = await request.json() if await request.body() else {}
+    return await asyncio.to_thread(
+        request_live_dom_snapshot,
+        host_filter=str(body.get("host_filter") or body.get("host") or body.get("url") or ""),
+        selector=str(body.get("selector") or ""),
+        timeout_s=float(body.get("timeout_s") or 6.0),
+    )
 
 
 _GENERIC_REL_STOPWORDS: frozenset[str] = frozenset({
@@ -3283,6 +3525,207 @@ _OPTIONAL_DEPS: dict[str, dict[str, str]] = {
 }
 
 
+@app.get("/api/reviews/modes")
+def api_get_review_modes():
+    """Return approval mode ('auto' or 'review') for memory, board, file, and canvas writes."""
+    from .db import get_all_write_modes
+    return {"ok": True, "modes": get_all_write_modes()}
+
+
+@app.post("/api/reviews/modes")
+def api_set_review_mode(body: dict = Body(default={})):
+    """Update approval mode for one scope ('memory', 'board', 'file', 'canvas')."""
+    from .db import WRITE_MODE_SCOPES, get_all_write_modes, set_write_mode
+    scope = str(body.get("scope") or "").strip().lower()
+    mode = str(body.get("mode") or "").strip().lower()
+    if scope not in WRITE_MODE_SCOPES:
+        raise HTTPException(status_code=400, detail=f"scope must be one of {list(WRITE_MODE_SCOPES)}")
+    if mode not in ("auto", "review"):
+        raise HTTPException(status_code=400, detail="mode must be 'auto' or 'review'")
+    saved = set_write_mode(scope, mode)
+    return {"ok": True, "scope": scope, "mode": saved, "modes": get_all_write_modes()}
+
+
+@app.get("/api/memory/write-mode")
+def api_get_memory_write_mode():
+    """Return current AI memory write mode ('auto' or 'review')."""
+    from .db import get_memory_write_mode
+    return {"ok": True, "mode": get_memory_write_mode()}
+
+
+@app.post("/api/memory/write-mode")
+def api_set_memory_write_mode(body: dict = Body(default={})):
+    """Set AI memory write mode ('auto' commits immediately, 'review' stages in queue)."""
+    from .db import set_memory_write_mode
+    mode = str(body.get("mode") or "").strip().lower()
+    if mode not in ("auto", "review"):
+        raise HTTPException(status_code=400, detail="mode must be 'auto' or 'review'")
+    saved = set_memory_write_mode(mode)
+    return {"ok": True, "mode": saved}
+
+
+@app.get("/api/memory/pending")
+def api_list_pending_memory_writes(con=Depends(get_con)):
+    """List AI memory writes awaiting human approval, with unified diff vs existing note."""
+    from .db import ensure_pending_memory_writes_schema
+    from .diff_merge import compute_unified_diff
+    ensure_pending_memory_writes_schema(con)
+    rows = con.execute(
+        "SELECT id, title, content, tags, category, entity_key, workspace, status, created FROM pending_memory_writes WHERE status='pending' ORDER BY id DESC LIMIT 200"
+    ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        existing = None
+        ek = (d.get("entity_key") or "").strip()
+        ws = (d.get("workspace") or "default").strip() or "default"
+        try:
+            if ek:
+                existing = con.execute(
+                    "SELECT id, title, content FROM memory_notes WHERE entity_key=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                    (ek,),
+                ).fetchone()
+            if existing is None and d.get("title"):
+                existing = con.execute(
+                    "SELECT id, title, content FROM memory_notes WHERE lower(title)=lower(?) AND COALESCE(workspace,'default')=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                    (d["title"], ws),
+                ).fetchone()
+        except Exception:
+            existing = None
+        old_text = str(existing["content"] or "") if existing else ""
+        new_text = str(d.get("content") or "")
+        diff = compute_unified_diff(
+            old_text,
+            new_text,
+            from_label=f"existing#{existing['id']}" if existing else "/dev/null (new note)",
+            to_label=f"pending#{d['id']}",
+        )
+        d["is_update"] = existing is not None
+        d["existing_id"] = int(existing["id"]) if existing else None
+        d["added_lines"] = diff["added_lines"]
+        d["removed_lines"] = diff["removed_lines"]
+        d["unified_diff"] = diff["unified_diff"]
+        items.append(d)
+    return {"ok": True, "items": items}
+
+
+@app.post("/api/memory/pending/{pending_id}/approve")
+def api_approve_pending_memory_write(pending_id: int, con=Depends(get_con)):
+    """Approve and commit a staged AI memory write into memory_notes."""
+    import json
+    from datetime import datetime, timezone
+    from .db import ensure_pending_memory_writes_schema
+    from .mcp_server import _call_tool
+    ensure_pending_memory_writes_schema(con)
+    row = con.execute(
+        "SELECT id, payload_json FROM pending_memory_writes WHERE id=? AND status='pending'",
+        (pending_id,),
+    ).fetchone()
+    # Release any implicit transaction on this request connection BEFORE _call_tool
+    # opens its own connection and executes BEGIN IMMEDIATE (prevents self-deadlock!).
+    con.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="Pending write not found or already reviewed")
+    payload = json.loads(row["payload_json"] or "{}")
+    payload["_approved"] = True
+    res = _call_tool("save_memory_note", payload)
+    if isinstance(res, dict) and res.get("error"):
+        return {"ok": False, "pending_id": pending_id, "error": res["error"]}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    con.execute("UPDATE pending_memory_writes SET status='approved', reviewed_at=? WHERE id=?", (now, pending_id))
+    con.commit()
+    return {"ok": True, "pending_id": pending_id, "result": res}
+
+
+@app.post("/api/memory/pending/approve-all")
+def api_approve_all_pending_memory_writes(con=Depends(get_con)):
+    """Approve and commit all pending AI memory writes."""
+    import json
+    from datetime import datetime, timezone
+    from .db import ensure_pending_memory_writes_schema
+    from .mcp_server import _call_tool
+    ensure_pending_memory_writes_schema(con)
+    rows = con.execute(
+        "SELECT id, payload_json FROM pending_memory_writes WHERE status='pending' ORDER BY id ASC"
+    ).fetchall()
+    # Release any implicit transaction before _call_tool opens its own writer connection!
+    con.commit()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    approved = 0
+    errors = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+            payload["_approved"] = True
+            res = _call_tool("save_memory_note", payload)
+            if isinstance(res, dict) and res.get("error"):
+                errors.append({"id": int(row["id"]), "error": res["error"]})
+                continue
+            con.execute("UPDATE pending_memory_writes SET status='approved', reviewed_at=? WHERE id=?", (now, int(row["id"])))
+            con.commit()
+            approved += 1
+        except Exception as exc:
+            errors.append({"id": int(row["id"]), "error": str(exc)})
+            try:
+                con.rollback()
+            except Exception:
+                pass
+    return {"ok": True, "approved": approved, "errors": errors}
+
+
+@app.post("/api/memory/pending/reject-all")
+def api_reject_all_pending_memory_writes(con=Depends(get_con)):
+    """Reject all pending AI memory writes without committing them."""
+    from datetime import datetime, timezone
+    from .db import ensure_pending_memory_writes_schema
+    ensure_pending_memory_writes_schema(con)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur = con.execute(
+        "UPDATE pending_memory_writes SET status='rejected', reviewed_at=? WHERE status='pending'",
+        (now,),
+    )
+    con.commit()
+    return {"ok": True, "rejected": int(cur.rowcount or 0)}
+
+
+@app.post("/api/memory/pending/{pending_id}/reject")
+def api_reject_pending_memory_write(pending_id: int, con=Depends(get_con)):
+    """Reject a staged AI memory write without committing it."""
+    from datetime import datetime, timezone
+    from .db import ensure_pending_memory_writes_schema
+    ensure_pending_memory_writes_schema(con)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur = con.execute(
+        "UPDATE pending_memory_writes SET status='rejected', reviewed_at=? WHERE id=? AND status='pending'",
+        (now, pending_id),
+    )
+    con.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Pending write not found or already reviewed")
+    return {"ok": True, "pending_id": pending_id, "status": "rejected"}
+
+
+@app.get("/api/staged-edits")
+def api_list_staged_edits(path: str = "", agent_id: str = ""):
+    """List pending/conflicted staged local file edits from self_dev."""
+    from .self_dev import list_staged_edits
+    return list_staged_edits(path=path or None, agent_id=agent_id or None)
+
+
+@app.post("/api/staged-edits/{staged_id}/apply")
+def api_apply_staged_edit(staged_id: str):
+    """Apply a staged local file edit by its staged_id."""
+    from .self_dev import apply_staged_edit
+    return apply_staged_edit(staged_id=staged_id)
+
+
+@app.post("/api/staged-edits/{staged_id}/drop")
+def api_drop_staged_edit(staged_id: str):
+    """Discard a staged local file edit by its staged_id."""
+    from .self_dev import drop_staged_edit
+    return drop_staged_edit(staged_id=staged_id)
+
+
 @app.get("/api/system/optional-deps")
 def api_get_optional_deps():
     """Return install status for allowlisted optional desktop dependencies."""
@@ -3622,6 +4065,9 @@ def api_save_hosted_app(body: dict = Body(default={}), con=Depends(get_con)):
         artifact_type=str(body.get("artifact_type") or body.get("type") or ""),
         chat_id=str(body.get("chat_id") or ""),
         workspace=str(body.get("workspace") or "default"),
+        project_name=str(body.get("project_name") or ""),
+        tags=body.get("tags"),
+        summary=str(body.get("summary") or ""),
     )
     if res.get("error"):
         raise HTTPException(400, res["error"])
@@ -3646,11 +4092,37 @@ def app_harness_view(canvas_id: str, request: Request, con=Depends(get_con)):
 
 
 @app.get("/app/{canvas_id}/raw")
-def app_harness_raw(canvas_id: str, request: Request, con=Depends(get_con)):
+def app_harness_raw(canvas_id: str, request: Request, flash_line: int = 0, flash_text: str = "", con=Depends(get_con)):
     from .app_harness import detect_artifact_type, mime_for_canvas
     canvas, _readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
     body = str(canvas.get("content") or "")
     atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
+    if atype == "html" and (flash_line > 0 or (flash_text or "").strip()):
+        total_lines = max(1, body.count("\n") + 1)
+        fl_json = json.dumps({"line": int(flash_line or 0), "total": total_lines, "text": (flash_text or "").strip()[:120]})
+        inject = (
+            "<style>@keyframes _ccFlash{0%{outline:2px solid #38bdf8;background-color:rgba(56,189,248,0.28);}"
+            "100%{outline:2px solid transparent;background-color:transparent;}}"
+            "._cc-flash{animation:_ccFlash 1.8s ease-out;}</style>"
+            f"<script>(function(){{var h={fl_json};function run(){{var target=null;"
+            "if(h.text){var needle=h.text.toLowerCase();var els=document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,tr,section,article,div,span');"
+            "var bestLen=1e9;for(var i=0;i<els.length;i++){var el=els[i];if(el.closest('script,style'))continue;"
+            "var t=(el.textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();"
+            "if(t.indexOf(needle)!==-1&&t.length<bestLen){target=el;bestLen=t.length;}}}"
+            "if(target){target.scrollIntoView({behavior:'smooth',block:'center'});target.classList.add('_cc-flash');"
+            "setTimeout(function(){target.classList.remove('_cc-flash');},1900);}"
+            "else if(h.line>0){var ratio=Math.max(0,Math.min(1,(h.line-1)/Math.max(1,h.total)));"
+            "var y=Math.max(0,Math.round(ratio*document.documentElement.scrollHeight-window.innerHeight*0.35));"
+            "window.scrollTo({top:y,behavior:'smooth'});}}"
+            "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',function(){setTimeout(run,80);});}"
+            "else{setTimeout(run,80);}}})();</script>"
+        )
+        low_body = body.lower()
+        idx_close = low_body.rfind("</body>")
+        if idx_close >= 0:
+            body = body[:idx_close] + inject + body[idx_close:]
+        else:
+            body = body + inject
     return Response(
         content=body,
         media_type=mime_for_canvas(atype),
@@ -3664,7 +4136,7 @@ def app_harness_raw(canvas_id: str, request: Request, con=Depends(get_con)):
 
 @app.get("/api/app/{canvas_id}/meta")
 def api_app_harness_meta(canvas_id: str, request: Request, con=Depends(get_con)):
-    from .app_harness import compute_content_hash, detect_artifact_type, list_canvas_versions, touch_canvas_viewer
+    from .app_harness import compute_content_hash, detect_artifact_type, get_canvas_spotlight, list_canvas_versions, touch_canvas_viewer
     canvas, readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
     touch_canvas_viewer(canvas["id"])
     body = str(canvas.get("content") or "")
@@ -3681,6 +4153,7 @@ def api_app_harness_meta(canvas_id: str, request: Request, con=Depends(get_con))
         "readonly": readonly,
         "version_count": len(vers),
         "latest_version": vers[0]["version_num"] if vers else 0,
+        "spotlight": get_canvas_spotlight(canvas["id"]),
     }
 
 
@@ -3692,10 +4165,110 @@ def api_app_harness_versions(canvas_id: str, request: Request, limit: int = 50, 
     return {"ok": True, "canvas_id": canvas["id"], "readonly": readonly, "versions": vers}
 
 
+@app.get("/api/app/{canvas_id}/diff")
+def api_app_harness_diff(
+    canvas_id: str,
+    request: Request,
+    from_v: int = 0,
+    to_v: int = 0,
+    con=Depends(get_con),
+):
+    """Return a unified diff (.patch) between any two canvas versions (defaults to prev -> latest)."""
+    from .app_harness import _cv_versions_table, ensure_canvas_versions_schema, list_canvas_versions
+    from .diff_merge import compute_unified_diff
+
+    canvas, _ro, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    cid = canvas["id"]
+    ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
+    vers = list_canvas_versions(con, cid, limit=100)
+    if not vers:
+        return {"ok": True, "canvas_id": cid, "has_changes": False, "unified_diff": "", "versions": []}
+
+    def _ver_text(vnum: int) -> tuple[str, str]:
+        row = con.execute(
+            f"SELECT content, content_hash FROM {tbl} WHERE canvas_id=? AND version_num=? LIMIT 1",
+            (cid, vnum),
+        ).fetchone()
+        if not row:
+            return "", ""
+        return str(row["content"] or ""), str(row["content_hash"] or "")
+
+    eff_to = int(to_v) if to_v else int(vers[0]["version_num"])
+    if from_v:
+        eff_from = int(from_v)
+    elif len(vers) >= 2:
+        eff_from = int(vers[1]["version_num"])
+    else:
+        eff_from = eff_to
+
+    old_text, old_hash = _ver_text(eff_from)
+    new_text, new_hash = _ver_text(eff_to)
+    diff = compute_unified_diff(
+        old_text,
+        new_text,
+        from_label=f"{cid}@v{eff_from} ({old_hash[:8]})",
+        to_label=f"{cid}@v{eff_to} ({new_hash[:8]})",
+    )
+    return {
+        "ok": True,
+        "canvas_id": cid,
+        "from_v": eff_from,
+        "to_v": eff_to,
+        "from_hash": old_hash,
+        "to_hash": new_hash,
+        **diff,
+    }
+
+
+@app.post("/api/app/{canvas_id}/merge")
+def api_app_harness_merge(canvas_id: str, request: Request, body: dict = Body(default={}), con=Depends(get_con)):
+    """Run a 3-way merge (base, ours=current, theirs=incoming) for a canvas."""
+    from .app_harness import _cv_versions_table, ensure_canvas_versions_schema
+    from .diff_merge import three_way_merge
+
+    canvas, _ro, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
+    cid = canvas["id"]
+    ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
+
+    ours_text = str(canvas.get("content") or "")
+    theirs_text = str(body.get("theirs_content") if "theirs_content" in body else body.get("incoming_content") or "")
+    if "base_content" in body:
+        base_text = str(body.get("base_content") or "")
+    elif body.get("base_version"):
+        brow = con.execute(
+            f"SELECT content FROM {tbl} WHERE canvas_id=? AND version_num=? LIMIT 1",
+            (cid, int(body["base_version"])),
+        ).fetchone()
+        base_text = str(brow["content"] or "") if brow else ours_text
+    else:
+        base_text = ours_text
+
+    res = three_way_merge(
+        base_text,
+        ours_text,
+        theirs_text,
+        ours_label=f"ours ({cid})",
+        theirs_label=str(body.get("theirs_label") or "theirs (incoming)"),
+    )
+    return {"ok": True, "canvas_id": cid, "current_hash": canvas.get("content_hash", ""), **res}
+
+
 @app.post("/api/app/{canvas_id}/restore/{version_num}")
 def api_app_harness_restore(canvas_id: str, version_num: int, con=Depends(get_con)):
     from .app_harness import restore_canvas_version
     res = restore_canvas_version(con, canvas_id, int(version_num))
+    if res.get("error"):
+        raise HTTPException(404, res["error"])
+    return res
+
+
+@app.post("/api/app/{canvas_id}/fork/{version_num}")
+def api_app_harness_fork(canvas_id: str, version_num: int, body: dict = Body(default={}), con=Depends(get_con)):
+    from .app_harness import fork_canvas_version
+    new_title = str((body or {}).get("title") or "").strip()
+    res = fork_canvas_version(con, canvas_id, int(version_num), new_title=new_title)
     if res.get("error"):
         raise HTTPException(404, res["error"])
     return res
@@ -3730,6 +4303,29 @@ def api_app_harness_open_popup(canvas_id: str, request: Request, con=Depends(get
         return {"ok": True, "url": url, "title": title}
     except Exception as exc:
         return {"ok": False, "url": url, "error": str(exc)}
+
+
+@app.post("/api/app/{canvas_id}/focus")
+def api_app_harness_focus(canvas_id: str, body: dict = Body(default={}), con=Depends(get_con)):
+    """Focus/open a specific canvas window and scroll/highlight a target line, range, list of lines, or query."""
+    from .app_harness import focus_canvas_spotlight
+    raw_lines = body.get("lines")
+    lines_list = [int(x) for x in raw_lines if isinstance(x, (int, str)) and str(x).isdigit()] if isinstance(raw_lines, list) else None
+    res = focus_canvas_spotlight(
+        con,
+        canvas_id,
+        line=int(body.get("line") or 0),
+        end_line=int(body.get("end_line") or 0),
+        lines=lines_list,
+        query=str(body.get("query") or ""),
+        node_title=str(body.get("node_title") or ""),
+        note=str(body.get("note") or ""),
+        highlight=bool(body.get("highlight", True)),
+        clear=bool(body.get("clear", False)),
+    )
+    if not res.get("ok"):
+        raise HTTPException(404, res.get("error") or f"Canvas not found: {canvas_id}")
+    return res
 
 
 @app.post("/api/app/{canvas_id}/share-link")
@@ -5806,33 +6402,38 @@ async def search_stream(
             })
             return
 
-        con = connect()
+        def _run_search_stage(stage_mode: str, stage_rerank: bool, stage_offset: int):
+            stage_con = connect()
+            try:
+                return search(
+                    q=q_str,
+                    k=k,
+                    sort=sort,
+                    mode=stage_mode,
+                    group_by=group_by,
+                    must_contain=must_contain,
+                    min_score=min_score,
+                    topic_id=topic_id,
+                    source=source,
+                    workspace=workspace,
+                    rerank=stage_rerank,
+                    offset=stage_offset,
+                    include_weak=include_weak,
+                    include_text=include_text,
+                    role=role,
+                    since=since,
+                    con=stage_con,
+                )
+            finally:
+                stage_con.close()
+
         try:
             stage1_error: str | None = None
             # Stage 1: Instant lexical FTS5 pass when hybrid/semantic on first page
             if mode_norm in ("hybrid", "semantic") and offset == 0:
                 t0 = time.time()
                 try:
-                    lex_res = await asyncio.to_thread(
-                        search,
-                        q=q_str,
-                        k=k,
-                        sort=sort,
-                        mode="exact",
-                        group_by=group_by,
-                        must_contain=must_contain,
-                        min_score=min_score,
-                        topic_id=topic_id,
-                        source=source,
-                        workspace=workspace,
-                        rerank=False,
-                        offset=0,
-                        include_weak=include_weak,
-                        include_text=include_text,
-                        role=role,
-                        since=since,
-                        con=con,
-                    )
+                    lex_res = await asyncio.to_thread(_run_search_stage, "exact", False, 0)
                     if isinstance(lex_res, dict):
                         lex_payload = dict(lex_res)
                     else:
@@ -5858,26 +6459,7 @@ async def search_stream(
 
             # Stage 2: Full requested search mode (hybrid / semantic / exact)
             t1 = time.time()
-            final_res = await asyncio.to_thread(
-                search,
-                q=q_str,
-                k=k,
-                sort=sort,
-                mode=mode_norm,
-                group_by=group_by,
-                must_contain=must_contain,
-                min_score=min_score,
-                topic_id=topic_id,
-                source=source,
-                workspace=workspace,
-                rerank=rerank,
-                offset=offset,
-                include_weak=include_weak,
-                include_text=include_text,
-                role=role,
-                since=since,
-                con=con,
-            )
+            final_res = await asyncio.to_thread(_run_search_stage, mode_norm, rerank, offset)
             if isinstance(final_res, dict):
                 final_payload = dict(final_res)
             else:
@@ -5890,8 +6472,6 @@ async def search_stream(
             yield _sse(final_payload)
         except Exception as exc:
             yield _sse({"stage": "error", "done": True, "error": str(exc)})
-        finally:
-            con.close()
 
     return StreamingResponse(
         _gen(),
@@ -5938,39 +6518,173 @@ def pack(body: dict = Body(...), con=Depends(get_con)):
     if body.get("topic_id") is not None:
         tid_val = _parse_int(body.get("topic_id"), 0, name="topic_id")
         ids += [r["id"] for r in con.execute("SELECT id FROM chats WHERE topic_id=?", (tid_val,))]
+    # Deduplicate while preserving selection order
+    ids = list(dict.fromkeys(ids))
     q = str(body.get("query") or "").strip()
+
+    try:
+        from .arm_organize import ensure_organize_columns
+        ensure_organize_columns(con)
+    except Exception:
+        pass
+
+    def _load_chat_meta(target_ids: list[str]) -> dict[str, dict]:
+        meta: dict[str, dict] = {}
+        if not target_ids:
+            return meta
+        for batch in _chunked(target_ids, 900):
+            ph = ",".join("?" for _ in batch)
+            try:
+                rows = con.execute(
+                    f"SELECT id, title, started, COALESCE(summary, '') AS summary, "
+                    f"COALESCE(project_name, '') AS project_name FROM chats WHERE id IN ({ph})",
+                    tuple(batch),
+                ).fetchall()
+            except Exception:
+                rows = con.execute(
+                    f"SELECT id, title, started, '' AS summary, '' AS project_name FROM chats WHERE id IN ({ph})",
+                    tuple(batch),
+                ).fetchall()
+            for r in rows:
+                meta[str(r["id"])] = {
+                    "title": str(r["title"] or r["id"]),
+                    "started": str(r["started"] or ""),
+                    "summary": str(r["summary"] or "").strip(),
+                    "project_name": str(r["project_name"] or "").strip(),
+                }
+        return meta
+
     parts, used = [], 0
     header = "Context from my previous chats (use as background; ask if anything is unclear):\n"
-    if q:
-        hits = _search(con, q, k=40, chat_ids=ids or None)
+    used = len(header)
+
+    if q and ids:
+        # Targeted multi-chat pack: include saved summary + top query-matching chunks per selected chat
+        meta_by_id = _load_chat_meta(ids)
+        hits = _search(
+            con,
+            q,
+            k=max(24, min(120, len(ids) * 6)),
+            group_by="chunk",
+            chat_ids=ids,
+            include_weak=True,
+        )
+        hits_by_chat: dict[str, list[dict]] = {}
+        seen_snip: set[tuple[str, str]] = set()
         for h in hits:
+            hcid = str(h.get("chat_id") or "")
+            if not hcid:
+                continue
+            body_txt = (h.get("text") or h.get("snippet") or "").strip()
+            if not body_txt:
+                continue
+            sig = (hcid, body_txt[:160])
+            if sig in seen_snip:
+                continue
+            seen_snip.add(sig)
+            bucket = hits_by_chat.setdefault(hcid, [])
+            if len(bucket) < 3:
+                bucket.append(h)
+
+        per_chat_budget = max(400, (max_chars - used) // max(1, len(ids)))
+        for idx_c, cid in enumerate(ids):
+            c = meta_by_id.get(cid)
+            if not c:
+                continue
+            remaining_chats = max(1, len(ids) - idx_c)
+            remaining_total = max_chars - used
+            if remaining_total <= 140:
+                break
+            budget = min(max(per_chat_budget, remaining_total // remaining_chats), remaining_total)
+            proj_tag = f" | project: {c['project_name']}" if c["project_name"] else ""
+            title_hdr = f"=== {c['title']} ({c['started'][:10]}{proj_tag}) [chat_id: {cid}] ===\n"
+            block_parts = [title_hdr]
+            block_len = len(title_hdr)
+
+            if c["summary"]:
+                sum_line = f"Summary: {c['summary']}\n"
+                if block_len + len(sum_line) <= budget:
+                    block_parts.append(sum_line)
+                    block_len += len(sum_line)
+
+            chat_hits = hits_by_chat.get(cid) or []
+            added_excerpt = False
+            for h in chat_hits:
+                body_txt = (h.get("text") or h.get("snippet") or "").strip()
+                score_val = h.get("score")
+                chunk_hdr = f"[relevant excerpt, score {score_val}]\n" if score_val is not None else "[relevant excerpt]\n"
+                avail = budget - block_len - len(chunk_hdr) - 2
+                if avail <= 80:
+                    break
+                excerpt = body_txt if len(body_txt) <= avail else (body_txt[: max(60, avail - 4)].rstrip() + "...")
+                seg = f"{chunk_hdr}{excerpt}\n"
+                block_parts.append(seg)
+                block_len += len(seg)
+                added_excerpt = True
+
+            if not added_excerpt:
+                # Fallback when query matched no chunks in this explicitly selected chat
+                avail = budget - block_len - 2
+                if avail > 100:
+                    msgs = con.execute("SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
+                    full_text = "\n\n".join(f"[{m['role']}] {decompress_text(m['text'])}" for m in msgs)
+                    if full_text:
+                        if len(full_text) <= avail:
+                            slice_text = full_text
+                        else:
+                            half = avail // 2
+                            slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
+                        block_parts.append(slice_text + "\n")
+                        block_len += len(slice_text) + 1
+
+            block = "".join(block_parts)
+            if used + len(block) > max_chars and parts:
+                break
+            parts.append(block)
+            used += len(block) + 1
+    elif q:
+        hits = _search(con, q, k=40, chat_ids=None)
+        hit_cids = list(dict.fromkeys(str(h.get("chat_id") or "") for h in hits if h.get("chat_id")))
+        meta_by_id = _load_chat_meta(hit_cids)
+        summary_shown: set[str] = set()
+        for h in hits:
+            hcid = str(h.get("chat_id") or "")
             body_txt = h.get("text") or h.get("snippet") or ""
-            block = f"--- {h['title']} (chat {h['chat_id'][:8]}, relevance {h['score']}) ---\n{body_txt}\n"
+            sum_prefix = ""
+            if hcid and hcid not in summary_shown:
+                s = (meta_by_id.get(hcid) or {}).get("summary", "")
+                if s:
+                    sum_prefix = f"Summary: {s}\n"
+                    summary_shown.add(hcid)
+            block = f"--- {h['title']} (chat {hcid[:8]}, relevance {h['score']}) ---\n{sum_prefix}{body_txt}\n"
             if used + len(block) > max_chars:
                 break
             parts.append(block)
-            used += len(block)
+            used += len(block) + 1
     elif ids:
-        per_chat_budget = max(400, (max_chars - len(header)) // len(ids))
+        meta_by_id = _load_chat_meta(ids)
+        per_chat_budget = max(400, (max_chars - used) // len(ids))
         for cid in ids:
-            c = con.execute("SELECT title, started FROM chats WHERE id=?", (cid,)).fetchone()
+            c = meta_by_id.get(cid)
             if not c:
                 continue
             msgs = con.execute("SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
             full_text = "\n\n".join(f"[{m['role']}] {decompress_text(m['text'])}" for m in msgs)
-            title_hdr = f"=== {c['title']} ({(c['started'] or '')[:10]}) ===\n"
+            title_hdr = f"=== {c['title']} ({c['started'][:10]}) ===\n"
+            sum_line = f"Summary: {c['summary']}\n" if c["summary"] else ""
             budget = min(per_chat_budget, max_chars - used)
             if budget <= 200:
                 break
-            body_budget = max(100, budget - len(title_hdr) - 1)
+            hdr_block = title_hdr + (sum_line if len(title_hdr) + len(sum_line) < budget - 80 else "")
+            body_budget = max(100, budget - len(hdr_block) - 1)
             if len(full_text) <= body_budget:
                 slice_text = full_text
             else:
                 half = body_budget // 2
                 slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
-            block = title_hdr + slice_text + "\n"
+            block = hdr_block + slice_text + "\n"
             parts.append(block)
-            used += len(block)
+            used += len(block) + 1
     return PlainTextResponse(header + "\n".join(parts))
 
 
@@ -6093,20 +6807,24 @@ def _run_once():
             # recluster() leaves singleton chats with topic_id=NULL (~39 in this corpus), so never
             # trigger full 5k x 5k recluster() on small unassigned counts — assign them to nearest
             # existing centroids instead. Full recluster() runs only on fresh DB, manual force, or >= 150 unassigned.
+            from .db import CHATS_WRITE_LOCK
             if not has_topics or _force_now.is_set() or unassigned_count >= 150:
                 STATUS["state"] = "grouping"
-                with trace_ram_delta("worker_recluster"):
-                    recluster(con, _threshold)
+                with CHATS_WRITE_LOCK:
+                    with trace_ram_delta("worker_recluster"):
+                        recluster(con, _threshold)
             elif unassigned_count >= 1:
-                with trace_ram_delta("worker_centroid_assign", min_abs_delta_mb=2.0):
-                    assign_new_chats_to_topics(con, _threshold)
+                with CHATS_WRITE_LOCK:
+                    with trace_ram_delta("worker_centroid_assign", min_abs_delta_mb=2.0):
+                        assign_new_chats_to_topics(con, _threshold)
 
             try:
                 alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
                 if new > 0 or alias_cnt == 0:
                     from .search_engine import extract_acronyms_from_db
-                    with trace_ram_delta("worker_extract_acronyms", min_abs_delta_mb=5.0):
-                        extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
+                    with CHATS_WRITE_LOCK:
+                        with trace_ram_delta("worker_extract_acronyms", min_abs_delta_mb=5.0):
+                            extract_acronyms_from_db(con, persist=True, max_chunks=5000, scan_chunks=True)
             except Exception:
                 pass
             STATUS["last"] = {"new": new, "unchanged": skip, "failed": fail, "embedded": embedded}
@@ -6156,6 +6874,7 @@ def _worker():
 
 
 _writer_queue: queue.Queue = queue.Queue(maxsize=256)
+_graph_queue: queue.Queue = queue.Queue(maxsize=256)
 
 
 _INLINE_CMD_RE = re.compile(
@@ -6267,6 +6986,38 @@ def _apply_inline_ctx_commands(con: sqlite3.Connection, payload: dict, chat_id: 
     return applied
 
 
+def _graph_worker_loop():
+    """Low-priority background worker for chat graph indexing so live ingest bursts never stall."""
+    from .graph import index_chat_graph
+
+    retry_delays = (0.2, 0.5, 1.0, None)
+    while True:
+        chat_id, graph_chunks, graph_canvases = _graph_queue.get()
+        try:
+            con = connect()
+            try:
+                for _delay in retry_delays:
+                    try:
+                        index_chat_graph(con, chat_id, graph_chunks, graph_canvases)
+                        break
+                    except sqlite3.OperationalError as _oe:
+                        if _delay is not None and any(k in str(_oe).lower() for k in ("locked", "busy")):
+                            if con.in_transaction:
+                                try:
+                                    con.rollback()
+                                except Exception:
+                                    pass
+                            time.sleep(_delay)
+                            continue
+                        raise
+            finally:
+                con.close()
+        except Exception as ge:
+            print(f"[graph] Non-fatal background graph indexing notice for {chat_id}: {ge}", flush=True)
+        finally:
+            _graph_queue.task_done()
+
+
 def _writer_loop():
     retry_delays = (0.4, 0.8, 1.6, 3.2, 5.0)
     while True:
@@ -6278,8 +7029,16 @@ def _writer_loop():
                 try:
                     con.execute("PRAGMA busy_timeout = 60000")
                     changed_info = {}
-                    ok, _res = ingest_payload(con, payload, changed_out=changed_info)
+                    deferred_graph: list = []
+                    from .db import CHATS_WRITE_LOCK
+                    with CHATS_WRITE_LOCK:
+                        ok, _res = ingest_payload(con, payload, changed_out=changed_info, defer_graph_out=deferred_graph)
                     if ok:
+                        for g_item in deferred_graph:
+                            try:
+                                _graph_queue.put_nowait(g_item)
+                            except queue.Full:
+                                print(f"[graph] Queue full; skipped deferred graph index for {g_item[0]}", flush=True)
                         ing_cid = str(changed_info.get("chat_id") or payload.get("chat_id") or payload.get("id") or "")
                         try:
                             from .sync_status import mark_chat_synced
@@ -6335,6 +7094,7 @@ def _start_worker():
         pass
     threading.Thread(target=_worker, daemon=True).start()
     threading.Thread(target=_writer_loop, daemon=True).start()
+    threading.Thread(target=_graph_worker_loop, daemon=True).start()
     try:
         from .cloud_sync import cloud_sync
         cloud_sync.flush_on_startup()
@@ -7196,10 +7956,9 @@ async def api_import_upload(
     request: Request,
     workspace: str = "default",
     semantic_split: bool = True,
-    con=Depends(get_con),
 ):
     """Ingest one or more browser-uploaded export files (supports single file or webkitdirectory folder).
-    Parses multipart/form-data via Python stdlib (no python-multipart dependency required).
+    Streams the request body to disk with incremental size enforcement and offloads parsing/import off the event loop.
     """
     import tempfile
     from email.parser import BytesParser
@@ -7212,54 +7971,80 @@ async def api_import_upload(
         raise HTTPException(413, f"Upload exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
 
     content_type = request.headers.get("content-type", "")
-    body = await request.body()
-    if not body:
-        raise HTTPException(400, "At least one file is required")
-    if len(body) > max_upload_bytes:
-        raise HTTPException(413, f"Upload exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
-
-    extracted_files: list[tuple[str, bytes]] = []
-    if "multipart/form-data" in content_type.lower():
-        raw_mime = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore") + body
-        msg = BytesParser(policy=email_default_policy).parsebytes(raw_mime)
-        if msg.is_multipart():
-            for part in msg.iter_parts():
-                fname = part.get_filename()
-                if not fname:
-                    continue
-                payload = part.get_payload(decode=True)
-                if payload is None:
-                    text_payload = part.get_payload()
-                    payload = text_payload.encode("utf-8") if isinstance(text_payload, str) else b""
-                extracted_files.append((str(fname), payload))
-    else:
-        fname = request.headers.get("x-filename") or "upload.bin"
-        extracted_files.append((str(fname), body))
-
-    if not extracted_files:
-        raise HTTPException(400, "No valid files uploaded")
+    fallback_fname = request.headers.get("x-filename") or "upload.bin"
 
     with tempfile.TemporaryDirectory(prefix="ctx_upload_") as td:
         root = Path(td).resolve()
-        saved = 0
-        for raw_fname, data in extracted_files:
-            raw_name = raw_fname.replace("\\", "/")
-            safe_parts = [
-                part
-                for part in raw_name.split("/")
-                if part and part not in (".", "..") and ":" not in part and "\x00" not in part
-            ]
-            if not safe_parts:
-                continue
-            dest = root.joinpath(*safe_parts).resolve()
-            if not dest.is_relative_to(root):
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            saved += 1
-        if saved == 0:
-            raise HTTPException(400, "No valid files uploaded")
-        res = import_archive_path(root, con=con, workspace=workspace, semantic_split=semantic_split)
+        spool_path = root / ".raw_upload.spool"
+        total_bytes = 0
+        with spool_path.open("wb") as sp:
+            if "multipart/form-data" in content_type.lower():
+                sp.write(f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore"))
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > max_upload_bytes:
+                    raise HTTPException(413, f"Upload exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
+                sp.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(400, "At least one file is required")
+
+        def _extract_and_import() -> dict:
+            extract_root = root / "files"
+            extract_root.mkdir(parents=True, exist_ok=True)
+            saved = 0
+
+            def _save_part(raw_fname: str, data: bytes) -> bool:
+                raw_name = raw_fname.replace("\\", "/")
+                safe_parts = [
+                    part
+                    for part in raw_name.split("/")
+                    if part and part not in (".", "..") and ":" not in part and "\x00" not in part
+                ]
+                if not safe_parts:
+                    return False
+                dest = extract_root.joinpath(*safe_parts).resolve()
+                if not dest.is_relative_to(extract_root):
+                    return False
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                return True
+
+            if "multipart/form-data" in content_type.lower():
+                with spool_path.open("rb") as sp:
+                    msg = BytesParser(policy=email_default_policy).parse(sp)
+                if msg.is_multipart():
+                    for part in msg.iter_parts():
+                        fname = part.get_filename()
+                        if not fname:
+                            continue
+                        payload = part.get_payload(decode=True)
+                        if payload is None:
+                            text_payload = part.get_payload()
+                            payload = text_payload.encode("utf-8") if isinstance(text_payload, str) else b""
+                        if _save_part(str(fname), payload):
+                            saved += 1
+            else:
+                if _save_part(str(fallback_fname), spool_path.read_bytes()):
+                    saved += 1
+
+            try:
+                spool_path.unlink()
+            except OSError:
+                pass
+
+            if saved == 0:
+                raise HTTPException(400, "No valid files uploaded")
+
+            worker_con = connect()
+            try:
+                return import_archive_path(extract_root, con=worker_con, workspace=workspace, semantic_split=semantic_split)
+            finally:
+                worker_con.close()
+
+        res = await asyncio.to_thread(_extract_and_import)
     if res.get("imported_chats", 0) > 0 or res.get("canvases_found", 0) > 0:
         _bump_rev()
     return res
@@ -8571,8 +9356,8 @@ def compute_storage_stats(con, db_path: Path | None = None) -> dict:
     }
 
 
-@app.get("/api/storage/stats")
-def api_storage_stats(con=Depends(get_con)):
+@app.get("/api/storage/db-stats")
+def api_storage_db_stats(con=Depends(get_con)):
     return compute_storage_stats(con, DB_PATH)
 
 
@@ -8821,7 +9606,7 @@ if __name__ == "__main__":
 
     class _QuietPollAccessFilter(logging.Filter):
         _QUIET_PAT = re.compile(
-            r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
+            r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|dom-snapshot/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
         )
         def filter(self, record: logging.LogRecord) -> bool:
             try:

@@ -22,6 +22,8 @@ _TARGETS = (
     ("chunks", "id", "text"),
     ("canvases", "rowid", "title"),
     ("canvases", "rowid", "content"),
+    ("memory_notes", "id", "title"),
+    ("memory_notes", "id", "content"),
     ("scribe_entries", "rowid", "text"),
 )
 _TEXT_SUFFIXES = {".md", ".txt", ".html", ".json", ".py", ".js", ".css", ".csv"}

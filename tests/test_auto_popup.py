@@ -1,7 +1,13 @@
+import importlib
+import sys
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import ctx.control_panel as cp_mod
 from ctx.app_harness import _norm_win_title, _score_canvas_window_title
-from ctx.control_panel import _check_canvas_activity_event
+from ctx.control_panel import ProcessController, _check_canvas_activity_event, _get_fresh_app_harness
 
 
 class TestAutoPopupWatcher(unittest.TestCase):
@@ -31,11 +37,27 @@ class TestAutoPopupWatcher(unittest.TestCase):
 
     def test_focus_window_title_scoring_and_normalization(self):
         self.assertEqual(_norm_win_title("chat_context_showcase"), "chat context showcase")
-        # Underscore canvas title matches space-separated HTML <title>
+        # Underscore canvas title matches space-separated Canvas Harness <title>
         self.assertGreater(
+            _score_canvas_window_title(
+                "Chat Context Showcase — Chat Context Harness",
+                title_hints=["chat_context_showcase", "app-chat-context-showcase-858ffb"],
+            ),
+            0,
+        )
+        # Normal browser tabs (not Canvas Harness) are ignored unless matched by PID
+        self.assertEqual(
             _score_canvas_window_title(
                 "Chat Context Showcase - Google Chrome",
                 title_hints=["chat_context_showcase", "app-chat-context-showcase-858ffb"],
+            ),
+            0,
+        )
+        # A different open Canvas Harness window must NOT match a newly created canvas
+        self.assertEqual(
+            _score_canvas_window_title(
+                "Father: 7x7x7 Epistemic Definition Matrix — Chat Context Harness",
+                title_hints=["The Universal Template of Belief vs. Hypocrisy", "app-the-universal-template-4f3149"],
             ),
             0,
         )
@@ -63,6 +85,72 @@ class TestAutoPopupWatcher(unittest.TestCase):
             ),
             200,
         )
+
+    def test_app_harness_auto_reloads_when_mtime_or_size_changes(self):
+        prev_stat = cp_mod._APP_HARNESS_LOADED_STAT
+        try:
+            cp_mod._APP_HARNESS_LOADED_STAT = None
+            stat_v1 = SimpleNamespace(st_mtime_ns=1000, st_size=500)
+            stat_v2 = SimpleNamespace(st_mtime_ns=2000, st_size=512)
+
+            with patch.object(cp_mod.os, "stat", return_value=stat_v1), patch.object(
+                importlib, "reload", side_effect=lambda m: m
+            ) as mock_reload:
+                mod1 = _get_fresh_app_harness()
+                self.assertEqual(mod1.__name__, "ctx.app_harness")
+                self.assertEqual(cp_mod._APP_HARNESS_LOADED_STAT, (1000, 500))
+                self.assertEqual(mock_reload.call_count, 0)
+
+                # Unchanged stat -> no reload
+                _get_fresh_app_harness()
+                self.assertEqual(mock_reload.call_count, 0)
+
+            with patch.object(cp_mod.os, "stat", return_value=stat_v2), patch.object(
+                importlib, "reload", side_effect=lambda m: m
+            ) as mock_reload:
+                # Changed stat -> reloads once and updates cached stat
+                _get_fresh_app_harness()
+                self.assertEqual(mock_reload.call_count, 1)
+                self.assertEqual(cp_mod._APP_HARNESS_LOADED_STAT, (2000, 512))
+
+                # Second call at same new stat -> no duplicate reload
+                _get_fresh_app_harness()
+                self.assertEqual(mock_reload.call_count, 1)
+        finally:
+            cp_mod._APP_HARNESS_LOADED_STAT = prev_stat
+
+    def test_app_harness_force_reloads_on_server_restart(self):
+        prev_stat = cp_mod._APP_HARNESS_LOADED_STAT
+        try:
+            # Ensure ctx.app_harness is loaded in sys.modules
+            _get_fresh_app_harness()
+            self.assertIn("ctx.app_harness", sys.modules)
+
+            ctrl = ProcessController(port=18998, root_dir=Path.cwd(), on_log=lambda _m: None)
+            with patch.object(ctrl, "stop_server", return_value=True), patch.object(
+                ctrl, "start_server", return_value=True
+            ), patch.object(cp_mod.time, "sleep", return_value=None), patch.object(
+                importlib, "reload", side_effect=lambda m: m
+            ) as mock_reload:
+                self.assertTrue(ctrl.restart_server())
+                self.assertEqual(mock_reload.call_count, 1)
+        finally:
+            cp_mod._APP_HARNESS_LOADED_STAT = prev_stat
+
+    def test_app_harness_reload_error_falls_back_without_advancing_stat(self):
+        prev_stat = cp_mod._APP_HARNESS_LOADED_STAT
+        try:
+            cp_mod._APP_HARNESS_LOADED_STAT = (1000, 500)
+            stat_bad = SimpleNamespace(st_mtime_ns=3000, st_size=600)
+            with patch.object(cp_mod.os, "stat", return_value=stat_bad), patch.object(
+                importlib, "reload", side_effect=SyntaxError("mid-edit")
+            ):
+                mod = _get_fresh_app_harness()
+                self.assertEqual(mod.__name__, "ctx.app_harness")
+                # Stat must remain at old value so next call retries once edit finishes
+                self.assertEqual(cp_mod._APP_HARNESS_LOADED_STAT, (1000, 500))
+        finally:
+            cp_mod._APP_HARNESS_LOADED_STAT = prev_stat
 
 
 if __name__ == "__main__":

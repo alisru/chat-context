@@ -36,7 +36,7 @@
 
   // --- Context Drawer & Prompt Injection System ---
   let drawerEl = null;
-  let currentTab = 'related'; // 'related' | 'search' | 'canvases' | 'topics'
+  let currentTab = 'related'; // 'related' | 'search' | 'chats' | 'canvases' | 'topics'
   const MIN_CANVAS_CHARS = 30;
   let _cachedBaseUrl = 'http://127.0.0.1:8767';
   let _cachedArtifactFrames = [];
@@ -65,6 +65,7 @@
   let searchDebounceTimer = null;
   let searchSeq = 0;
   let relatedSeq = 0;
+  let chatsSeq = 0;
   let canvasesSeq = 0;
   let topicsSeq = 0;
   let currentResults = [];
@@ -75,6 +76,10 @@
   let searchDegraded = null;
   const SEARCH_PAGE_SIZE = 30;
   let drawerRelatedIncludeWeak = safeStorageGet('chat_ctx_drawer_related_weak') === '1';
+  let drawerChatSort = safeStorageGet('chat_ctx_drawer_chat_sort') || 'recent';
+  let drawerChatSource = safeStorageGet('chat_ctx_drawer_chat_source') || '';
+  const CHATS_PAGE_SIZE = 60;
+  let drawerChatsLimit = CHATS_PAGE_SIZE;
   let drawerTopicSort = safeStorageGet('chat_ctx_drawer_topic_sort') || 'recent';
   let drawerCanvasSort = safeStorageGet('chat_ctx_drawer_canvas_sort') || 'related';
   let drawerSearchSort = safeStorageGet('chat_ctx_drawer_search_sort') || 'relevance';
@@ -942,6 +947,7 @@
       domEl('div', { className: 'ctx-tabs' },
         domEl('button', { className: 'ctx-tab-btn active', id: 'ctx-tab-related', 'data-tab': 'related' }, '📌 Related'),
         domEl('button', { className: 'ctx-tab-btn', id: 'ctx-tab-search', 'data-tab': 'search' }, '🔎 Search'),
+        domEl('button', { className: 'ctx-tab-btn', id: 'ctx-tab-chats', 'data-tab': 'chats' }, '💬 Chats'),
         domEl('button', { className: 'ctx-tab-btn', id: 'ctx-tab-canvases', 'data-tab': 'canvases' }, '🎨 Canvases'),
         domEl('button', { className: 'ctx-tab-btn', id: 'ctx-tab-topics', 'data-tab': 'topics' }, '🗂️ Topics')
       ),
@@ -950,6 +956,19 @@
         domEl('label', { style: 'display:flex;align-items:center;gap:5px;font-size:11px;color:#cbd5e1;cursor:pointer;user-select:none;' },
           domEl('input', { type: 'checkbox', id: 'ctx-related-weak-toggle', style: 'accent-color:#38bdf8;cursor:pointer;' }),
           domEl('span', null, 'Show Weak Matches')
+        )
+      ),
+      domEl('div', { className: 'ctx-sort-bar', id: 'ctx-chats-sort-bar', style: 'display:none;gap:6px;' },
+        domEl('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;' },
+          domEl('button', { className: 'ctx-sort-btn active', 'data-chat-sort': 'recent', title: 'Newest updated first' }, '🕒 Recent'),
+          domEl('button', { className: 'ctx-sort-btn', 'data-chat-sort': 'title', title: 'Alphabetical A-Z' }, '🔤 A-Z'),
+          domEl('button', { className: 'ctx-sort-btn', 'data-chat-sort': 'msgs', title: 'Most messages first' }, '💬 Msgs')
+        ),
+        domEl('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;' },
+          domEl('button', { className: 'ctx-sort-btn active', 'data-chat-source': '', title: 'All sources' }, 'All'),
+          domEl('button', { className: 'ctx-sort-btn', 'data-chat-source': 'web', title: 'Gemini, Claude, ChatGPT, NotebookLM' }, '💬 Web'),
+          domEl('button', { className: 'ctx-sort-btn', 'data-chat-source': 'coding', title: 'Antigravity & Coding CLIs' }, '💻 Code'),
+          domEl('button', { className: 'ctx-sort-btn', id: 'ctx-chats-refresh-btn', title: 'Refresh chat list' }, '🔄')
         )
       ),
       domEl('div', { className: 'ctx-sort-bar', id: 'ctx-canvases-sort-bar', style: 'display:none;' },
@@ -1130,6 +1149,10 @@
     const runInputQuery = (q) => {
       if (currentTab === 'canvases') {
         loadCanvases(q);
+      } else if (currentTab === 'chats') {
+        drawerChatsLimit = CHATS_PAGE_SIZE;
+        if (drawerTreeData) renderChatsList(drawerTreeData, q);
+        else loadChats();
       } else if (currentTab === 'topics') {
         if (drawerTreeData) renderTopicsTree(drawerTreeData, q);
       } else if (q) {
@@ -1144,7 +1167,7 @@
     searchInput.oninput = () => {
       const q = searchInput.value.trim();
       clearBtn.style.display = q ? 'block' : 'none';
-      if (q && currentTab !== 'canvases' && currentTab !== 'topics') {
+      if (q && currentTab !== 'canvases' && currentTab !== 'topics' && currentTab !== 'chats') {
         switchTab('search', false);
       }
       clearTimeout(searchDebounceTimer);
@@ -1166,6 +1189,9 @@
       clearBtn.style.display = 'none';
       if (currentTab === 'canvases') {
         loadCanvases('');
+      } else if (currentTab === 'chats') {
+        drawerChatsLimit = CHATS_PAGE_SIZE;
+        if (drawerTreeData) renderChatsList(drawerTreeData, '');
       } else if (currentTab === 'topics') {
         if (drawerTreeData) renderTopicsTree(drawerTreeData, '');
       } else if (currentTab === 'search') {
@@ -1188,6 +1214,43 @@
     drawerEl.querySelectorAll('.ctx-tab-btn').forEach(btn => {
       btn.onclick = () => switchTab(btn.dataset.tab);
     });
+
+    // Chats sort/source buttons
+    drawerEl.querySelectorAll('#ctx-chats-sort-bar .ctx-sort-btn[data-chat-sort]').forEach(btn => {
+      btn.onclick = () => {
+        drawerChatSort = btn.dataset.chatSort || 'recent';
+        safeStorageSet('chat_ctx_drawer_chat_sort', drawerChatSort);
+        drawerChatsLimit = CHATS_PAGE_SIZE;
+        drawerEl.querySelectorAll('#ctx-chats-sort-bar .ctx-sort-btn[data-chat-sort]').forEach(b => {
+          b.classList.toggle('active', b.dataset.chatSort === drawerChatSort);
+        });
+        if (drawerTreeData) {
+          const q = document.getElementById('ctx-search-input')?.value.trim() || '';
+          renderChatsList(drawerTreeData, q);
+        }
+      };
+    });
+    drawerEl.querySelectorAll('#ctx-chats-sort-bar .ctx-sort-btn[data-chat-source]').forEach(btn => {
+      btn.onclick = () => {
+        drawerChatSource = btn.dataset.chatSource || '';
+        safeStorageSet('chat_ctx_drawer_chat_source', drawerChatSource);
+        drawerChatsLimit = CHATS_PAGE_SIZE;
+        drawerEl.querySelectorAll('#ctx-chats-sort-bar .ctx-sort-btn[data-chat-source]').forEach(b => {
+          b.classList.toggle('active', (b.dataset.chatSource || '') === drawerChatSource);
+        });
+        if (drawerTreeData) {
+          const q = document.getElementById('ctx-search-input')?.value.trim() || '';
+          renderChatsList(drawerTreeData, q);
+        }
+      };
+    });
+    const chatsRefreshBtn = document.getElementById('ctx-chats-refresh-btn');
+    if (chatsRefreshBtn) {
+      chatsRefreshBtn.onclick = () => {
+        drawerChatsLimit = CHATS_PAGE_SIZE;
+        loadChats(true);
+      };
+    }
 
     // Canvas sort buttons
     drawerEl.querySelectorAll('#ctx-canvases-sort-bar .ctx-sort-btn').forEach(btn => {
@@ -1354,6 +1417,16 @@
     if (relatedSortBar) {
       relatedSortBar.style.display = (tab === 'related') ? 'flex' : 'none';
     }
+    const chatsSortBar = document.getElementById('ctx-chats-sort-bar');
+    if (chatsSortBar) {
+      chatsSortBar.style.display = (tab === 'chats') ? 'flex' : 'none';
+      chatsSortBar.querySelectorAll('[data-chat-sort]').forEach(b => {
+        b.classList.toggle('active', b.dataset.chatSort === drawerChatSort);
+      });
+      chatsSortBar.querySelectorAll('[data-chat-source]').forEach(b => {
+        b.classList.toggle('active', (b.dataset.chatSource || '') === drawerChatSource);
+      });
+    }
     const canvasSortBar = document.getElementById('ctx-canvases-sort-bar');
     if (canvasSortBar) {
       canvasSortBar.style.display = (tab === 'canvases') ? 'flex' : 'none';
@@ -1401,6 +1474,8 @@
       const q = document.getElementById('ctx-search-input')?.value.trim();
       if (q) executeSearch(q);
       else showEmptyState('Type a query to search offline database');
+    } else if (currentTab === 'chats') {
+      loadChats();
     } else if (currentTab === 'canvases') {
       const q = document.getElementById('ctx-search-input')?.value.trim() || '';
       loadCanvases(q);
@@ -1713,6 +1788,139 @@
       const q = document.getElementById('ctx-search-input')?.value.trim() || '';
       renderTopicsTree(drawerTreeData, q);
     });
+  }
+
+  function loadChats(forceRefresh = false) {
+    const sortBar = document.getElementById('ctx-chats-sort-bar');
+    if (sortBar) {
+      sortBar.style.display = 'flex';
+      sortBar.querySelectorAll('[data-chat-sort]').forEach(b => {
+        b.classList.toggle('active', b.dataset.chatSort === drawerChatSort);
+      });
+      sortBar.querySelectorAll('[data-chat-source]').forEach(b => {
+        b.classList.toggle('active', (b.dataset.chatSource || '') === drawerChatSource);
+      });
+    }
+
+    if (!forceRefresh && drawerTreeData) {
+      const q = document.getElementById('ctx-search-input')?.value.trim() || '';
+      renderChatsList(drawerTreeData, q);
+      return;
+    }
+    const seq = ++chatsSeq;
+    showLoading('Loading all chats...');
+    safeSendMessage({ action: 'GET_TOPICS_TREE' }, (response) => {
+      if (seq !== chatsSeq || currentTab !== 'chats') return;
+      if (chrome.runtime.lastError || !response || (!response.success && !response.ok)) {
+        showEmptyState(`Unable to load chats: ${formatRuntimeError(response)}`);
+        return;
+      }
+      drawerTreeData = response.data;
+      const q = document.getElementById('ctx-search-input')?.value.trim() || '';
+      renderChatsList(drawerTreeData, q);
+    });
+  }
+
+  function renderChatsList(tree, filterQuery = '') {
+    const content = document.getElementById('ctx-drawer-content');
+    if (!content) return;
+
+    const topicNameById = new Map();
+    if (Array.isArray(tree?.topics)) {
+      for (const t of tree.topics) {
+        if (t && t.id !== undefined && t.id !== null) topicNameById.set(t.id, t.name || '');
+      }
+    }
+
+    let allChats = [];
+    if (Array.isArray(tree?.all)) {
+      allChats = tree.all;
+    } else {
+      const seen = new Set();
+      const pushUnique = (c) => {
+        if (!c || !c.id || seen.has(c.id)) return;
+        seen.add(c.id);
+        allChats.push(c);
+      };
+      if (Array.isArray(tree?.topics)) {
+        for (const t of tree.topics) {
+          for (const c of (t.chats || [])) pushUnique(c);
+        }
+      }
+      if (Array.isArray(tree?.unsorted)) {
+        for (const c of tree.unsorted) pushUnique(c);
+      }
+    }
+
+    if (!allChats.length) {
+      showEmptyState('No chats archived yet');
+      return;
+    }
+
+    const codingRe = /(antigravity|claude[-_ ]?code|codex|cursor|windsurf|opencode|aider|copilot|cli)/i;
+    let filtered = allChats;
+    if (drawerChatSource === 'coding') {
+      filtered = filtered.filter(c => codingRe.test(String(c.source || '')));
+    } else if (drawerChatSource === 'web') {
+      filtered = filtered.filter(c => !codingRe.test(String(c.source || '')));
+    }
+
+    const fq = (filterQuery || '').trim().toLowerCase();
+    if (fq) {
+      filtered = filtered.filter(c => {
+        const title = String(c.title || '').toLowerCase();
+        const src = String(c.source || '').toLowerCase();
+        const id = String(c.id || '').toLowerCase();
+        const tName = String(topicNameById.get(c.topic_id) || '').toLowerCase();
+        return title.includes(fq) || src.includes(fq) || id.includes(fq) || tName.includes(fq);
+      });
+    }
+
+    if (!filtered.length) {
+      showEmptyState(fq ? `No chats matching "${filterQuery}"` : 'No chats match the selected filter');
+      return;
+    }
+
+    const sorted = [...filtered];
+    if (drawerChatSort === 'title') {
+      sorted.sort((a, b) => String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''), undefined, { sensitivity: 'base' }));
+    } else if (drawerChatSort === 'msgs') {
+      sorted.sort((a, b) => (Number(b.n_msgs) || 0) - (Number(a.n_msgs) || 0) || String(b.updated || '').localeCompare(String(a.updated || '')));
+    } else {
+      sorted.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+    }
+
+    const visible = sorted.slice(0, drawerChatsLimit).map(c => ({
+      ...c,
+      topic_name: c.topic_name || topicNameById.get(c.topic_id) || '',
+    }));
+    currentResults = visible;
+    renderCards(visible, 'chats', { totalCount: sorted.length });
+
+    content.prepend(
+      domEl('div', {
+        style: 'font-size:11px;color:#64748b;padding:2px 2px 6px;display:flex;justify-content:space-between;align-items:center;'
+      },
+        domEl('span', null, `Showing ${visible.length} of ${sorted.length} chats`)
+      )
+    );
+
+    if (sorted.length > visible.length) {
+      const remaining = sorted.length - visible.length;
+      const step = Math.min(CHATS_PAGE_SIZE, remaining);
+      content.appendChild(
+        domEl('div', { style: 'display:flex;justify-content:center;padding:10px 0 6px;' },
+          domEl('button', {
+            className: 'ctx-btn-secondary',
+            style: 'padding:6px 14px;font-size:12px;',
+            onclick: () => {
+              drawerChatsLimit += CHATS_PAGE_SIZE;
+              renderChatsList(tree, filterQuery);
+            }
+          }, `Load more (+${step})`)
+        )
+      );
+    }
   }
 
   function renderTopicsTree(tree, filterQuery = '') {
@@ -2393,14 +2601,35 @@
   function refreshChatBulkBar(visibleItems, type) {
     const selUnsumBtn = document.getElementById('ctx-chat-select-unsummarized-btn');
     const sumSelBtn = document.getElementById('ctx-chat-sum-selected-btn');
-    if (type !== 'related' && type !== 'search') {
+    const bulkInsertBtn = document.getElementById('ctx-bulk-insert-btn');
+    const bulkCopyBtn = document.getElementById('ctx-bulk-copy-btn');
+    const bulkNlmBtn = document.getElementById('ctx-bulk-nlm-btn');
+    if (type !== 'related' && type !== 'search' && type !== 'chats') {
       if (selUnsumBtn) selUnsumBtn.style.display = 'none';
       if (sumSelBtn) sumSelBtn.style.display = 'none';
       return;
     }
+    const selCount = selectedChatItems.size;
+    if (bulkInsertBtn && !bulkInsertBtn.disabled) {
+      bulkInsertBtn.textContent = selCount > 0 ? `📥 Insert Pack (${selCount})` : '📥 Insert Context Pack';
+      bulkInsertBtn.title = selCount > 0
+        ? `Insert Context Pack for ${selCount} selected chat(s)`
+        : 'Insert Context Pack for top 5 visible chats (or check specific chats below)';
+    }
+    if (bulkCopyBtn && !bulkCopyBtn.disabled) {
+      bulkCopyBtn.textContent = selCount > 0 ? `📋 Copy Pack (${selCount})` : '📋 Copy Pack';
+      bulkCopyBtn.title = selCount > 0
+        ? `Copy Context Pack for ${selCount} selected chat(s)`
+        : 'Copy Context Pack for top 5 visible chats (or check specific chats below)';
+    }
+    if (bulkNlmBtn && !bulkNlmBtn.disabled) {
+      bulkNlmBtn.textContent = selCount > 0 ? `📄 Upload Pack (${selCount})` : '📄 Upload Pack (.md)';
+    }
     const unsummarized = (visibleItems || []).filter(it => {
       const id = it.chat_id || it.id;
-      return id && !(it.has_summary || (it.summary && String(it.summary).trim()));
+      if (!id) return false;
+      if (type === 'chats' && it.has_summary === undefined && it.summary === undefined) return false;
+      return !(it.has_summary || (it.summary && String(it.summary).trim()));
     });
     if (selUnsumBtn) {
       selUnsumBtn.style.display = unsummarized.length ? 'inline-flex' : 'none';
@@ -2598,7 +2827,7 @@
       return;
     }
 
-    if (bulkBar) bulkBar.style.display = (type === 'related' || type === 'search') ? 'flex' : 'none';
+    if (bulkBar) bulkBar.style.display = (type === 'related' || type === 'search' || type === 'chats') ? 'flex' : 'none';
     refreshChatBulkBar(items, type);
     refreshCanvasBulkBar(type === 'canvases' ? items : []);
 
@@ -2657,6 +2886,11 @@
         if (!snippet && item.updated) snippet = `Last active: ${item.updated.slice(0, 10)}`;
       } else if (type === 'search') {
         snippet = (item.snippet || item.text || '').replace(/^\[Chat:[^\]]+\]\s*/i, '');
+      } else if (type === 'chats') {
+        const parts = [];
+        if (item.n_msgs) parts.push(`${item.n_msgs} msgs`);
+        if (item.n_canvases) parts.push(`🎨 ${item.n_canvases} canvas${item.n_canvases === 1 ? '' : 'es'}`);
+        snippet = parts.join(' · ');
       } else if (type === 'canvases') {
         snippet = cleanCanvasPreview(item.preview || '', item.type || '');
       }
@@ -2679,12 +2913,12 @@
                 refreshCanvasBulkBar(items);
               }
             }) : null,
-            ((type === 'related' || type === 'search') && cid) ? domEl('input', {
+            ((type === 'related' || type === 'search' || type === 'chats') && cid) ? domEl('input', {
               type: 'checkbox',
               className: 'ctx-chat-select-chk',
               'data-chat-id': String(cid),
               checked: selectedChatItems.has(cid) ? 'checked' : null,
-              title: 'Select Chat for multi-summary',
+              title: 'Select Chat for Context Pack or multi-summary',
               style: 'margin-top:3px;accent-color:#8b5cf6;cursor:pointer;flex-shrink:0;',
               onclick: (e) => { e.stopPropagation(); },
               onchange: (e) => {
@@ -2699,7 +2933,9 @@
           domEl('div', { style: 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-start;' },
             (item.has_summary || (item.summary && String(item.summary).trim()))
               ? domEl('span', { className: 'ctx-card-badge ctx-badge-summarized', title: item.summarized_at ? `Summarized: ${item.summarized_at}` : 'Summary saved in Chat Context' }, '✓ Summarized')
-              : domEl('span', { className: 'ctx-card-badge ctx-badge-unsummarized', title: 'No saved summary yet — click ✨ Summary to generate & save via MCP' }, '○ No summary'),
+              : ((type === 'chats' && item.has_summary === undefined && item.summary === undefined)
+                ? null
+                : domEl('span', { className: 'ctx-card-badge ctx-badge-unsummarized', title: 'No saved summary yet — click ✨ Summary to generate & save via MCP' }, '○ No summary')),
             item.project_name ? domEl('span', { className: 'ctx-card-badge ctx-badge-project', title: `Project: ${item.project_name}` }, `📁 ${String(item.project_name).slice(0, 22)}`) : null,
             currentBadge,
             canvasMatchBadge,
@@ -2748,27 +2984,31 @@
           domEl('button', {
             className: 'ctx-card-btn insert',
             'data-action': 'insert',
-            title: type === 'canvases' ? 'Fetch and paste the full Canvas into the prompt' : 'Paste continuation brief into the prompt',
+            title: type === 'canvases'
+              ? 'Fetch and paste the full Canvas into the prompt'
+              : 'Insert compact continuation brief (Locked Decisions + Open Loops + sampled turns)',
           }, type === 'canvases' ? '📥 Insert Full' : '📥 Insert Brief'),
           domEl('button', {
             className: 'ctx-card-btn',
             'data-action': 'link',
             title: type === 'canvases' ? 'Paste a clean Canvas link / MCP reference' : 'Paste a clean Chat link / MCP reference',
           }, '🔗 Link'),
-          ((type === 'canvases' && item.id) || ((type === 'related' || type === 'search') && cid)) ? domEl('button', {
+          ((type === 'canvases' && item.id) || ((type === 'related' || type === 'search' || type === 'chats') && cid)) ? domEl('button', {
             className: 'ctx-card-btn',
             'data-action': 'summary',
             title: type === 'canvases'
               ? 'Ask the AI to summarize, tag, and save this Canvas automatically via MCP'
               : 'Ask the AI to summarize, tag, and save this Chat automatically via MCP',
           }, (item.has_summary || item.summary) ? '↻ Re-summarize' : '✨ Summary') : null,
-          ((type === 'related' || type === 'search') && cid) ? domEl('button', { className: 'ctx-card-btn continue', 'data-action': 'continue', title: 'Insert compact continuation brief (Locked Decisions + Open Loops + sampled turns)' }, '▶ Continue') : null,
           (window.location.hostname.includes('notebooklm.google.com') || window.location.hostname.includes('notebook.google.com')) ? domEl('button', { className: 'ctx-card-btn nlm-push', 'data-action': 'nlm-push', title: 'Upload as a named .md source file to this notebook' }, '📄 Upload .md') : null,
           domEl('button', { className: 'ctx-card-btn', 'data-action': 'copy' }, '📋 Copy'),
           domEl('button', { className: 'ctx-card-btn', 'data-action': 'view', title: type === 'canvases' ? 'Open full Canvas in sidebar' : 'Open original chat on AI web' }, type === 'canvases' ? '👁️ View' : '↗ View'),
           (cid || item.chat_id) ? domEl('button', { className: 'ctx-card-btn', 'data-action': 'dashboard', title: 'Open this chat in Chat Context Dashboard' }, '🧭 Dashboard') : null
         )
       ].filter(Boolean);
+      if ((type === 'related' || type === 'search' || type === 'chats') && cid && selectedChatItems.has(cid)) {
+        card.style.borderColor = '#6d28d9';
+      }
       card.replaceChildren(...cardChildren);
 
       // Topic badge click to filter
@@ -2841,7 +3081,8 @@
         };
       }
       const insertBtn = card.querySelector('[data-action="insert"]');
-      insertBtn.onclick = async () => {
+      insertBtn.onclick = async (e) => {
+        if (e) e.stopPropagation();
         if (!insertBtn.dataset.origLabel) insertBtn.dataset.origLabel = insertBtn.textContent;
         const orig = insertBtn.dataset.origLabel;
         if (type === 'canvases' && item.id) {
@@ -2866,9 +3107,42 @@
           }
           return;
         }
-        if ((type === 'related' || type === 'search') && cid) {
-          const contBtn = card.querySelector('[data-action="continue"]');
-          if (contBtn) { contBtn.click(); return; }
+        if ((type === 'related' || type === 'search' || type === 'chats') && cid) {
+          insertBtn.disabled = true;
+          insertBtn.textContent = '⏳ Loading...';
+          try {
+            const res = await sendMsgAsync({ action: 'CONTINUE_CHAT', chat_id: cid });
+            if (!res || !res.success || !res.data) {
+              insertBtn.textContent = '✕ Failed';
+              showDrawerToast(`Could not load continuation brief (${res?.error || 'server offline'}).`, 'err');
+            } else if (res.data.found === false) {
+              insertBtn.textContent = '✕ Not found';
+              showDrawerToast(res.data.error || 'Chat not found for continuation.', 'warn');
+            } else {
+              const brief = (typeof res.data.continuation_brief === 'string' && res.data.continuation_brief.trim())
+                ? res.data.continuation_brief.trim()
+                : '';
+              if (!brief) {
+                insertBtn.textContent = '✕ Empty';
+                showDrawerToast('Continuation brief was empty.', 'warn');
+              } else {
+                const outcome = insertIntoGeminiPrompt(brief, title, {
+                  raw: true,
+                  insertedToast: `Inserted continuation brief for "${title}".`,
+                  copiedToast: `No prompt box found — copied continuation brief for "${title}" to clipboard.`,
+                });
+                insertBtn.textContent = outcome === 'inserted' ? '✓ Inserted Brief!' : '✓ Copied!';
+              }
+            }
+          } catch (err) {
+            insertBtn.textContent = '✕ Failed';
+            showDrawerToast(`Insert brief failed: ${err?.message || 'unknown error'}`, 'err');
+          } finally {
+            insertBtn.disabled = false;
+            clearTimeout(insertBtn._resetTimer);
+            insertBtn._resetTimer = setTimeout(() => { if (insertBtn) insertBtn.textContent = orig; }, 1800);
+          }
+          return;
         }
         const res = insertIntoGeminiPrompt(snippet || title, title);
         insertBtn.textContent = res === 'inserted' ? '✓ Inserted!' : '✓ Copied!';
@@ -2888,49 +3162,6 @@
           linkBtn.textContent = res === 'inserted' ? '✓ Linked!' : '✓ Copied!';
           clearTimeout(linkBtn._resetTimer);
           linkBtn._resetTimer = setTimeout(() => { if (linkBtn) linkBtn.textContent = orig; }, 1500);
-        };
-      }
-
-      const continueBtn = card.querySelector('[data-action="continue"]');
-      if (continueBtn) {
-        continueBtn.onclick = async (e) => {
-          e.stopPropagation();
-          if (!continueBtn.dataset.origLabel) continueBtn.dataset.origLabel = continueBtn.textContent;
-          const orig = continueBtn.dataset.origLabel;
-          continueBtn.disabled = true;
-          continueBtn.textContent = '⏳ Loading...';
-          try {
-            const res = await sendMsgAsync({ action: 'CONTINUE_CHAT', chat_id: item.chat_id || item.id });
-            if (!res || !res.success || !res.data) {
-              continueBtn.textContent = '✕ Failed';
-              showDrawerToast(`Could not load continuation brief (${res?.error || 'server offline'}).`, 'err');
-            } else if (res.data.found === false) {
-              continueBtn.textContent = '✕ Not found';
-              showDrawerToast(res.data.error || 'Chat not found for continuation.', 'warn');
-            } else {
-              const brief = (typeof res.data.continuation_brief === 'string' && res.data.continuation_brief.trim())
-                ? res.data.continuation_brief.trim()
-                : '';
-              if (!brief) {
-                continueBtn.textContent = '✕ Empty';
-                showDrawerToast('Continuation brief was empty.', 'warn');
-              } else {
-                const outcome = insertIntoGeminiPrompt(brief, title, {
-                  raw: true,
-                  insertedToast: `Inserted continuation brief for "${title}".`,
-                  copiedToast: `No prompt box found — copied continuation brief for "${title}" to clipboard.`,
-                });
-                continueBtn.textContent = outcome === 'inserted' ? '✓ Ready!' : '✓ Copied!';
-              }
-            }
-          } catch (err) {
-            continueBtn.textContent = '✕ Failed';
-            showDrawerToast(`Continue failed: ${err?.message || 'unknown error'}`, 'err');
-          } finally {
-            continueBtn.disabled = false;
-            clearTimeout(continueBtn._resetTimer);
-            continueBtn._resetTimer = setTimeout(() => { if (continueBtn) continueBtn.textContent = orig; }, 1800);
-          }
         };
       }
 
@@ -2990,6 +3221,53 @@
         if (src === 'notebooklm' || rawCid.startsWith('notebooklm-')) {
           const rid = rawCid.startsWith('notebooklm-') ? rawCid.slice(11) : rawCid;
           return rid ? `https://notebooklm.google.com/notebook/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'perplexity' || rawCid.startsWith('perplexity-')) {
+          const rid = rawCid.startsWith('perplexity-') ? rawCid.slice(11) : rawCid;
+          return rid ? `https://www.perplexity.ai/search/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'grok' || rawCid.startsWith('grok-')) {
+          const rid = rawCid.startsWith('grok-') ? rawCid.slice(5) : rawCid;
+          return rid ? `https://grok.com/chat/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'deepseek' || rawCid.startsWith('deepseek-')) {
+          const rid = rawCid.startsWith('deepseek-') ? rawCid.slice(9) : rawCid;
+          return rid ? `https://chat.deepseek.com/a/chat/s/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'mistral' || rawCid.startsWith('mistral-')) {
+          const rid = rawCid.startsWith('mistral-') ? rawCid.slice(8) : rawCid;
+          return rid ? `https://chat.mistral.ai/chat/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'aistudio' || rawCid.startsWith('aistudio-')) {
+          const rid = rawCid.startsWith('aistudio-') ? rawCid.slice(9) : rawCid;
+          return rid ? `https://aistudio.google.com/prompts/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'copilot' || rawCid.startsWith('copilot-')) {
+          const rid = rawCid.startsWith('copilot-') ? rawCid.slice(8) : rawCid;
+          return rid ? `https://copilot.microsoft.com/chats/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'poe' || rawCid.startsWith('poe-')) {
+          const rid = rawCid.startsWith('poe-') ? rawCid.slice(4) : rawCid;
+          return rid ? `https://poe.com/chat/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'qwen' || rawCid.startsWith('qwen-')) {
+          const rid = rawCid.startsWith('qwen-') ? rawCid.slice(5) : rawCid;
+          return rid ? `https://chat.qwen.ai/c/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'kimi' || rawCid.startsWith('kimi-')) {
+          const rid = rawCid.startsWith('kimi-') ? rawCid.slice(5) : rawCid;
+          return rid ? `https://kimi.moonshot.cn/chat/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'meta-ai' || rawCid.startsWith('meta-ai-')) {
+          const rid = rawCid.startsWith('meta-ai-') ? rawCid.slice(8) : rawCid;
+          return rid ? `https://www.meta.ai/prompt/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'huggingchat' || rawCid.startsWith('huggingchat-')) {
+          const rid = rawCid.startsWith('huggingchat-') ? rawCid.slice(12) : rawCid;
+          return rid ? `https://huggingface.co/chat/conversation/${encodeURIComponent(rid)}` : '';
+        }
+        if (src === 'duck-ai' || rawCid.startsWith('duck-ai-')) {
+          return 'https://duck.ai/';
         }
         return '';
       };
@@ -3056,35 +3334,59 @@
     }
   }
 
+  function getLivePackQuery() {
+    if (currentTab === 'search') {
+      return (currentQuery || '').trim() || undefined;
+    }
+    if (currentTab === 'related') {
+      let chat = null;
+      try { chat = extractChat(); } catch (_) {}
+      const canvasTitleEl = document.querySelector('immersive-panel h1, [data-test-id="canvas-title"], .immersive-editor-header h1, .canvas-header-title');
+      const canvasTitle = canvasTitleEl ? (canvasTitleEl.innerText || '').trim() : '';
+      const fullTitle = [chat ? chat.title : '', canvasTitle].filter(Boolean).join(' ').trim();
+      const msgs = chat ? (chat.messages || []) : [];
+      const tailText = msgs.slice(-2).map(m => m.text || '').join(' ');
+      const q = [fullTitle, tailText].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+      return q || undefined;
+    }
+    return undefined;
+  }
+
   function executeBulkPack(action, btnEl) {
-    if (!currentResults || currentResults.length === 0 || !btnEl) return;
-    const chatIds = currentResults.map(r => r.chat_id || r.id).filter(Boolean).slice(0, 5);
-    if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = btnEl.textContent;
-    const orig = btnEl.dataset.origLabel;
+    if (!btnEl) return;
+    const selectedIds = Array.from(selectedChatItems.keys()).filter(Boolean);
+    const chatIds = selectedIds.length > 0
+      ? selectedIds
+      : (currentResults || []).map(r => r.chat_id || r.id).filter(Boolean).slice(0, 5);
+    if (chatIds.length === 0) return;
+
+    const packQuery = getLivePackQuery();
+    const restoreBtn = () => {
+      refreshChatBulkBar(currentResults, currentTab);
+    };
     btnEl.disabled = true;
     btnEl.textContent = '⏳ Packing...';
 
     const payload = {
-      query: currentQuery || undefined,
+      query: packQuery,
       chat_ids: chatIds,
-      max_chars: 8000
+      max_chars: Math.min(20000, Math.max(8000, chatIds.length * 2000))
     };
 
     sendMsgAsync({ action: 'GET_PACK', payload }).then(async (response) => {
       if (!response || !response.success || !response.text) {
-        btnEl.textContent = orig;
         showDrawerToast(`Failed to generate context pack (${response?.error || 'server offline'}).`, 'err');
         return;
       }
       const packText = response.text;
       if (action === 'insert') {
-        btnEl.textContent = orig;
         const res = insertIntoGeminiPrompt(packText, 'Context Pack');
-        btnEl.textContent = res === 'inserted' ? '✓ Inserted Pack!' : '✓ Copied Pack!';
-        setTimeout(() => { if (btnEl) btnEl.textContent = orig; }, 1500);
+        btnEl.textContent = res === 'inserted' ? `✓ Inserted (${chatIds.length})!` : `✓ Copied (${chatIds.length})!`;
+        setTimeout(restoreBtn, 1500);
       } else if (action === 'nlm-push') {
         showDrawerToast(`Uploading ${chatIds.length}-chat Context Pack as .md...`, 'info');
-        const out = await pushFileToNotebookLM(`Context Pack (${currentQuery || chatIds.length + ' chats'})`, packText);
+        const labelHint = (currentTab === 'search' && packQuery) ? packQuery : `${chatIds.length} chats`;
+        const out = await pushFileToNotebookLM(`Context Pack (${labelHint})`, packText);
         if (!out || !out.ok) {
           btnEl.textContent = '✕ Upload Failed';
           showDrawerToast(`Upload Pack failed: ${out?.error || 'unknown error'}`, 'err');
@@ -3095,17 +3397,17 @@
           btnEl.textContent = '✓ Uploaded .md!';
           showDrawerToast(`Uploaded "${out.filename}" as a .md source.`, 'ok');
         }
-        setTimeout(() => { if (btnEl) btnEl.textContent = orig; }, 2600);
+        setTimeout(restoreBtn, 2600);
       } else {
-        btnEl.textContent = orig;
-        const copied = await copyTextToClipboard(packText, btnEl, '✓ Copied Pack!');
-        if (copied) showDrawerToast('Copied Context Pack to clipboard.', 'ok');
+        const copied = await copyTextToClipboard(packText, btnEl, `✓ Copied (${chatIds.length})!`);
+        if (copied) showDrawerToast(`Copied Context Pack for ${chatIds.length} chat(s) to clipboard.`, 'ok');
+        setTimeout(restoreBtn, 1500);
       }
     }).catch((err) => {
-      btnEl.textContent = orig;
       showDrawerToast(`Context pack error: ${err?.message || 'unknown error'}`, 'err');
     }).finally(() => {
       btnEl.disabled = false;
+      if (btnEl.textContent === '⏳ Packing...') restoreBtn();
     });
   }
 
@@ -4888,6 +5190,148 @@
     }
   }
 
+  function _finalizeGenericChat(source, label, convoId, url, titleStripRe, msgs) {
+    const cleanMsgs = [];
+    for (const m of (msgs || [])) {
+      const text = String(m?.text || '').replace(/\n{3,}/g, '\n\n').trim();
+      if (!text) continue;
+      const role = m.role === 'user' ? 'user' : 'assistant';
+      const prev = cleanMsgs[cleanMsgs.length - 1];
+      if (prev && prev.role === role && prev.text === text) continue;
+      cleanMsgs.push({ role, text });
+    }
+    if (cleanMsgs.length === 0) return null;
+    let title = (document.title || '').replace(titleStripRe, '').trim();
+    if (!title || title.toLowerCase() === label.toLowerCase()) {
+      const firstUser = cleanMsgs.find(m => m.role === 'user');
+      title = (firstUser ? firstUser.text : cleanMsgs[0].text).slice(0, 64).replace(/\n/g, ' ').trim();
+    }
+    return {
+      id: convoId ? `${source}-${convoId}` : undefined,
+      source,
+      title: title || `${label} Chat`,
+      url,
+      messages: cleanMsgs,
+      canvases: []
+    };
+  }
+
+  function extractPerplexityChat() {
+    const rawUrl = window.location.href;
+    const m = rawUrl.match(/\/search\/([a-zA-Z0-9._-]+)/);
+    const convoId = m ? m[1] : '';
+    const url = convoId ? `https://www.perplexity.ai/search/${convoId}` : rawUrl.split('?')[0].split('#')[0];
+    const msgs = [];
+    const nodes = document.querySelectorAll('[data-testid="query-text"], h1.group\\/query, div.prose, [class*="markdown-content"]');
+    if (nodes.length > 0) {
+      nodes.forEach(el => {
+        if (el.closest('#chat-context-drawer')) return;
+        const isUser = el.matches('[data-testid="query-text"], h1.group\\/query');
+        msgs.push({ role: isUser ? 'user' : 'assistant', text: (el.innerText || el.textContent || '').trim() });
+      });
+    } else {
+      document.querySelectorAll('main h1, main article').forEach(el => {
+        if (el.closest('#chat-context-drawer')) return;
+        const isUser = el.tagName === 'H1';
+        msgs.push({ role: isUser ? 'user' : 'assistant', text: (el.innerText || el.textContent || '').trim() });
+      });
+    }
+    return _finalizeGenericChat('perplexity', 'Perplexity', convoId, url, /\s*[-–|]\s*Perplexity.*$/i, msgs);
+  }
+
+  function extractGrokChat() {
+    const rawUrl = window.location.href;
+    const m = rawUrl.match(/\/(?:chat|c|share)\/([a-zA-Z0-9_-]+)/);
+    const convoId = m ? m[1] : '';
+    const url = convoId ? `https://grok.com/chat/${convoId}` : rawUrl.split('?')[0].split('#')[0];
+    const STATUS_ONLY = /^(?:planning next moves|working through it|generating special creative content|exploring generative art algorithms|localing dev)$/i;
+    const items = [];
+    const bubbleText = (el) => {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('h2[data-no-copy], [data-testid="conversation-trace"], [data-testid="conversation-working"], [data-testid="conversation-tool-calls"], [data-testid="user-message-actions"], [data-testid="response-footer-actions"], button, svg, script, style').forEach(n => n.remove());
+      return (clone.innerText || clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    };
+    document.querySelectorAll('[data-testid="user-message"]').forEach(el => {
+      if (el.closest('#chat-context-drawer')) return;
+      const src = el.querySelector('[data-bubble-text]') || el;
+      items.push({ el, role: 'user', text: bubbleText(src) });
+    });
+    document.querySelectorAll('[data-testid="assistant-message"]').forEach(el => {
+      if (el.closest('#chat-context-drawer')) return;
+      const prose = Array.from(el.querySelectorAll('[data-testid="conversation-prose"]'));
+      const text = (prose.length ? prose.map(bubbleText).filter(Boolean).join('\n\n') : bubbleText(el)).trim();
+      items.push({ el, role: 'assistant', text });
+    });
+    items.sort((a, b) => ((a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1));
+    const msgs = [];
+    for (const item of items) {
+      const text = item.text;
+      if (!text || STATUS_ONLY.test(text.replace(/\s+/g, ' ').trim())) continue;
+      const prev = msgs[msgs.length - 1];
+      if (prev && prev.text === text) continue;
+      msgs.push({ role: item.role, text });
+    }
+    return _finalizeGenericChat('grok', 'Grok', convoId, url, /\s*[-\u2013|]\s*Grok.*$/i, msgs);
+  }
+
+  function extractDeepSeekChat() {
+    const rawUrl = window.location.href;
+    const m = rawUrl.match(/\/chat\/s\/([a-zA-Z0-9_-]+)/);
+    const convoId = m ? m[1] : '';
+    const url = convoId ? `https://chat.deepseek.com/a/chat/s/${convoId}` : rawUrl.split('?')[0].split('#')[0];
+    const msgs = [];
+    const nodes = document.querySelectorAll('.ds-message, [data-virtual-list-item-key], .ds-markdown');
+    nodes.forEach(el => {
+      if (el.closest('#chat-context-drawer')) return;
+      if (el.matches('.ds-markdown') && el.closest('.ds-message')) return;
+      const isAssistant = el.matches('.ds-markdown') || Boolean(el.querySelector('.ds-markdown'));
+      const text = (el.innerText || el.textContent || '').trim();
+      if (text) msgs.push({ role: isAssistant ? 'assistant' : 'user', text });
+    });
+    return _finalizeGenericChat('deepseek', 'DeepSeek', convoId, url, /\s*[-–|]\s*DeepSeek.*$/i, msgs);
+  }
+
+  function extractMistralChat() {
+    const rawUrl = window.location.href;
+    const m = rawUrl.match(/\/chat\/([a-zA-Z0-9_-]+)/);
+    const convoId = m ? m[1] : '';
+    const url = convoId ? `https://chat.mistral.ai/chat/${convoId}` : rawUrl.split('?')[0].split('#')[0];
+    const msgs = [];
+    const nodes = document.querySelectorAll('[data-message-author-role], [data-testid*="message"]');
+    nodes.forEach(el => {
+      if (el.closest('#chat-context-drawer')) return;
+      const roleAttr = (el.getAttribute('data-message-author-role') || el.getAttribute('data-testid') || '').toLowerCase();
+      const isUser = roleAttr.includes('user') || roleAttr.includes('human');
+      const text = (el.innerText || el.textContent || '').trim();
+      if (text) msgs.push({ role: isUser ? 'user' : 'assistant', text });
+    });
+    if (msgs.length === 0) {
+      document.querySelectorAll('main .prose').forEach((el, idx) => {
+        if (el.closest('#chat-context-drawer')) return;
+        const text = (el.innerText || el.textContent || '').trim();
+        if (text) msgs.push({ role: idx % 2 === 0 ? 'user' : 'assistant', text });
+      });
+    }
+    return _finalizeGenericChat('mistral', 'Mistral Le Chat', convoId, url, /\s*[-–|]\s*(?:Le Chat|Mistral).*$/i, msgs);
+  }
+
+  function extractAIStudioChat() {
+    const rawUrl = window.location.href;
+    const m = rawUrl.match(/\/prompts\/([a-zA-Z0-9_-]+)/);
+    const convoId = m ? m[1] : '';
+    const url = convoId ? `https://aistudio.google.com/prompts/${convoId}` : rawUrl.split('?')[0].split('#')[0];
+    const msgs = [];
+    const turns = document.querySelectorAll('ms-chat-turn, [data-turn-role]');
+    turns.forEach(el => {
+      if (el.closest('#chat-context-drawer')) return;
+      const roleAttr = (el.getAttribute('data-turn-role') || el.querySelector('[data-turn-role]')?.getAttribute('data-turn-role') || '').toLowerCase();
+      const isUser = roleAttr === 'user' || Boolean(el.querySelector('.chat-turn-container.user, [class*="user-turn"]'));
+      const text = (el.innerText || el.textContent || '').trim();
+      if (text) msgs.push({ role: isUser ? 'user' : 'assistant', text });
+    });
+    return _finalizeGenericChat('aistudio', 'Google AI Studio', convoId, url, /\s*[-–|]\s*Google AI Studio.*$/i, msgs);
+  }
+
   function extractChat() {
     const host = window.location.hostname;
     let chat = null;
@@ -4897,8 +5341,38 @@
       chat = extractClaudeChat();
     } else if (host.includes('chatgpt.com') || host.includes('openai.com')) {
       chat = extractChatGPTChat();
-    } else {
+    } else if (host.includes('gemini.google.com')) {
       chat = extractGeminiChat();
+    } else if (host.includes('perplexity.ai')) {
+      chat = extractPerplexityChat();
+    } else if (host.includes('grok.com')) {
+      chat = extractGrokChat();
+    } else if (host.includes('chat.deepseek.com')) {
+      chat = extractDeepSeekChat();
+    } else if (host.includes('chat.mistral.ai')) {
+      chat = extractMistralChat();
+    } else if (host.includes('aistudio.google.com')) {
+      chat = extractAIStudioChat();
+    }
+    // Self-learning DOM subtraction fallback for all other web AI hosts — also
+    // preferred when a learned rule exists or when a heuristic extractor missed
+    // one of the two roles (e.g., captured only assistant replies).
+    const isCoreHost = host.includes('gemini.google.com')
+      || host.includes('notebooklm.google.com')
+      || host.includes('notebook.google.com')
+      || host.includes('claude.ai')
+      || host.includes('chatgpt.com')
+      || host.includes('openai.com');
+    const grokDomOk = host.includes('grok.com') && chat && chat.messages && chat.messages.length > 0;
+    if (!isCoreHost && !grokDomOk && window.__chatContextAutoLearner) {
+      // Single source of truth for non-core hosts: prefer the self-learning
+      // extractor's output whenever it finds messages so heuristic extractors
+      // cannot produce competing noisy syncs. Grok is excluded when the
+      // stable data-testid extractor already returned document order.
+      const learnedChat = window.__chatContextAutoLearner.extractChat();
+      if (learnedChat && learnedChat.messages && learnedChat.messages.length > 0) {
+        chat = learnedChat;
+      }
     }
     if (chat) {
       const sf = getMergedServedFiles().map(({ filename, type }) => ({ filename, type }));
@@ -6312,6 +6786,18 @@
         }
       }
     }
+    if (Array.isArray(chat.canvases) && chat.canvases.length && window.__chatContextCanvasBridge?.shouldIgnoreCapture) {
+      const keptCanvases = [];
+      for (const cv of chat.canvases) {
+        try {
+          if (cv && cv.content && await window.__chatContextCanvasBridge.shouldIgnoreCapture(cv.content)) {
+            continue;
+          }
+        } catch (_) {}
+        keptCanvases.push(cv);
+      }
+      chat.canvases = keptCanvases;
+    }
     const canvasHash = (chat.canvases || []).map(c => c.title + ':' + c.content.length).join('|');
     const nlmHash = chat.source === 'notebooklm'
       ? `:${(chat.notebook_sources || []).length}:${(chat.notebook_studio || []).length}:${(chat.notebook_sources || []).slice(0, 5).map(s => s.title).join(',')}`
@@ -6555,9 +7041,41 @@
     window.navigation?.addEventListener('navigatesuccess', onNavEvent);
   } catch (e) {}
   window.addEventListener('popstate', onNavEvent);
-  const onRuntimeMessage = (msg) => {
+  const onRuntimeMessage = (msg, _sender, sendResponse) => {
     if (msg && msg.action === 'ROUTE_CHANGED') scheduleTransientTimer(handleRouteChange, 50);
     if (msg && msg.action === 'TOGGLE_DRAWER') toggleDrawer();
+    if (msg && msg.action === 'CAPTURE_DOM_SNAPSHOT') {
+      try {
+        const sel = String(msg.selector || '').trim();
+        const root = (sel && document.querySelector(sel)) || document.querySelector('main') || document.body;
+        const clone = root ? root.cloneNode(true) : null;
+        if (clone) {
+          clone.querySelectorAll('script, style, svg, path, img, video, canvas, noscript, #chat-context-drawer').forEach(n => n.remove());
+        }
+        const extracted = (() => { try { return extractChat(); } catch (_) { return null; } })();
+        const roles = Array.isArray(extracted?.messages)
+          ? extracted.messages.reduce((acc, m) => { acc[m.role] = (acc[m.role] || 0) + 1; return acc; }, {})
+          : {};
+        sendResponse({
+          ok: true,
+          url: window.location.href,
+          host: window.location.hostname,
+          title: document.title || '',
+          selector: sel || (document.querySelector('main') ? 'main' : 'body'),
+          html: clone ? clone.outerHTML : '',
+          learned_rule: window.__chatContextAutoLearner?.getRule?.() || null,
+          extracted_preview: {
+            source: extracted?.source || null,
+            message_count: Array.isArray(extracted?.messages) ? extracted.messages.length : 0,
+            roles,
+            learned: Boolean(extracted?._learned),
+          },
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+      return true;
+    }
   };
   try {
     chrome.runtime.onMessage?.addListener(onRuntimeMessage);

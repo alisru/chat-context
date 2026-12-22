@@ -106,7 +106,7 @@ The extension runs automatically on **Gemini**, **Claude**, **ChatGPT**, and **N
 - **Action Buttons on Cards**:
   - **📥 Insert Full / Insert Brief**: Pastes the full Canvas or a compact continuation brief directly into your active AI composer.
   - **🔗 Link**: Inserts a clean MCP reference ID so the AI can read it on demand without bloating your prompt.
-  - **▶ Continue**: Generates a compact Beginning/Middle/End continuation brief with locked decisions and open loops.
+  - **▶ Continue**: Generates a compact Paragon (or optional `v57`) continuation brief with original goal, locked decisions, and open loops.
   - **👁️ View / 🧭 Dashboard**: Opens inline or jumps directly to that chat/Canvas in the local Web Dashboard.
 
 ---
@@ -156,7 +156,7 @@ Assembles a token-budgeted excerpt bundle (`12,000` chars default, `30,000` max)
 - **`mode="related"`**: Find chats semantically related to a given `chat_id`.
 
 ### 5.5 `continue_chat`
-- **`mode="continue"`**: Beginning/Middle/End continuation arc for resuming a long thread.
+- **`mode="continue"`**: Paragon (default) or `v57` continuation packet extracting goal, locked decisions, open loops, canvases, and related sessions.
 - **`mode="digest"`**: Fast extractive summary of a chat.
 - **`mode="handoff"`**: Cross-AI baton handoff packet formatted for pasting or passing to a different AI model.
 

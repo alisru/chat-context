@@ -142,21 +142,19 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
     ]
     first_len = lengths[0]
 
-    # Fast path 1: all 388-byte symmetric int8
+    # Fast path 1: all 388-byte symmetric int8 (zero-loop C-level buffer concat)
     if first_len == EMB_BYTES_I8_SYM and all(ln == EMB_BYTES_I8_SYM for ln in lengths):
-        arr = np.empty((n, EMB_BYTES_I8_SYM), dtype=np.uint8)
-        for i, b in enumerate(blobs):
-            arr[i] = np.frombuffer(b, dtype=np.uint8, count=EMB_BYTES_I8_SYM)  # type: ignore[arg-type]
+        raw = b"".join(b if isinstance(b, bytes) else bytes(b) for b in blobs)  # type: ignore[arg-type]
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(n, EMB_BYTES_I8_SYM)
         scales = arr[:, :4].view("<f4")
         scales = np.where(np.isfinite(scales), scales, np.float32(0.0))
         q = arr[:, 4:].view(np.int8).astype(np.float32)
         return q * scales, np.ones(n, dtype=bool)
 
-    # Fast path 2: all 1536-byte float32
+    # Fast path 2: all 1536-byte float32 (zero-loop C-level buffer concat)
     if first_len == EMB_BYTES_F32 and all(ln == EMB_BYTES_F32 for ln in lengths):
-        mat = np.empty((n, EMB_DIM), dtype=np.float32)
-        for i, b in enumerate(blobs):
-            mat[i] = np.frombuffer(b, dtype="<f4", count=EMB_DIM)  # type: ignore[arg-type]
+        raw = b"".join(b if isinstance(b, bytes) else bytes(b) for b in blobs)  # type: ignore[arg-type]
+        mat = np.frombuffer(raw, dtype="<f4").reshape(n, EMB_DIM).copy()
         return mat, np.ones(n, dtype=bool)
 
     # Mixed / general path: group by length for vectorized decoding per format

@@ -358,9 +358,22 @@ class ThreeWayCanvasSync:
         remote_text: str,
         file_path: str = "",
         gdoc_rev_id: str = "",
+        commit_state: bool = True,
     ) -> dict[str, Any]:
-        """Reconcile local and remote versions of a canvas against stored base state."""
+        """Reconcile local and remote versions of a canvas against stored base state.
+
+        When ``commit_state=False``, the computed ``sync_state`` row is returned under
+        ``pending_state`` instead of being written immediately, allowing two-phase callers
+        to persist/push the merged content first and then call ``commit_reconcile_state()``.
+        """
         self.ensure_schema()
+
+        def _finalize(state_kwargs: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+            if commit_state:
+                self._upsert_state(**state_kwargs)
+            else:
+                payload["pending_state"] = state_kwargs
+            return payload
 
         local_text = "" if local_text is None else local_text
         remote_text = "" if remote_text is None else remote_text
@@ -374,31 +387,33 @@ class ThreeWayCanvasSync:
         now = _utc_now_iso()
 
         if local_sha == remote_sha:
-            self._upsert_state(
-                canvas_id=canvas_id,
-                file_path=eff_file_path,
-                base_sha256=local_sha,
-                local_sha256=local_sha,
-                remote_sha256=remote_sha,
-                gdoc_rev_id=eff_gdoc_rev_id,
-                base_text=local_text,
-                updated_at=now,
+            return _finalize(
+                {
+                    "canvas_id": canvas_id,
+                    "file_path": eff_file_path,
+                    "base_sha256": local_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "base_text": local_text,
+                    "updated_at": now,
+                },
+                {
+                    "canvas_id": canvas_id,
+                    "action": "noop",
+                    "merged_text": local_text,
+                    "has_conflicts": False,
+                    "conflict_count": 0,
+                    "conflicts": [],
+                    "base_sha256": local_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "merged_sha256": local_sha,
+                    "file_path": eff_file_path,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "updated_at": now,
+                },
             )
-            return {
-                "canvas_id": canvas_id,
-                "action": "noop",
-                "merged_text": local_text,
-                "has_conflicts": False,
-                "conflict_count": 0,
-                "conflicts": [],
-                "base_sha256": local_sha,
-                "local_sha256": local_sha,
-                "remote_sha256": remote_sha,
-                "merged_sha256": local_sha,
-                "file_path": eff_file_path,
-                "gdoc_rev_id": eff_gdoc_rev_id,
-                "updated_at": now,
-            }
 
         if existing is None or not existing.base_sha256:
             base_text = ""
@@ -411,58 +426,62 @@ class ThreeWayCanvasSync:
         remote_changed = remote_sha != base_sha
 
         if local_changed and not remote_changed:
-            self._upsert_state(
-                canvas_id=canvas_id,
-                file_path=eff_file_path,
-                base_sha256=local_sha,
-                local_sha256=local_sha,
-                remote_sha256=local_sha,
-                gdoc_rev_id=eff_gdoc_rev_id,
-                base_text=local_text,
-                updated_at=now,
+            return _finalize(
+                {
+                    "canvas_id": canvas_id,
+                    "file_path": eff_file_path,
+                    "base_sha256": local_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": local_sha,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "base_text": local_text,
+                    "updated_at": now,
+                },
+                {
+                    "canvas_id": canvas_id,
+                    "action": "push_local",
+                    "merged_text": local_text,
+                    "has_conflicts": False,
+                    "conflict_count": 0,
+                    "conflicts": [],
+                    "base_sha256": local_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "merged_sha256": local_sha,
+                    "file_path": eff_file_path,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "updated_at": now,
+                },
             )
-            return {
-                "canvas_id": canvas_id,
-                "action": "push_local",
-                "merged_text": local_text,
-                "has_conflicts": False,
-                "conflict_count": 0,
-                "conflicts": [],
-                "base_sha256": local_sha,
-                "local_sha256": local_sha,
-                "remote_sha256": remote_sha,
-                "merged_sha256": local_sha,
-                "file_path": eff_file_path,
-                "gdoc_rev_id": eff_gdoc_rev_id,
-                "updated_at": now,
-            }
 
         if remote_changed and not local_changed:
-            self._upsert_state(
-                canvas_id=canvas_id,
-                file_path=eff_file_path,
-                base_sha256=remote_sha,
-                local_sha256=remote_sha,
-                remote_sha256=remote_sha,
-                gdoc_rev_id=eff_gdoc_rev_id,
-                base_text=remote_text,
-                updated_at=now,
+            return _finalize(
+                {
+                    "canvas_id": canvas_id,
+                    "file_path": eff_file_path,
+                    "base_sha256": remote_sha,
+                    "local_sha256": remote_sha,
+                    "remote_sha256": remote_sha,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "base_text": remote_text,
+                    "updated_at": now,
+                },
+                {
+                    "canvas_id": canvas_id,
+                    "action": "pull_remote",
+                    "merged_text": remote_text,
+                    "has_conflicts": False,
+                    "conflict_count": 0,
+                    "conflicts": [],
+                    "base_sha256": remote_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "merged_sha256": remote_sha,
+                    "file_path": eff_file_path,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "updated_at": now,
+                },
             )
-            return {
-                "canvas_id": canvas_id,
-                "action": "pull_remote",
-                "merged_text": remote_text,
-                "has_conflicts": False,
-                "conflict_count": 0,
-                "conflicts": [],
-                "base_sha256": remote_sha,
-                "local_sha256": local_sha,
-                "remote_sha256": remote_sha,
-                "merged_sha256": remote_sha,
-                "file_path": eff_file_path,
-                "gdoc_rev_id": eff_gdoc_rev_id,
-                "updated_at": now,
-            }
 
         base_text_valid = sha256_text(base_text) == base_sha
         if base_text_valid:
@@ -493,59 +512,72 @@ class ThreeWayCanvasSync:
         conflicts: list[dict[str, Any]] = merge_result["conflicts"]
 
         if not has_conflicts:
-            self._upsert_state(
-                canvas_id=canvas_id,
-                file_path=eff_file_path,
-                base_sha256=merged_sha,
-                local_sha256=merged_sha,
-                remote_sha256=merged_sha,
-                gdoc_rev_id=eff_gdoc_rev_id,
-                base_text=merged_text,
-                updated_at=now,
+            return _finalize(
+                {
+                    "canvas_id": canvas_id,
+                    "file_path": eff_file_path,
+                    "base_sha256": merged_sha,
+                    "local_sha256": merged_sha,
+                    "remote_sha256": merged_sha,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "base_text": merged_text,
+                    "updated_at": now,
+                },
+                {
+                    "canvas_id": canvas_id,
+                    "action": "merged_clean",
+                    "merged_text": merged_text,
+                    "has_conflicts": False,
+                    "conflict_count": 0,
+                    "conflicts": [],
+                    "base_sha256": merged_sha,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "merged_sha256": merged_sha,
+                    "file_path": eff_file_path,
+                    "gdoc_rev_id": eff_gdoc_rev_id,
+                    "updated_at": now,
+                },
             )
-            return {
+
+        preserved_base_sha = existing.base_sha256 if existing else ""
+        preserved_base_text = existing.base_text if existing else ""
+        return _finalize(
+            {
                 "canvas_id": canvas_id,
-                "action": "merged_clean",
+                "file_path": eff_file_path,
+                "base_sha256": preserved_base_sha,
+                "local_sha256": local_sha,
+                "remote_sha256": remote_sha,
+                "gdoc_rev_id": eff_gdoc_rev_id,
+                "base_text": preserved_base_text,
+                "updated_at": now,
+            },
+            {
+                "canvas_id": canvas_id,
+                "action": "conflict",
                 "merged_text": merged_text,
-                "has_conflicts": False,
-                "conflict_count": 0,
-                "conflicts": [],
-                "base_sha256": merged_sha,
+                "has_conflicts": True,
+                "conflict_count": conflict_count,
+                "conflicts": conflicts,
+                "base_sha256": preserved_base_sha,
                 "local_sha256": local_sha,
                 "remote_sha256": remote_sha,
                 "merged_sha256": merged_sha,
                 "file_path": eff_file_path,
                 "gdoc_rev_id": eff_gdoc_rev_id,
                 "updated_at": now,
-            }
-
-        preserved_base_sha = existing.base_sha256 if existing else ""
-        preserved_base_text = existing.base_text if existing else ""
-        self._upsert_state(
-            canvas_id=canvas_id,
-            file_path=eff_file_path,
-            base_sha256=preserved_base_sha,
-            local_sha256=local_sha,
-            remote_sha256=remote_sha,
-            gdoc_rev_id=eff_gdoc_rev_id,
-            base_text=preserved_base_text,
-            updated_at=now,
+            },
         )
-        return {
-            "canvas_id": canvas_id,
-            "action": "conflict",
-            "merged_text": merged_text,
-            "has_conflicts": True,
-            "conflict_count": conflict_count,
-            "conflicts": conflicts,
-            "base_sha256": preserved_base_sha,
-            "local_sha256": local_sha,
-            "remote_sha256": remote_sha,
-            "merged_sha256": merged_sha,
-            "file_path": eff_file_path,
-            "gdoc_rev_id": eff_gdoc_rev_id,
-            "updated_at": now,
-        }
+
+    def commit_reconcile_state(self, result: dict[str, Any]) -> bool:
+        """Persist deferred ``pending_state`` from ``reconcile_canvas(..., commit_state=False)``."""
+        pending = result.get("pending_state") if isinstance(result, dict) else None
+        if not isinstance(pending, dict):
+            return False
+        self.ensure_schema()
+        self._upsert_state(**pending)
+        return True
 
     def _load_sync_state_indexes(
         self,

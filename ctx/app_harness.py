@@ -103,10 +103,23 @@ def ensure_canvas_versions_schema(con) -> None:
             content TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             note TEXT DEFAULT '',
-            created TEXT NOT NULL
+            created TEXT NOT NULL,
+            editor_agent TEXT DEFAULT '',
+            editor_chat_id TEXT DEFAULT '',
+            editor_chat_title TEXT DEFAULT ''
         )
         """
     )
+    existing_cols = {
+        str(r[1])
+        for r in con.execute(f'PRAGMA "{schema}".table_info(canvas_versions)').fetchall()
+    }
+    for col_name in ("editor_agent", "editor_chat_id", "editor_chat_title"):
+        if col_name not in existing_cols:
+            try:
+                con.execute(f'ALTER TABLE "{schema}".canvas_versions ADD COLUMN {col_name} TEXT DEFAULT \'\'')
+            except Exception:
+                pass
     con.execute(f'CREATE INDEX IF NOT EXISTS "{schema}".idx_cv_canvas ON canvas_versions(canvas_id, version_num DESC)')
     con.commit()
     if db_file:
@@ -121,6 +134,9 @@ def record_canvas_version(
     content: str,
     note: str = "",
     content_hash: str = "",
+    editor_agent: str = "",
+    editor_chat_id: str = "",
+    editor_chat_title: str = "",
     commit: bool = True,
 ) -> int:
     ensure_canvas_versions_schema(con)
@@ -134,12 +150,27 @@ def record_canvas_version(
         return int(last["version_num"])
     next_v = (int(last["version_num"]) + 1) if last else 1
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ag = str(editor_agent or "").strip()[:80]
+    cid_chat = str(editor_chat_id or "").strip()
+    if cid_chat == HARNESS_CHAT_ID:
+        cid_chat = ""
+    ctitle = str(editor_chat_title or "").strip()[:160]
+    if cid_chat and (not ctitle or not ag):
+        try:
+            crow = con.execute("SELECT title, source FROM chats WHERE id = ? LIMIT 1", (cid_chat,)).fetchone()
+            if crow:
+                if not ctitle and crow["title"]:
+                    ctitle = str(crow["title"]).strip()[:160]
+                if not ag and crow["source"]:
+                    ag = str(crow["source"]).strip()[:80]
+        except Exception:
+            pass
     con.execute(
         f"""
-        INSERT INTO {tbl} (canvas_id, version_num, title, content, content_hash, note, created)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO {tbl} (canvas_id, version_num, title, content, content_hash, note, created, editor_agent, editor_chat_id, editor_chat_title)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (canvas_id, next_v, title or canvas_id, content, chash, (note or "")[:200], now),
+        (canvas_id, next_v, title or canvas_id, content, chash, (note or "")[:200], now, ag, cid_chat[:120], ctitle),
     )
     if commit:
         con.commit()
@@ -151,7 +182,10 @@ def list_canvas_versions(con, canvas_id: str, limit: int = 50) -> list[dict[str,
     tbl = _cv_versions_table(con)
     rows = con.execute(
         f"""
-        SELECT version_num, title, content_hash, note, created, LENGTH(content) AS char_count
+        SELECT version_num, title, content_hash, note, created, LENGTH(content) AS char_count,
+               COALESCE(editor_agent, '') AS editor_agent,
+               COALESCE(editor_chat_id, '') AS editor_chat_id,
+               COALESCE(editor_chat_title, '') AS editor_chat_title
         FROM {tbl}
         WHERE canvas_id = ?
         ORDER BY version_num DESC
@@ -183,6 +217,7 @@ def restore_canvas_version(con, canvas_id: str, version_num: int) -> dict[str, A
         title=row["title"],
         content=row["content"],
         note=f"restored from v{version_num}",
+        editor_agent="user",
     )
     record_canvas_activity(
         canvas_id=canvas_id,
@@ -198,6 +233,37 @@ def restore_canvas_version(con, canvas_id: str, version_num: int) -> dict[str, A
         "version_num": new_v,
         "content_hash": row["content_hash"],
     }
+
+
+def fork_canvas_version(con, canvas_id: str, version_num: int, new_title: str = "") -> dict[str, Any]:
+    ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
+    row = con.execute(
+        f"SELECT * FROM {tbl} WHERE canvas_id = ? AND version_num = ?",
+        (canvas_id, int(version_num)),
+    ).fetchone()
+    if not row:
+        return {"ok": False, "error": f"Version v{version_num} not found for {canvas_id}"}
+    orig = con.execute("SELECT title, type, chat_id, workspace FROM canvases WHERE id = ?", (canvas_id,)).fetchone()
+    orig_title = (orig["title"] if orig and orig["title"] else row["title"]) or canvas_id
+    orig_type = (orig["type"] if orig and orig["type"] else "") or detect_artifact_type(row["content"], orig_title)
+    orig_chat_id = (orig["chat_id"] if orig and orig["chat_id"] else "") or ""
+    orig_ws = (orig["workspace"] if orig and orig["workspace"] else "default") or "default"
+    fork_title = (new_title or "").strip() or f"{orig_title} (v{int(version_num)} fork)"
+    res = save_hosted_canvas(
+        con,
+        title=fork_title,
+        content=str(row["content"] or ""),
+        artifact_type=orig_type,
+        chat_id=orig_chat_id,
+        workspace=orig_ws,
+        editor_agent="user",
+        version_note=f"forked from v{int(version_num)}",
+    )
+    if res.get("ok"):
+        res["forked_from"] = canvas_id
+        res["forked_version"] = int(version_num)
+    return res
 
 
 
@@ -232,13 +298,26 @@ def _score_canvas_window_title(
     score = 0
     if pid_match:
         score += 200
-    for hint in title_hints:
-        h_norm = _norm_win_title(hint)
-        if h_norm and h_norm in norm:
-            score += 120
-            break
-    if "chat context harness" in norm:
+    is_harness = "chat context harness" in norm
+    # Never match normal browser tabs (e.g. "Join the Gift Train - Brave") unless
+    # they are an actual Canvas Harness window or match a tracked popup PID.
+    if not is_harness and not pid_match:
+        return 0
+    if is_harness:
         score += 100
+    norm_hints = [_norm_win_title(h) for h in title_hints if _norm_win_title(h)]
+    hint_matched = False
+    for h_norm in norm_hints:
+        if h_norm in norm:
+            score += 120
+            hint_matched = True
+            break
+    # CRITICAL: When specific title_hints were provided (e.g. a newly edited canvas),
+    # never match a *different* open Canvas Harness window just because it contains
+    # "chat context harness" or shares the same Chromium browser PID — otherwise
+    # new canvases hijack an unrelated open window instead of popping open!
+    if norm_hints and not hint_matched:
+        return 0
     if "live showcase" in norm:
         score += 40
     return score
@@ -436,6 +515,195 @@ def get_canvas_activity(limit: int = 20) -> tuple[dict[str, Any] | None, list[di
         return latest, [dict(x) for x in items]
 
 
+_SPOTLIGHT_LOCK = threading.Lock()
+_SPOTLIGHT_SEQ = 0
+_CANVAS_SPOTLIGHTS: dict[str, dict[str, Any]] = {}
+
+
+def resolve_spotlight_lines(
+    content: str,
+    *,
+    line: int = 0,
+    end_line: int = 0,
+    query: str = "",
+    node_title: str = "",
+) -> tuple[int, int, str]:
+    """Resolve a target line range and preview snippet inside canvas content."""
+    lines = (content or "").replace("\r\n", "\n").split("\n")
+    total = max(1, len(lines))
+    if line and int(line) > 0:
+        ln = max(1, min(int(line), total))
+        end_ln = max(ln, min(int(end_line or ln), total))
+        preview = (lines[ln - 1] if ln - 1 < len(lines) else "").strip()[:120]
+        return ln, end_ln, preview
+
+    nt = (node_title or "").strip().lower()
+    if nt:
+        for i, raw in enumerate(lines, start=1):
+            s = raw.strip()
+            if s.startswith("#") and nt in s.lower():
+                return i, i, s[:120]
+        for i, raw in enumerate(lines, start=1):
+            if nt in raw.lower():
+                return i, i, raw.strip()[:120]
+
+    q = (query or "").strip().lower()
+    if q:
+        for i, raw in enumerate(lines, start=1):
+            if q in raw.lower():
+                return i, i, raw.strip()[:120]
+
+    return 0, 0, ""
+
+
+def _compute_changed_lines(old_text: str, new_text: str) -> list[int]:
+    """Return sorted 1-based line numbers in new_text that were inserted or replaced."""
+    import difflib
+    old_lines = (old_text or "").replace("\r\n", "\n").split("\n")
+    new_lines = (new_text or "").replace("\r\n", "\n").split("\n")
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    changed: list[int] = []
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag in ("insert", "replace"):
+            changed.extend(range(j1 + 1, j2 + 1))
+    return sorted({n for n in changed if n > 0})
+
+
+def set_canvas_spotlight(
+    canvas_id: str,
+    *,
+    line: int = 0,
+    end_line: int = 0,
+    lines: list[int] | None = None,
+    query: str = "",
+    note: str = "",
+    highlight: bool = True,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Store or clear a live scroll/highlight spotlight directive for a canvas."""
+    global _SPOTLIGHT_SEQ
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    norm_lines = [] if clear else sorted({int(x) for x in (lines or []) if int(x) > 0})
+    eff_line = 0 if clear else int(line or 0)
+    eff_end = 0 if clear else int(end_line or eff_line or 0)
+    if not clear and norm_lines and eff_line <= 0:
+        eff_line = norm_lines[0]
+        eff_end = norm_lines[-1]
+    with _SPOTLIGHT_LOCK:
+        _SPOTLIGHT_SEQ += 1
+        sp: dict[str, Any] = {
+            "seq": _SPOTLIGHT_SEQ,
+            "canvas_id": canvas_id,
+            "active": not clear,
+            "line": eff_line,
+            "end_line": eff_end,
+            "lines": norm_lines,
+            "query": "" if clear else str(query or ""),
+            "note": "" if clear else str(note or ""),
+            "highlight": False if clear else bool(highlight),
+            "updated_at": now,
+        }
+        _CANVAS_SPOTLIGHTS[canvas_id] = sp
+        return dict(sp)
+
+
+def get_canvas_spotlight(canvas_id: str) -> dict[str, Any] | None:
+    with _SPOTLIGHT_LOCK:
+        sp = _CANVAS_SPOTLIGHTS.get(canvas_id)
+        return dict(sp) if sp else None
+
+
+def focus_canvas_spotlight(
+    con,
+    canvas_id: str,
+    *,
+    line: int = 0,
+    end_line: int = 0,
+    lines: list[int] | None = None,
+    query: str = "",
+    node_title: str = "",
+    note: str = "",
+    highlight: bool = True,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Show/focus a specific canvas window and scroll/highlight a target spot."""
+    from .db import resolve_canvas_content
+    row = con.execute(
+        "SELECT id, title, content, file_path, type FROM canvases WHERE id = ?",
+        (canvas_id,),
+    ).fetchone()
+    if not row:
+        return {"ok": False, "error": f"Canvas not found: {canvas_id}"}
+    cid = str(row["id"])
+    title = str(row["title"] or cid)
+    body = str(resolve_canvas_content(row["file_path"], row["content"]) or "")
+    atype = detect_artifact_type(body, title, str(row["type"] or ""))
+    eff_lines = sorted({int(x) for x in (lines or []) if int(x) > 0})
+    eff_note = str(note or "")
+    if clear:
+        res_line, res_end, matched_text = 0, 0, ""
+        eff_lines = []
+    elif eff_lines:
+        res_line, res_end = eff_lines[0], eff_lines[-1]
+        all_lines = body.replace("\r\n", "\n").split("\n")
+        matched_text = (all_lines[res_line - 1] if 0 <= res_line - 1 < len(all_lines) else "").strip()[:120]
+    elif not line and not query and not node_title:
+        res_line, res_end, matched_text = 0, 0, ""
+        try:
+            vers = list_canvas_versions(con, cid, limit=2)
+            if len(vers) >= 2:
+                tbl = _cv_versions_table(con)
+                prev_row = con.execute(
+                    f"SELECT content FROM {tbl} WHERE canvas_id = ? AND version_num = ?",
+                    (cid, int(vers[1]["version_num"])),
+                ).fetchone()
+                prev_body = str(prev_row["content"] or "") if prev_row else ""
+                eff_lines = _compute_changed_lines(prev_body, body)
+                if eff_lines:
+                    res_line, res_end = eff_lines[0], eff_lines[-1]
+                    all_lines = body.replace("\r\n", "\n").split("\n")
+                    matched_text = (all_lines[res_line - 1] if 0 <= res_line - 1 < len(all_lines) else "").strip()[:120]
+                    if not eff_note:
+                        eff_note = f"Latest changes ({len(eff_lines)} line{'s' if len(eff_lines) != 1 else ''})"
+        except Exception:
+            pass
+    else:
+        res_line, res_end, matched_text = resolve_spotlight_lines(
+            body,
+            line=line,
+            end_line=end_line,
+            query=query,
+            node_title=node_title,
+        )
+    sp = set_canvas_spotlight(
+        cid,
+        line=res_line,
+        end_line=res_end,
+        lines=eff_lines,
+        query=query or node_title,
+        note=eff_note,
+        highlight=highlight,
+        clear=clear,
+    )
+    record_canvas_activity(
+        canvas_id=cid,
+        title=title,
+        artifact_type=atype,
+        action="clear_spotlight" if clear else "spotlight",
+        content_hash=compute_content_hash(body),
+    )
+    return {
+        "ok": True,
+        "canvas_id": cid,
+        "title": title,
+        "line": res_line,
+        "end_line": res_end,
+        "lines": eff_lines,
+        "matched_text": matched_text,
+        "spotlight": sp,
+    }
+
+
 _HTML_RE = re.compile(r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<svg\b)", re.I)
 _CODE_EXTS = {
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -522,22 +790,9 @@ def _ensure_host_chat(con, chat_id: str, workspace: str = "default") -> str:
 
 def _resolve_urls_for_canvas(canvas_id: str) -> dict[str, str]:
     local_base = "http://127.0.0.1:8767"
-    public_base = local_base
-    tunnel_detected = False
-    try:
-        from .server import _resolve_public_base_url
-        base, is_tunnel, _src = _resolve_public_base_url(None)
-        if base:
-            public_base = base.rstrip("/")
-            tunnel_detected = bool(is_tunnel)
-    except Exception as exc:
-        print(f"[canvas:urls:warn] id={canvas_id} err={type(exc).__name__}: {exc}", flush=True)
     return {
         "local_url": f"{local_base}/app/{canvas_id}",
         "raw_url": f"{local_base}/app/{canvas_id}/raw",
-        "app_url": f"{public_base}/app/{canvas_id}",
-        "public_raw_url": f"{public_base}/app/{canvas_id}/raw",
-        "tunnel_detected": tunnel_detected,
     }
 
 
@@ -550,6 +805,11 @@ def save_hosted_canvas(
     artifact_type: str = "",
     chat_id: str = "",
     workspace: str = "default",
+    editor_agent: str = "",
+    version_note: str = "",
+    project_name: str = "",
+    tags: Any = None,
+    summary: str = "",
 ) -> dict[str, Any]:
     title_clean = (title or "").strip()
     if not title_clean:
@@ -559,6 +819,15 @@ def save_hosted_canvas(
     text = str(content)
     ws = (workspace or "default").strip() or "default"
     cid = (canvas_id or "").strip()
+    proj_clean = (project_name or "").strip()
+    summary_clean = (summary or "").strip()
+    norm_tags: dict[str, list[str]] = {}
+    if tags:
+        try:
+            from .arm_organize import _normalize_tags
+            norm_tags = _normalize_tags(tags)
+        except Exception:
+            norm_tags = {}
     created = False
 
     t_start = time.perf_counter()
@@ -566,11 +835,17 @@ def save_hosted_canvas(
     stage = "init"
     try:
         t0 = time.perf_counter()
+        prev_content = ""
         if cid:
             stage = "lookup_existing"
-            existing = con.execute("SELECT id, chat_id, type, workspace FROM canvases WHERE id = ?", (cid,)).fetchone()
+            existing = con.execute("SELECT id, chat_id, type, workspace, content, file_path FROM canvases WHERE id = ?", (cid,)).fetchone()
             if existing:
                 host_chat_id = existing["chat_id"] or _ensure_host_chat(con, chat_id, ws)
+                try:
+                    from .db import resolve_canvas_content
+                    prev_content = str(resolve_canvas_content(existing["file_path"], existing["content"]) or "")
+                except Exception:
+                    prev_content = str(existing["content"] or "")
                 if not artifact_type and existing["type"]:
                     resolved_type = existing["type"]
                 else:
@@ -591,37 +866,67 @@ def save_hosted_canvas(
         stage = "db_commit"
         t0 = time.perf_counter()
         ensure_canvas_versions_schema(con)
+        if proj_clean or norm_tags or summary_clean:
+            try:
+                from .arm_organize import ensure_organize_columns
+                ensure_organize_columns(con)
+            except Exception:
+                pass
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         chash = compute_content_hash(text)
         import sqlite3 as _sqlite3
+        from .db import CHATS_WRITE_LOCK
 
         last_err: Exception | None = None
         vnum = 1
         for attempt in range(6):
             try:
-                con.execute(
-                    """
-                    INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
-                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        content = excluded.content,
-                        type = excluded.type,
-                        workspace = excluded.workspace,
-                        updated = excluded.updated
-                    """,
-                    (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
-                )
-                vnum = record_canvas_version(
-                    con,
-                    canvas_id=cid,
-                    title=title_clean,
-                    content=text,
-                    note="created" if created else "saved",
-                    content_hash=chash,
-                    commit=False,
-                )
-                con.commit()
+                with CHATS_WRITE_LOCK:
+                    con.execute(
+                        """
+                        INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
+                        VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            title = excluded.title,
+                            content = excluded.content,
+                            type = excluded.type,
+                            workspace = excluded.workspace,
+                            updated = excluded.updated
+                        """,
+                        (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
+                    )
+                    if proj_clean or norm_tags or summary_clean:
+                        set_parts: list[str] = []
+                        set_params: list[Any] = []
+                        if proj_clean:
+                            set_parts.append("project_name = ?")
+                            set_params.append(proj_clean)
+                        if norm_tags:
+                            set_parts.append("tags_json = ?")
+                            set_params.append(json.dumps(norm_tags, ensure_ascii=False))
+                        if summary_clean:
+                            set_parts.append("summary = ?")
+                            set_params.append(summary_clean)
+                        if set_parts:
+                            set_params.append(cid)
+                            con.execute(f"UPDATE canvases SET {', '.join(set_parts)} WHERE id = ?", tuple(set_params))
+                        if proj_clean and host_chat_id and host_chat_id != HARNESS_CHAT_ID:
+                            con.execute(
+                                "UPDATE chats SET project_name = ? WHERE id = ? AND COALESCE(project_name, '') = ''",
+                                (proj_clean, host_chat_id),
+                            )
+                    vnum = record_canvas_version(
+                        con,
+                        canvas_id=cid,
+                        title=title_clean,
+                        content=text,
+                        note=version_note or ("created" if created else "saved"),
+                        content_hash=chash,
+                        editor_agent=editor_agent,
+                        editor_chat_id=(chat_id or (host_chat_id if host_chat_id != HARNESS_CHAT_ID else "")),
+                        commit=False,
+                    )
+                    con.commit()
                 last_err = None
                 break
             except _sqlite3.OperationalError as exc:
@@ -640,6 +945,18 @@ def save_hosted_canvas(
 
         stage = "record_activity"
         t0 = time.perf_counter()
+        if not created and prev_content != text:
+            try:
+                changed_lines = _compute_changed_lines(prev_content, text)
+                if changed_lines:
+                    set_canvas_spotlight(
+                        cid,
+                        lines=changed_lines,
+                        note=f"Updated ({len(changed_lines)} changed line{'s' if len(changed_lines) != 1 else ''})",
+                        highlight=True,
+                    )
+            except Exception:
+                pass
         record_canvas_activity(
             canvas_id=cid,
             title=title_clean,
@@ -669,7 +986,7 @@ def save_hosted_canvas(
             flush=True,
         )
         raise
-    return {
+    out_res = {
         "ok": True,
         "created": created,
         "canvas_id": cid,
@@ -684,6 +1001,11 @@ def save_hosted_canvas(
         "line_count": text.count("\n") + (1 if text else 0),
         **urls,
     }
+    if proj_clean:
+        out_res["project_name"] = proj_clean
+    if norm_tags:
+        out_res["tags"] = norm_tags
+    return out_res
 
 
 def list_hosted_canvases(
@@ -1382,6 +1704,7 @@ def render_app_harness_html(
     overflow: auto;
     color: #dbeafe;
   }}
+  .code-view .src-line {{ display: block; min-height: 1.55em; }}
   .restore-bar {{
     position: fixed;
     top: 8px;
@@ -1397,7 +1720,66 @@ def render_app_harness_html(
     cursor: pointer;
   }}
   .restore-bar.visible {{ display: block; }}
+  @keyframes ccFlashEdit {{
+    0% {{ background-color: rgba(56, 189, 248, 0.32); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25); }}
+    100% {{ background-color: transparent; box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }}
+  }}
+  .flash-highlight {{ animation: ccFlashEdit 1.6s ease-out; border-radius: 6px; }}
+  .spotlight-highlight {{
+    background-color: rgba(34, 211, 238, 0.16) !important;
+    border-left: 3px solid #22d3ee !important;
+    padding-left: 10px;
+    border-radius: 4px;
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.28);
+  }}
+  #spotlight-banner {{
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 14px;
+    background: #0c2233;
+    border-bottom: 1px solid rgba(34, 211, 238, 0.45);
+    color: #cffafe;
+    font-size: 12px;
+    flex-shrink: 0;
+  }}
+  #spotlight-banner.visible {{ display: flex; }}
+  #spotlight-banner .sp-text {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  #spotlight-banner .sp-actions {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
+  .doc-wrap .math-block {{
+    margin: 14px 0; padding: 10px 14px; overflow-x: auto; text-align: center;
+    background: rgba(15, 23, 42, 0.65); border: 1px solid #1e293b; border-radius: 8px;
+  }}
+  .doc-wrap .math-inline {{ padding: 0 1px; }}
+  .doc-wrap .katex {{ font-size: 1.05em; color: #f1f5f9; }}
+  .btn:disabled {{ opacity: 0.4; cursor: not-allowed; }}
+  .diff-modal {{
+    position: fixed; inset: 0; z-index: 90; display: none;
+    background: rgba(2, 6, 23, 0.78); align-items: center; justify-content: center; padding: 20px;
+  }}
+  .diff-modal.open {{ display: flex; }}
+  .diff-card {{
+    width: min(1040px, 95vw); max-height: 86vh; display: flex; flex-direction: column;
+    background: #0f172a; border: 1px solid #334155; border-radius: 10px; overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }}
+  .diff-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; background: #141e33; border-bottom: 1px solid #263248; font-size: 12px;
+  }}
+  .diff-body {{
+    flex: 1; overflow: auto; padding: 12px 14px; margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5;
+    white-space: pre; background: #090e1a;
+  }}
+  .dl-add {{ color: #86efac; background: rgba(34, 197, 94, 0.14); display: block; padding: 0 6px; }}
+  .dl-del {{ color: #fca5a5; background: rgba(239, 68, 68, 0.15); display: block; padding: 0 6px; }}
+  .dl-hunk {{ color: #7dd3fc; background: rgba(56, 189, 248, 0.10); display: block; padding: 2px 6px; margin-top: 4px; font-weight: 600; }}
+  .dl-ctx {{ color: #cbd5e1; display: block; padding: 0 6px; }}
 </style>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(window._ccRerenderOnKatex)window._ccRerenderOnKatex()"></script>
 </head>
 <body>
 <div class="shell">
@@ -1407,7 +1789,9 @@ def render_app_harness_html(
       <span class="title" id="canvas-title">{_html.escape(title)}</span>
       <span class="pill" id="type-pill">{_html.escape(atype.upper())}</span>
       <span class="pill" id="hash-pill">#{_html.escape(chash[:8])}</span>
-      {"" if readonly else '<select id="ver-select" class="btn" style="padding:3px 6px;" title="Canvas Version History"><option value="">v1</option></select>'}
+      <span class="pill" id="tok-pill" title="Estimated token count">~{max(1, round(len(body or '') / (3.2 if atype in ('html', 'code') else 4.0))):,} tok</span>
+      {"" if readonly else '<button class="btn" id="undo-btn" title="Undo to previous version (Ctrl+Z)" disabled>↶</button><button class="btn" id="redo-btn" title="Redo to newer version (Ctrl+Y)" disabled>↷</button><button class="btn" id="diff-btn" title="View unified diff &amp; export .patch">Diff</button><select id="ver-select" class="btn" style="padding:3px 6px;max-width:340px;" title="Canvas Version History"><option value="">v1</option></select><button class="btn" id="fork-ver-btn" title="Create a new canvas from the currently selected version">Fork</button>'}
+      <button class="btn" id="move-spotlight-btn" style="display:none;border-color:rgba(34,211,238,0.55);color:#67e8f9;" title="Scroll to highlighted spotlight / recent changes">📍 Move to Spotlight</button>
       {ro_badge}
     </div>
     <div class="right">
@@ -1422,6 +1806,13 @@ def render_app_harness_html(
       <button class="btn" id="copy-url-btn" title="Copy public read-only share link">Share</button>
       <button class="btn" id="hide-bar-btn" title="Full viewport">Hide Bar</button>
     </div>
+  </div>
+  <div id="spotlight-banner">
+    <span class="sp-text" id="spotlight-text"></span>
+    <span class="sp-actions">
+      <button class="btn" id="spotlight-jump-btn" style="padding:2px 8px;">Move to Spotlight</button>
+      <button class="btn" id="spotlight-clear-btn" style="padding:2px 8px;">✕ Clear</button>
+    </span>
   </div>
   <div class="workspace">
     <aside class="chat-pane" id="chat-pane">
@@ -1439,6 +1830,25 @@ def render_app_harness_html(
   </div>
 </div>
 <button class="restore-bar" id="restore-bar-btn">Show Harness Bar</button>
+<div class="diff-modal" id="diff-modal">
+  <div class="diff-card">
+    <div class="diff-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>Unified Diff</strong>
+        <select id="diff-from-sel" class="btn" style="padding:2px 6px;"></select>
+        <span style="color:#94a3b8;">→</span>
+        <select id="diff-to-sel" class="btn" style="padding:2px 6px;"></select>
+        <span id="diff-stats" style="color:#94a3b8;font-size:11px;"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="btn" id="diff-copy-btn">Copy .patch</button>
+        <button class="btn" id="diff-dl-btn">Download .patch</button>
+        <button class="btn" id="diff-close-btn">✕</button>
+      </div>
+    </div>
+    <div class="diff-body" id="diff-body">Loading diff...</div>
+  </div>
+</div>
 
 <script>
 const STATE = {initial_payload};
@@ -1456,13 +1866,49 @@ function renderMarkdown(md) {{
   let listTag = "";
 
   const flushList = () => {{ if (listTag) {{ out.push("</" + listTag + ">"); listTag = ""; }} }};
-  const inlineFmt = (s) => escHtml(s)
+  const mathSlots = [];
+  const stashMath = (tex, displayMode) => {{
+    const idx = mathSlots.length;
+    mathSlots.push({{ tex, displayMode }});
+    return `@@CCMATH_${{idx}}@@`;
+  }};
+  const renderMathHtml = (tex, displayMode) => {{
+    if (window.katex && typeof window.katex.renderToString === "function") {{
+      try {{
+        return window.katex.renderToString(tex, {{ displayMode, throwOnError: false, strict: false }});
+      }} catch (_) {{}}
+    }}
+    return displayMode
+      ? `<pre><code>${{escHtml(tex)}}</code></pre>`
+      : `<code class="math-inline">${{escHtml(tex)}}</code>`;
+  }};
+  const protectInlineMath = (s) => {{
+    // Protect inline code spans first so `$` inside backticks is never parsed as math
+    const codeSpans = [];
+    let t = String(s || "").replace(/`([^`]+)`/g, (m) => {{
+      const k = codeSpans.length;
+      codeSpans.push(m);
+      return `@@CCCODE_${{k}}@@`;
+    }});
+    t = t.replace(/\\\\\\((.+?)\\\\\\)/g, (_, tex) => stashMath(tex, false));
+    t = t.replace(/\\$\\$([\\s\\S]+?)\\$\\$/g, (_, tex) => stashMath(tex.trim(), true));
+    t = t.replace(/(?<![\\\\$\\w])\\$(?!\\s)([^$\\n]+?)(?<!\\s)\\$(?![\\d\\w$])/g, (_, tex) => stashMath(tex, false));
+    return t.replace(/@@CCCODE_(\\d+)@@/g, (_, k) => codeSpans[Number(k)]);
+  }};
+  const inlineFmt = (s) => escHtml(protectInlineMath(s))
     .replace(/!\\[([^\\]]*)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<img src="$2" alt="$1" loading="lazy">')
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/(^|[^*])\\*([^*\\n]+)\\*(?!\\*)/g, "$1<em>$2</em>")
-    .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\\s(>])(https?:\\/\\/[^\\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
+    .replace(/@@CCMATH_(\\d+)@@/g, (_, k) => {{
+      const m = mathSlots[Number(k)];
+      if (!m) return "";
+      const rendered = renderMathHtml(m.tex, m.displayMode);
+      return m.displayMode ? `<div class="math-block">${{rendered}}</div>` : `<span class="math-inline">${{rendered}}</span>`;
+    }});
 
   const splitTableRow = (row) => {{
     let r = row.trim();
@@ -1474,7 +1920,7 @@ function renderMarkdown(md) {{
     const t = row.trim();
     if (!t.includes("|")) return false;
     const cells = splitTableRow(t);
-    return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+    return cells.length > 0 && cells.every(c => /^:?-{{2,}}:?$/.test(c));
   }};
   const getAlign = (cell) => {{
     const c = cell.trim();
@@ -1493,17 +1939,37 @@ function renderMarkdown(md) {{
     const trimmed = line.trim();
     if (trimmed.startsWith("```")) {{
       flushList();
-      if (!inCode) {{ inCode = true; codeBuf = []; }}
+      if (!inCode) {{ inCode = true; codeBuf = []; window._ccCodeStart = i + 1; }}
       else {{
         inCode = false;
-        out.push("<pre><code>" + escHtml(codeBuf.join("\\n")) + "</code></pre>");
+        out.push(`<pre data-line="${{window._ccCodeStart || (i+1)}}"><code>` + escHtml(codeBuf.join("\\n")) + "</code></pre>");
       }}
       continue;
     }}
     if (inCode) {{ codeBuf.push(line); continue; }}
+    // Multi-line display math blocks: $$ ... $$ or \\[ ... \\]
+    if (trimmed === "$$" || trimmed === "\\\\[") {{
+      flushList();
+      const closeTok = trimmed === "$$" ? "$$" : "\\\\]";
+      const startLn = i + 1;
+      const buf = [];
+      while (i + 1 < lines.length && lines[i + 1].trim() !== closeTok) {{
+        i += 1;
+        buf.push(lines[i]);
+      }}
+      if (i + 1 < lines.length) i += 1;
+      out.push(`<div class="math-block" data-line="${{startLn}}">${{renderMathHtml(buf.join("\\n").trim(), true)}}</div>`);
+      continue;
+    }}
+    if ((trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) || (trimmed.startsWith("\\\\[") && trimmed.endsWith("\\\\]") && trimmed.length > 4)) {{
+      flushList();
+      const tex = trimmed.slice(2, -2).trim();
+      out.push(`<div class="math-block" data-line="${{i+1}}">${{renderMathHtml(tex, true)}}</div>`);
+      continue;
+    }}
     if (/^(\\*{3,}|-{3,}|_{3,})$/.test(trimmed)) {{
       flushList();
-      out.push("<hr>");
+      out.push(`<hr data-line="${{i+1}}">`);
       continue;
     }}
     const sepIdx = trimmed.includes("|") ? nextNonBlank(i + 1) : -1;
@@ -1511,7 +1977,7 @@ function renderMarkdown(md) {{
       flushList();
       const headers = splitTableRow(trimmed);
       const aligns = splitTableRow(lines[sepIdx]).map(getAlign);
-      let tbl = '<div class="md-table-wrap"><table><thead><tr>';
+      let tbl = `<div class="md-table-wrap" data-line="${{i+1}}"><table><thead><tr>`;
       headers.forEach((h, idx) => {{
         const al = aligns[idx] || "left";
         const style = al !== "left" ? ` style="text-align:${{al}}"` : "";
@@ -1524,16 +1990,14 @@ function renderMarkdown(md) {{
         if (nextIdx >= lines.length) break;
         const nt = lines[nextIdx].trim();
         if (!nt.includes("|") || !nt.startsWith("|")) {{
-          // Allow single-line pipe rows without leading pipe only when adjacent
           if (nextIdx === i + 1 && nt.includes("|") && !/^#/.test(nt)) {{
-            // fall through and parse as row
           }} else {{
             break;
           }}
         }}
         i = nextIdx;
         const rowCells = splitTableRow(lines[i]);
-        tbl += "<tr>";
+        tbl += `<tr data-line="${{i+1}}">`;
         headers.forEach((_, idx) => {{
           const al = aligns[idx] || "left";
           const style = al !== "left" ? ` style="text-align:${{al}}"` : "";
@@ -1556,26 +2020,26 @@ function renderMarkdown(md) {{
     if (tm) {{
       if (listTag !== "ul") {{ flushList(); out.push("<ul>"); listTag = "ul"; }}
       const chk = tm[1].toLowerCase() === "x" ? " checked" : "";
-      out.push(`<li class="task-item"><input type="checkbox" disabled${{chk}}><span>${{inlineFmt(tm[2])}}</span></li>`);
+      out.push(`<li class="task-item" data-line="${{i+1}}"><input type="checkbox" disabled${{chk}}><span>${{inlineFmt(tm[2])}}</span></li>`);
       continue;
     }}
     const lm = line.match(/^\\s*[-*]\\s+(.*)$/);
     if (lm) {{
       if (listTag !== "ul") {{ flushList(); out.push("<ul>"); listTag = "ul"; }}
-      out.push(`<li>${{inlineFmt(lm[1])}}</li>`);
+      out.push(`<li data-line="${{i+1}}">${{inlineFmt(lm[1])}}</li>`);
       continue;
     }}
     const om = line.match(/^\\s*\\d+\\.\\s+(.*)$/);
     if (om) {{
       if (listTag !== "ol") {{ flushList(); out.push("<ol>"); listTag = "ol"; }}
-      out.push(`<li>${{inlineFmt(om[1])}}</li>`);
+      out.push(`<li data-line="${{i+1}}">${{inlineFmt(om[1])}}</li>`);
       continue;
     }}
     flushList();
     if (trimmed.startsWith(">")) {{
-      out.push(`<blockquote>${{inlineFmt(line.replace(/^\\s*>\\s?/, ""))}}</blockquote>`);
+      out.push(`<blockquote data-line="${{i+1}}">${{inlineFmt(line.replace(/^\\s*>\\s?/, ""))}}</blockquote>`);
     }} else if (trimmed) {{
-      out.push(`<p>${{inlineFmt(line)}}</p>`);
+      out.push(`<p data-line="${{i+1}}">${{inlineFmt(line)}}</p>`);
     }}
   }}
   flushList();
@@ -1583,16 +2047,23 @@ function renderMarkdown(md) {{
   return '<div class="doc-wrap">' + out.join("\\n") + "</div>";
 }}
 
-function renderStage() {{
+function _renderSourceLines(text) {{
+  const lines = String(text || "").replace(/\\r\\n/g, "\\n").split("\\n");
+  return '<pre class="code-view">' + lines.map((ln, idx) => `<span class="src-line" data-line="${{idx + 1}}">${{escHtml(ln)}}</span>`).join("") + "</pre>";
+}}
+
+function renderStage(flashLine = 0, flashText = "") {{
   const stage = document.getElementById("stage");
   document.getElementById("mode-render-btn").classList.toggle("active", viewMode === "render");
   document.getElementById("mode-source-btn").classList.toggle("active", viewMode === "source");
   if (viewMode === "source") {{
-    stage.innerHTML = '<pre class="code-view">' + escHtml(STATE.content) + "</pre>";
+    stage.innerHTML = _renderSourceLines(STATE.content);
     return;
   }}
   if (STATE.type === "html") {{
-    const bust = (STATE.raw_src.includes("?") ? "&" : "?") + "v=" + encodeURIComponent(STATE.content_hash);
+    let bust = (STATE.raw_src.includes("?") ? "&" : "?") + "v=" + encodeURIComponent(STATE.content_hash);
+    if (flashLine > 0) bust += "&flash_line=" + encodeURIComponent(String(flashLine));
+    if (flashText) bust += "&flash_text=" + encodeURIComponent(String(flashText));
     stage.innerHTML = `<iframe id="app-frame" src="${{escHtml(STATE.raw_src + bust)}}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"></iframe>`;
     return;
   }}
@@ -1600,11 +2071,11 @@ function renderStage() {{
     stage.innerHTML = renderMarkdown(STATE.content);
     return;
   }}
-  stage.innerHTML = '<pre class="code-view">' + escHtml(STATE.content) + "</pre>";
+  stage.innerHTML = _renderSourceLines(STATE.content);
 }}
 
-document.getElementById("mode-render-btn").addEventListener("click", () => {{ viewMode = "render"; renderStage(); }});
-document.getElementById("mode-source-btn").addEventListener("click", () => {{ viewMode = "source"; renderStage(); }});
+document.getElementById("mode-render-btn").addEventListener("click", () => {{ viewMode = "render"; renderStage(); if (_activeSpotlight) _applySpotlight(_activeSpotlight, false); }});
+document.getElementById("mode-source-btn").addEventListener("click", () => {{ viewMode = "source"; renderStage(); if (_activeSpotlight) _applySpotlight(_activeSpotlight, false); }});
 
 document.getElementById("download-btn").addEventListener("click", () => {{
   const blob = new Blob([STATE.content], {{ type: "text/plain;charset=utf-8" }});
@@ -1723,34 +2194,370 @@ if (outlineBtn) {{
   }});
 }}
 
+function _firstChangedHint(oldText, newText) {{
+  const a = String(oldText || "").replace(/\\r\\n/g, "\\n").split("\\n");
+  const b = String(newText || "").replace(/\\r\\n/g, "\\n").split("\\n");
+  const n = Math.max(a.length, b.length);
+  let line = 0;
+  for (let i = 0; i < n; i++) {{
+    if (a[i] !== b[i]) {{
+      line = i + 1;
+      break;
+    }}
+  }}
+  let text = "";
+  if (line > 0) {{
+    const end = Math.min(b.length, line + 14);
+    for (let j = line - 1; j < end; j++) {{
+      const stripped = String(b[j] || "").replace(/<[^>]+>/g, " ").replace(/\\s+/g, " ").trim();
+      if (stripped.length >= 4 && !/^[\\{{\\}}\\[\\]();,.:=\\-+*/]+$/.test(stripped)) {{
+        text = stripped.slice(0, 80);
+        break;
+      }}
+    }}
+  }}
+  return {{ line, text }};
+}}
+
+function _scrollToAndFlashLine(lineNo) {{
+  if (!lineNo || lineNo <= 0) return;
+  const nodes = Array.from(document.querySelectorAll("#stage [data-line]"));
+  if (!nodes.length) return;
+  let best = nodes[0];
+  for (const el of nodes) {{
+    const ln = Number(el.getAttribute("data-line") || 0);
+    if (ln <= lineNo) best = el;
+    else break;
+  }}
+  best.scrollIntoView({{ behavior: "smooth", block: "center" }});
+  best.classList.remove("flash-highlight");
+  void best.offsetWidth;
+  best.classList.add("flash-highlight");
+  best.addEventListener("animationend", () => best.classList.remove("flash-highlight"), {{ once: true }});
+}}
+
+let _lastSpotlightSeq = 0;
+let _activeSpotlight = null;
+let _spotlightHunks = [];
+let _spotlightHunkIdx = 0;
+
+function _computeChangedLines(prevText, nextText) {{
+  const a = String(prevText || "").replace(/\\r\\n/g, "\\n").split("\\n");
+  const b = String(nextText || "").replace(/\\r\\n/g, "\\n").split("\\n");
+  const out = [];
+  let i = 0, j = 0;
+  while (j < b.length) {{
+    if (i < a.length && a[i] === b[j]) {{
+      i++; j++;
+      continue;
+    }}
+    let matchA = -1, matchB = -1;
+    const look = 40;
+    for (let db = 0; db < look && (j + db) < b.length; db++) {{
+      for (let da = 0; da < look && (i + da) < a.length; da++) {{
+        if (a[i + da] === b[j + db] && b[j + db].trim() !== "") {{
+          if (matchB < 0 || (da + db) < (matchA - i + matchB - j)) {{
+            matchA = i + da;
+            matchB = j + db;
+          }}
+        }}
+      }}
+      if (matchB >= 0 && db > 4) break;
+    }}
+    if (matchB >= 0) {{
+      for (let k = j; k < matchB; k++) out.push(k + 1);
+      i = matchA;
+      j = matchB;
+    }} else {{
+      out.push(j + 1);
+      j++;
+      if (i < a.length) i++;
+    }}
+  }}
+  return out;
+}}
+
+function _syncSpotlightButtons() {{
+  const topBtn = document.getElementById("move-spotlight-btn");
+  const banBtn = document.getElementById("spotlight-jump-btn");
+  const active = Boolean(_activeSpotlight && _activeSpotlight.active);
+  const label = (_spotlightHunks.length > 1)
+    ? `📍 Move to Spotlight (${{_spotlightHunkIdx + 1}}/${{_spotlightHunks.length}})`
+    : "📍 Move to Spotlight";
+  const banLabel = (_spotlightHunks.length > 1)
+    ? `Move to Spotlight (${{_spotlightHunkIdx + 1}}/${{_spotlightHunks.length}})`
+    : "Move to Spotlight";
+  if (topBtn) {{
+    topBtn.style.display = active ? "inline-flex" : "none";
+    topBtn.textContent = label;
+  }}
+  if (banBtn) banBtn.textContent = banLabel;
+}}
+
+function _clearSpotlightDom() {{
+  document.querySelectorAll("#stage .spotlight-highlight").forEach(el => el.classList.remove("spotlight-highlight"));
+  const banner = document.getElementById("spotlight-banner");
+  if (banner) banner.classList.remove("visible");
+  const topBtn = document.getElementById("move-spotlight-btn");
+  if (topBtn) topBtn.style.display = "none";
+  _spotlightHunks = [];
+  _spotlightHunkIdx = 0;
+}}
+
+function _findSpotlightTargets(sp) {{
+  const nodes = Array.from(document.querySelectorAll("#stage [data-line]"));
+  if (!nodes.length) return [];
+  if (Array.isArray(sp.lines) && sp.lines.length > 0) {{
+    const lineNums = sp.lines.map(Number).filter(n => n > 0).sort((x, y) => x - y);
+    const hits = new Set();
+    for (const targetLn of lineNums) {{
+      let best = null;
+      for (let i = 0; i < nodes.length; i++) {{
+        const ln = Number(nodes[i].getAttribute("data-line") || 0);
+        if (ln <= targetLn) best = nodes[i];
+        else break;
+      }}
+      if (best) hits.add(best);
+    }}
+    return nodes.filter(el => hits.has(el));
+  }}
+  const startLn = Number(sp.line || 0);
+  const endLn = Math.max(startLn, Number(sp.end_line || startLn));
+  if (startLn > 0) {{
+    const hits = [];
+    for (let i = 0; i < nodes.length; i++) {{
+      const el = nodes[i];
+      const ln = Number(el.getAttribute("data-line") || 0);
+      const nextLn = (i + 1 < nodes.length) ? Number(nodes[i + 1].getAttribute("data-line") || ln) : ln;
+      if (ln >= startLn && ln <= endLn) {{
+        hits.push(el);
+      }} else if (ln < startLn && nextLn > startLn) {{
+        hits.push(el);
+      }}
+    }}
+    if (!hits.length) {{
+      let best = nodes[0];
+      for (const el of nodes) {{
+        if (Number(el.getAttribute("data-line") || 0) <= startLn) best = el;
+        else break;
+      }}
+      hits.push(best);
+    }}
+    return hits;
+  }}
+  const q = String(sp.query || "").trim().toLowerCase();
+  if (q) {{
+    const hit = nodes.find(el => (el.textContent || "").toLowerCase().includes(q));
+    if (hit) return [hit];
+  }}
+  return [];
+}}
+
+function _groupSpotlightHunks(targets) {{
+  const allNodes = Array.from(document.querySelectorAll("#stage [data-line]"));
+  const hunks = [];
+  let lastIdx = -999;
+  for (const el of targets) {{
+    const idx = allNodes.indexOf(el);
+    if (!hunks.length || idx > lastIdx + 1) {{
+      hunks.push([el]);
+    }} else {{
+      hunks[hunks.length - 1].push(el);
+    }}
+    lastIdx = idx;
+  }}
+  return hunks;
+}}
+
+function _moveToSpotlight(advance = false) {{
+  if (!_spotlightHunks.length) return;
+  if (advance && _spotlightHunks.length > 1) {{
+    _spotlightHunkIdx = (_spotlightHunkIdx + 1) % _spotlightHunks.length;
+  }}
+  const grp = _spotlightHunks[_spotlightHunkIdx] || _spotlightHunks[0];
+  const first = grp[0];
+  if (first) {{
+    first.scrollIntoView({{ behavior: "smooth", block: "center" }});
+    for (const el of grp) {{
+      el.classList.remove("flash-highlight");
+      void el.offsetWidth;
+      el.classList.add("flash-highlight");
+      el.addEventListener("animationend", () => el.classList.remove("flash-highlight"), {{ once: true }});
+    }}
+  }}
+  _syncSpotlightButtons();
+}}
+
+function _applySpotlight(sp, shouldScroll = true) {{
+  if (sp && sp.seq) _lastSpotlightSeq = sp.seq;
+  _clearSpotlightDom();
+  if (!sp || !sp.active) {{
+    _activeSpotlight = null;
+    return;
+  }}
+  _activeSpotlight = sp;
+  const targets = _findSpotlightTargets(sp);
+  if (targets.length) {{
+    if (sp.highlight !== false) {{
+      targets.forEach(el => el.classList.add("spotlight-highlight"));
+    }}
+    _spotlightHunks = _groupSpotlightHunks(targets);
+    _spotlightHunkIdx = 0;
+    if (shouldScroll) _moveToSpotlight(false);
+  }}
+  const banner = document.getElementById("spotlight-banner");
+  const txt = document.getElementById("spotlight-text");
+  if (banner && txt) {{
+    let loc = "";
+    if (_spotlightHunks.length > 1) {{
+      loc = `${{_spotlightHunks.length}} changed section${{_spotlightHunks.length === 1 ? "" : "s"}}`;
+    }} else if (Array.isArray(sp.lines) && sp.lines.length > 1) {{
+      loc = `L${{sp.lines[0]}}–L${{sp.lines[sp.lines.length - 1]}}`;
+    }} else if (sp.line > 0) {{
+      loc = (sp.end_line && sp.end_line > sp.line ? `L${{sp.line}}–L${{sp.end_line}}` : `L${{sp.line}}`);
+    }} else if (sp.query) {{
+      loc = `“${{sp.query}}”`;
+    }}
+    const label = sp.note ? `${{loc ? loc + " · " : ""}}${{sp.note}}` : (loc ? `Focused at ${{loc}}` : "Focused section");
+    txt.textContent = "📍 " + label;
+    banner.classList.add("visible");
+  }}
+  _syncSpotlightButtons();
+}}
+
+document.getElementById("move-spotlight-btn")?.addEventListener("click", () => _moveToSpotlight(true));
+document.getElementById("spotlight-jump-btn")?.addEventListener("click", () => _moveToSpotlight(true));
+document.getElementById("spotlight-clear-btn")?.addEventListener("click", async () => {{
+  _clearSpotlightDom();
+  _activeSpotlight = null;
+  try {{
+    await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/focus", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ clear: true }}),
+    }});
+  }} catch (_) {{}}
+}});
+
+window._ccRerenderOnKatex = () => {{
+  if (STATE.type === "markdown" && viewMode === "render") {{
+    renderStage();
+    if (_activeSpotlight) _applySpotlight(_activeSpotlight, false);
+  }}
+}};
+
 // Live-reload poller: picks up MCP save_canvas / patch_canvas_node edits automatically
-async function pollLiveUpdate() {{
+async function pollLiveUpdate(skipVersionRefresh = false) {{
   if (document.hidden) return;
   try {{
     const res = await fetch(STATE.meta_src, {{ cache: "no-store" }});
     if (!res.ok) return;
     const meta = await res.json();
+    let appliedSpotlight = false;
     if (meta.content_hash && meta.content_hash !== STATE.content_hash) {{
+      const prevContent = STATE.content;
       const rawRes = await fetch(STATE.raw_src + (STATE.raw_src.includes("?") ? "&" : "?") + "v=" + encodeURIComponent(meta.content_hash), {{ cache: "no-store" }});
       if (rawRes.ok) {{
-        STATE.content = await rawRes.text();
+        const nextContent = await rawRes.text();
+        const changed = _firstChangedHint(prevContent, nextContent);
+        const changedLines = _computeChangedLines(prevContent, nextContent);
+        STATE.content = nextContent;
         STATE.content_hash = meta.content_hash;
         if (meta.title) {{
           STATE.title = meta.title;
           document.getElementById("canvas-title").textContent = meta.title;
         }}
         document.getElementById("hash-pill").textContent = "#" + meta.content_hash.slice(0, 8);
+        const tokPill = document.getElementById("tok-pill");
+        if (tokPill) {{
+          const div = (STATE.type === "html" || STATE.type === "code") ? 3.2 : 4.0;
+          const est = Math.max(1, Math.round((nextContent || "").length / div));
+          tokPill.textContent = "~" + est.toLocaleString() + " tok";
+        }}
         const pill = document.getElementById("live-pill");
         if (pill) {{
-          pill.textContent = "Updated Live";
-          setTimeout(() => {{ pill.textContent = "Live Reload"; }}, 2200);
+          pill.textContent = changedLines.length > 0 ? `Updated (${{changedLines.length}}L)` : (changed.line > 0 ? `Updated L${{changed.line}}` : "Updated Live");
+          setTimeout(() => {{ pill.textContent = "Live Reload"; }}, 2400);
         }}
-        renderStage();
+        renderStage(changed.line, changed.text);
+        if (meta.spotlight && meta.spotlight.seq && meta.spotlight.seq !== _lastSpotlightSeq) {{
+          _applySpotlight(meta.spotlight, true);
+          appliedSpotlight = true;
+        }} else if (changedLines.length > 0 && (viewMode === "source" || (STATE.type === "markdown" && viewMode === "render") || STATE.type === "code" || STATE.type === "text")) {{
+          _applySpotlight({{
+            seq: _lastSpotlightSeq,
+            active: true,
+            lines: changedLines,
+            note: `Updated (${{changedLines.length}} changed line${{changedLines.length === 1 ? "" : "s"}})`,
+            highlight: true,
+          }}, true);
+          appliedSpotlight = true;
+        }}
+        if (!skipVersionRefresh) loadVersions();
       }}
+    }}
+    if (!appliedSpotlight && meta.spotlight && meta.spotlight.seq && meta.spotlight.seq !== _lastSpotlightSeq) {{
+      _applySpotlight(meta.spotlight, true);
     }}
   }} catch {{}}
 }}
-setInterval(pollLiveUpdate, 3000);
+setInterval(pollLiveUpdate, 1500);
+
+const UNDO_STATE = {{ versions: [], idx: 0 }};
+function _syncUndoRedoButtons() {{
+  const uBtn = document.getElementById("undo-btn");
+  const rBtn = document.getElementById("redo-btn");
+  if (uBtn) uBtn.disabled = UNDO_STATE.idx >= UNDO_STATE.versions.length - 1;
+  if (rBtn) rBtn.disabled = UNDO_STATE.idx <= 0;
+  const sel = document.getElementById("ver-select");
+  if (sel && UNDO_STATE.versions[UNDO_STATE.idx]) {{
+    sel.value = String(UNDO_STATE.versions[UNDO_STATE.idx].version_num ?? "");
+  }}
+}}
+
+async function _stepVersion(newIdx) {{
+  if (newIdx < 0 || newIdx >= UNDO_STATE.versions.length) return;
+  const v = UNDO_STATE.versions[newIdx];
+  const vnum = v && v.version_num;
+  if (!vnum) return;
+  const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/restore/" + encodeURIComponent(vnum), {{ method: "POST" }});
+  if (res.ok) {{
+    UNDO_STATE.idx = newIdx;
+    _syncUndoRedoButtons();
+    await pollLiveUpdate(true);
+  }}
+}}
+
+function _fmtEditorAgent(ag) {{
+  const s = String(ag || "").trim();
+  if (!s) return "";
+  const low = s.toLowerCase();
+  if (low.includes("claude")) return "Claude";
+  if (low.includes("gemini")) return "Gemini";
+  if (low.includes("chatgpt") || low.includes("openai") || low.includes("gpt")) return "ChatGPT";
+  if (low.includes("antigravity")) return "Antigravity";
+  if (low === "user") return "You";
+  return s.slice(0, 20);
+}}
+
+function _fmtVersionLabel(v) {{
+  const hashShort = String(v.content_hash || "").slice(0, 6);
+  const agent = _fmtEditorAgent(v.editor_agent);
+  const ctitle = String(v.editor_chat_title || "").trim();
+  const rawNote = String(v.note || "").trim();
+  const cleanNote = /^patch_canvas_node\\s*\\(/i.test(rawNote) ? "edited" : rawNote;
+  const parts = [`v${{v.version_num}}`];
+  if (agent) parts.push(agent);
+  if (ctitle) {{
+    parts.push(`"${{ctitle.length > 26 ? ctitle.slice(0, 25) + "…" : ctitle}}"`);
+  }} else if (!agent) {{
+    parts.push(`#${{hashShort}}`);
+  }}
+  if (cleanNote && (cleanNote !== "edited" || !agent)) {{
+    parts.push(cleanNote);
+  }}
+  return parts.join(" · ");
+}}
 
 async function loadVersions() {{
   const sel = document.getElementById("ver-select");
@@ -1761,27 +2568,82 @@ async function loadVersions() {{
     const data = await res.json();
     const vers = data.versions || [];
     if (!vers.length) return;
+    UNDO_STATE.versions = vers;
+    UNDO_STATE.idx = 0;
     sel.innerHTML = "";
     vers.forEach((v, idx) => {{
       const opt = document.createElement("option");
       opt.value = String(v.version_num ?? "");
       if (idx === 0) opt.selected = true;
-      const hashShort = String(v.content_hash || "").slice(0, 6);
-      const note = v.note ? ` (${{v.note}})` : "";
-      opt.textContent = `v${{v.version_num}} · #${{hashShort}}${{note}}`;
+      opt.textContent = _fmtVersionLabel(v);
+      const tipParts = [`v${{v.version_num}}`, `#${{String(v.content_hash || "").slice(0, 8)}}`];
+      if (v.editor_agent) tipParts.push(`editor: ${{v.editor_agent}}`);
+      if (v.editor_chat_title) tipParts.push(`chat: ${{v.editor_chat_title}}`);
+      if (v.note) tipParts.push(v.note);
+      if (v.created) tipParts.push(v.created);
+      opt.title = tipParts.join(" · ");
       sel.appendChild(opt);
     }});
+    _syncUndoRedoButtons();
   }} catch {{}}
 }}
+const undoBtn = document.getElementById("undo-btn");
+const redoBtn = document.getElementById("redo-btn");
+if (undoBtn) undoBtn.addEventListener("click", () => _stepVersion(UNDO_STATE.idx + 1));
+if (redoBtn) redoBtn.addEventListener("click", () => _stepVersion(UNDO_STATE.idx - 1));
+document.addEventListener("keydown", (e) => {{
+  const tag = (e.target && e.target.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || (e.target && e.target.isContentEditable)) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {{
+    e.preventDefault();
+    _stepVersion(UNDO_STATE.idx + 1);
+  }} else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.key.toLowerCase() === "z" && e.shiftKey))) {{
+    e.preventDefault();
+    _stepVersion(UNDO_STATE.idx - 1);
+  }}
+}});
 const verSel = document.getElementById("ver-select");
 if (verSel) {{
   verSel.addEventListener("change", async () => {{
     const vnum = verSel.value;
     if (!vnum) return;
-    const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/restore/" + encodeURIComponent(vnum), {{ method: "POST" }});
-    if (res.ok) {{
-      await pollLiveUpdate();
-      await loadVersions();
+    const found = UNDO_STATE.versions.findIndex(v => String(v.version_num) === String(vnum));
+    if (found >= 0) {{
+      await _stepVersion(found);
+    }} else {{
+      const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/restore/" + encodeURIComponent(vnum), {{ method: "POST" }});
+      if (res.ok) {{
+        await pollLiveUpdate(true);
+        await loadVersions();
+      }}
+    }}
+  }});
+}}
+const forkVerBtn = document.getElementById("fork-ver-btn");
+if (forkVerBtn) {{
+  forkVerBtn.addEventListener("click", async () => {{
+    const vnum = (verSel && verSel.value) || (UNDO_STATE.versions[UNDO_STATE.idx] && UNDO_STATE.versions[UNDO_STATE.idx].version_num) || 1;
+    const defTitle = `${{STATE.title}} (v${{vnum}} fork)`;
+    const chosen = prompt("New canvas title for fork from v" + vnum + ":", defTitle);
+    if (chosen === null) return;
+    const orig = forkVerBtn.textContent;
+    forkVerBtn.disabled = true;
+    forkVerBtn.textContent = "Forking...";
+    try {{
+      const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/fork/" + encodeURIComponent(vnum), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ title: chosen.trim() || defTitle }}),
+      }});
+      const data = await res.json();
+      if (!res.ok || !data || !data.canvas_id) {{
+        throw new Error((data && (data.error || data.detail)) || "Fork failed");
+      }}
+      location.href = "/app/" + encodeURIComponent(data.canvas_id);
+    }} catch (err) {{
+      alert("Fork failed: " + String(err && err.message || err));
+      forkVerBtn.disabled = false;
+      forkVerBtn.textContent = orig;
     }}
   }});
 }}
@@ -1824,6 +2686,89 @@ if (chatPaneClose) chatPaneClose.addEventListener("click", () => {{
 
 loadVersions();
 renderStage();
+setTimeout(() => pollLiveUpdate(true), 250);
+
+// Unified Diff Viewer & .patch export
+let _lastPatchText = "";
+const diffBtn = document.getElementById("diff-btn");
+const diffModal = document.getElementById("diff-modal");
+const diffBody = document.getElementById("diff-body");
+const diffStats = document.getElementById("diff-stats");
+const diffFromSel = document.getElementById("diff-from-sel");
+const diffToSel = document.getElementById("diff-to-sel");
+
+function _populateDiffSelects() {{
+  if (!diffFromSel || !diffToSel) return;
+  const vers = UNDO_STATE.versions || [];
+  const opts = vers.map(v => `<option value="${{v.version_num}}">v${{v.version_num}} · #${{String(v.content_hash || "").slice(0, 6)}}</option>`).join("");
+  diffFromSel.innerHTML = opts;
+  diffToSel.innerHTML = opts;
+  if (vers.length >= 2) {{
+    diffFromSel.value = String(vers[1].version_num);
+    diffToSel.value = String(vers[0].version_num);
+  }} else if (vers.length === 1) {{
+    diffFromSel.value = String(vers[0].version_num);
+    diffToSel.value = String(vers[0].version_num);
+  }}
+}}
+
+async function _loadDiffView() {{
+  if (!diffBody) return;
+  const fv = diffFromSel ? diffFromSel.value : "";
+  const tv = diffToSel ? diffToSel.value : "";
+  diffBody.textContent = "Loading diff...";
+  try {{
+    const qs = new URLSearchParams();
+    if (fv) qs.set("from_v", fv);
+    if (tv) qs.set("to_v", tv);
+    const res = await fetch("/api/app/" + encodeURIComponent(STATE.id) + "/diff?" + qs.toString(), {{ cache: "no-store" }});
+    const d = await res.json();
+    _lastPatchText = d.unified_diff || "";
+    if (diffStats) diffStats.textContent = d.has_changes ? `+${{d.added_lines || 0}} / -${{d.removed_lines || 0}} lines` : "No differences";
+    if (!d.has_changes || !_lastPatchText) {{
+      diffBody.innerHTML = '<span class="dl-ctx">No differences between selected versions.</span>';
+      return;
+    }}
+    diffBody.innerHTML = _lastPatchText.split("\\n").map(line => {{
+      const safe = escHtml(line);
+      if (line.startsWith("@@")) return `<span class="dl-hunk">${{safe}}</span>`;
+      if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="dl-add">${{safe}}</span>`;
+      if (line.startsWith("-") && !line.startsWith("---")) return `<span class="dl-del">${{safe}}</span>`;
+      return `<span class="dl-ctx">${{safe}}</span>`;
+    }}).join("");
+  }} catch (e) {{
+    diffBody.textContent = "Failed to load diff.";
+  }}
+}}
+
+if (diffBtn && diffModal) {{
+  diffBtn.addEventListener("click", async () => {{
+    await loadVersions();
+    _populateDiffSelects();
+    diffModal.classList.add("open");
+    await _loadDiffView();
+  }});
+  diffFromSel?.addEventListener("change", _loadDiffView);
+  diffToSel?.addEventListener("change", _loadDiffView);
+  document.getElementById("diff-close-btn")?.addEventListener("click", () => diffModal.classList.remove("open"));
+  diffModal.addEventListener("click", (e) => {{ if (e.target === diffModal) diffModal.classList.remove("open"); }});
+  document.getElementById("diff-copy-btn")?.addEventListener("click", async (e) => {{
+    if (!_lastPatchText) return;
+    try {{
+      await navigator.clipboard.writeText(_lastPatchText);
+      const b = e.target; b.textContent = "Copied!"; setTimeout(() => {{ b.textContent = "Copy .patch"; }}, 1400);
+    }} catch {{}}
+  }});
+  document.getElementById("diff-dl-btn")?.addEventListener("click", () => {{
+    if (!_lastPatchText) return;
+    const blob = new Blob([_lastPatchText], {{ type: "text/x-diff;charset=utf-8" }});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${{STATE.id}}.patch`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }});
+}}
 </script>
 </body>
 </html>

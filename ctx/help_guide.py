@@ -33,7 +33,9 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             "Use `local_dev(mode='patch_file', agent_id='<name>', reason='...', patches=[...])` for all local edits.\n\n"
             "Best practices:\n"
             "- Pass a descriptive `agent_id` on every `patch_file` call for ledger tracking.\n"
-            "- Batch multiple files or hunks in a single `patches` array with `expected_sha256` from `read_file`.\n"
+            "- Batch multiple files in a single `patches` array with `expected_sha256` from `read_file`.\n"
+            "- Multiple hunks for the SAME file in one batch are merged automatically into one multi-hunk edit; "
+            "or pass a single item per file with `edits=[{old_text, new_text}, ...]` directly.\n"
             "- Always check `git(mode='status')` before committing so unrelated concurrent edits stay untouched.\n"
             "- If a file is locked or needs review, pass `stage=true` and inspect with `list_staged`, `apply_staged`, or `drop_staged`.\n"
             "- Run targeted tests via `local_dev(mode='run_tests', pattern='test_a.py,test_b.py')`.\n"
@@ -58,6 +60,8 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             "- `local_dev(mode='read_file', items=[{path, start_line, end_line, zoom}])` — Batch read slices; "
             "use `zoom='outline'` on large files (`ctx/server.py`, `ctx/mcp_server.py`, `ui/index.html`).\n"
             "- Canvases: `canvases(mode='outline', canvas_id=...)` then `get_node` / `patch_node` instead of reading whole HTML files.\n"
+            "- `local_dev(mode='list_files', ...)` — filter with `glob` (fnmatch on filename) or `query` "
+            "(case-insensitive substring on full path); `compact=true` trims fields.\n"
             "- Paginate with `offset` and `limit` on `list_files` / `grep_files` / `list` calls."
         ),
     },

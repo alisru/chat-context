@@ -319,15 +319,18 @@ def patch_canvas_node(
 
     from .db import resolve_canvas_content
     orig_text = resolve_canvas_content(row["file_path"], row["content"])
+    eol = "\r\n" if ("\r\n" in orig_text) else "\n"
     trailing_nl = orig_text.endswith("\n")
     lines = orig_text.splitlines()
     total = len(lines)
 
     if start_line and start_line > 0:
         s = max(1, int(start_line))
+        if total > 0 and s > total:
+            return {"error": f"start_line ({s}) exceeds total lines ({total})"}
         e = min(total, int(end_line) if end_line and end_line >= s else s)
         target_id = f"lines:{s}-{e}"
-        current_slice = "\n".join(lines[s - 1 : e])
+        current_slice = eol.join(lines[s - 1 : e])
     else:
         nodes = parse_canvas_outline(orig_text, row["type"] or "")
         target = _resolve_node(nodes, node_id=node_id, node_title=node_title)
@@ -359,7 +362,7 @@ def patch_canvas_node(
     else:  # delete
         new_lines = lines[: s - 1] + lines[e:]
 
-    assembled = "\n".join(new_lines) + ("\n" if trailing_nl and new_lines else "")
+    assembled = eol.join(new_lines) + (eol if trailing_nl and new_lines else "")
     now = _now_iso()
     doc_hash = _sha256(assembled)
 
@@ -370,9 +373,10 @@ def patch_canvas_node(
         try:
             fp_path = Path(fp_str).resolve()
             if _is_safe_canvas_disk_path(fp_path) and fp_path.is_file():
-                fp_path.write_text(assembled, encoding="utf-8")
-        except OSError:
-            pass
+                with open(fp_path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(assembled)
+        except OSError as exc:
+            return {"error": f"Failed to write canvas file '{fp_str}': {exc}"}
     stored_content = make_canvas_db_content(fp_str, assembled)
     con.execute(
         "UPDATE canvases SET content = ?, updated = ? WHERE id = ?",

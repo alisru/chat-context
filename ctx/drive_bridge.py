@@ -33,14 +33,19 @@ def _rclone_bin() -> str:
 
 
 def _default_runner(cmd: list[str], timeout: int = 180):
-    return _run_quiet(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+    import subprocess
+    from types import SimpleNamespace
+    try:
+        return _run_quiet(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return SimpleNamespace(returncode=124, stdout="", stderr=str(exc))
 
 
 def _slug(text: str, max_len: int = 40) -> str:

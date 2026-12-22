@@ -2154,7 +2154,7 @@ def run_parable_session(turns: list[dict[str, Any]]) -> dict[str, Any]:
                             continue
 
                         shared_sorted = sorted(shared)
-                        dedup_key = (bucket_name, tuple(shared_sorted))
+                        dedup_key = (bucket_name, tuple(shared_sorted), prior["id"], rec["id"])
                         if dedup_key in seen_tethers:
                             continue
                         prev_best = best_edges.get(dedup_key)
@@ -2176,12 +2176,12 @@ def run_parable_session(turns: list[dict[str, Any]]) -> dict[str, Any]:
                         }
                         bucket_map[bucket_name].append(event)
 
-                        if bucket_name == "cancelled" and prior["vertex"] == "will_be":
-                            # UBIQUITIN_DEGRON + BISTABLE_HYSTERESIS: Poly-ubiquitinate retired commitment + MAPK handoff
+                        if bucket_name == "cancelled":
+                            # UBIQUITIN_DEGRON + BISTABLE_HYSTERESIS: Poly-ubiquitinate retired commitment/constraint + MAPK handoff
                             prior["active"] = False
                             cancelled_ids.add(prior["id"])
                             prior["locked"] = False
-                            if v == "is_not":
+                            if prior["vertex"] == "will_be" and v == "is_not":
                                 for pt in prior["target_set"]:
                                     if pt not in LOW_IDF_NOUNS and len(pt) >= 3:
                                         inherited_scaffold.add(pt)
@@ -2248,7 +2248,7 @@ def run_parable_session(turns: list[dict[str, Any]]) -> dict[str, Any]:
         if v not in active_by_vertex:
             continue
         txt = vrec["text"]
-        if v == "will_be" and vid in cancelled_ids:
+        if vid in cancelled_ids:
             continue
         if txt not in seen_ledger[v]:
             seen_ledger[v].add(txt)

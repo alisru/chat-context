@@ -10,6 +10,7 @@
   const btnDashboard = document.getElementById('btn-open-dashboard');
   const btnCommandCenter = document.getElementById('btn-open-command-center');
   const btnToggleDrawer = document.getElementById('btn-toggle-drawer');
+  const btnSaveDom = document.getElementById('btn-save-dom');
   const optAutosync = document.getElementById('opt-autosync');
 
   let toastTimer = null;
@@ -97,6 +98,33 @@
           } else {
             window.close();
           }
+        });
+      });
+    });
+  }
+
+  if (btnSaveDom) {
+    btnSaveDom.addEventListener('click', () => {
+      showToast('Capturing DOM…');
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const tab = tabs && tabs[0];
+        if (chrome.runtime.lastError || !tab || !tab.id) {
+          showToast('Open an AI chat tab first.');
+          return;
+        }
+        chrome.tabs.sendMessage(tab.id, { action: 'CAPTURE_DOM_SNAPSHOT' }, (snap) => {
+          if (chrome.runtime.lastError || !snap || !snap.ok) {
+            showToast('Tab not supported or reload tab first.');
+            return;
+          }
+          chrome.runtime.sendMessage({ action: 'SAVE_DOM_SNAPSHOT', payload: snap }, (res) => {
+            if (chrome.runtime.lastError || !res || !res.ok) {
+              showToast('Save failed (is local server running?)');
+            } else {
+              const kb = Math.max(1, Math.round((res.size_bytes || 0) / 1024));
+              showToast(`Saved ${res.host} (${kb} KB)`);
+            }
+          });
         });
       });
     });

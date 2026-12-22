@@ -672,28 +672,33 @@ def embed_pending(con, progress=None, on_batch=None):
                     blob = encode_emb_i8(b_vecs[k_i])
                     cached_blobs[sh] = blob
                     cache_rows.append((sh, blob, now_ts))
-                con.executemany(
-                    "INSERT OR REPLACE INTO chunk_emb_cache(sha256, emb, ts) VALUES(?, ?, ?)",
-                    cache_rows,
-                )
-                con.commit()
+                from .db import CHATS_WRITE_LOCK
+                with CHATS_WRITE_LOCK:
+                    _ensure_chunk_emb_cache(con)
+                    con.executemany(
+                        "INSERT OR REPLACE INTO chunk_emb_cache(sha256, emb, ts) VALUES(?, ?, ?)",
+                        cache_rows,
+                    )
+                    con.commit()
 
-        for cid, chs, sp, c_shas in slices:
-            cvecs, _valid = decode_emb_batch([cached_blobs[sh] for sh in c_shas])
-            insert_chat_chunks(con, cid, chs, cvecs, spans=sp)
-            mean = cvecs.mean(axis=0)
-            mean_norm = float(np.linalg.norm(mean))
-            if np.isfinite(mean_norm) and mean_norm > 1e-9:
-                mean = mean / mean_norm
-            else:
-                mean = np.zeros_like(mean, dtype=np.float32)
-            con.execute("UPDATE chats SET emb=? WHERE id=?", (mean.astype(np.float32).tobytes(), cid))
-            embedded_count += 1
-            since_notify += 1
-            if progress is not None:
-                progress["done"] = embedded_count
+        from .db import CHATS_WRITE_LOCK
+        with CHATS_WRITE_LOCK:
+            for cid, chs, sp, c_shas in slices:
+                cvecs, _valid = decode_emb_batch([cached_blobs[sh] for sh in c_shas])
+                insert_chat_chunks(con, cid, chs, cvecs, spans=sp)
+                mean = cvecs.mean(axis=0)
+                mean_norm = float(np.linalg.norm(mean))
+                if np.isfinite(mean_norm) and mean_norm > 1e-9:
+                    mean = mean / mean_norm
+                else:
+                    mean = np.zeros_like(mean, dtype=np.float32)
+                con.execute("UPDATE chats SET emb=? WHERE id=?", (mean.astype(np.float32).tobytes(), cid))
+                embedded_count += 1
+                since_notify += 1
+                if progress is not None:
+                    progress["done"] = embedded_count
 
-        con.commit()
+            con.commit()
         pending_items = []
         pending_chunks_total = 0
 

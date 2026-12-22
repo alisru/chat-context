@@ -857,10 +857,14 @@ python setup_sync.py --status</pre>
     if (dashFrame) dashFrame.srcdoc = REAL_DASHBOARD_SRCDOC;
     if (drawerFrame) drawerFrame.srcdoc = REAL_DRAWER_SRCDOC;
 
+    let _lastDashWidth = 0;
+    let _dashResizeRaf = 0;
     function fitDashboardFrame() {
+      _dashResizeRaf = 0;
       if (!dashShell || !dashFrame) return;
       const w = dashShell.clientWidth;
-      if (!w) return;
+      if (!w || w === _lastDashWidth) return;
+      _lastDashWidth = w;
       const scale = Math.min(1, w / 1280);
       dashFrame.style.transformOrigin = "0 0";
       if (scale < 1) {
@@ -875,12 +879,16 @@ python setup_sync.py --status</pre>
         dashShell.style.height = "700px";
       }
     }
-    window.addEventListener("resize", fitDashboardFrame);
-    if (typeof ResizeObserver !== "undefined" && dashShell) {
-      new ResizeObserver(fitDashboardFrame).observe(dashShell);
+    function scheduleFitDashboardFrame() {
+      if (_dashResizeRaf) return;
+      _dashResizeRaf = requestAnimationFrame(fitDashboardFrame);
     }
-    requestAnimationFrame(fitDashboardFrame);
-    fitDashboardFrame();
+    if (typeof ResizeObserver !== "undefined" && dashShell) {
+      new ResizeObserver(scheduleFitDashboardFrame).observe(dashShell);
+    } else {
+      window.addEventListener("resize", scheduleFitDashboardFrame);
+    }
+    scheduleFitDashboardFrame();
 
     document.querySelectorAll(".ui-view-btn").forEach(btn => {
       btn.addEventListener("click", () => {

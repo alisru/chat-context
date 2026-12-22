@@ -63,4 +63,10 @@ if not exist "Chat Context.lnk" (
   )
 )
 
-call "%~dp0start_control_panel.bat" %*
+if exist "%~dp0start_control_panel.bat" (
+  call "%~dp0start_control_panel.bat" %*
+) else if exist ".venv\Scripts\pythonw.exe" (
+  start "" ".venv\Scripts\pythonw.exe" -m ctx.control_panel %*
+) else (
+  .venv\Scripts\python.exe -m ctx.control_panel %*
+)
