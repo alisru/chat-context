@@ -734,6 +734,560 @@ def watch_open_webui(con, root: Path | None = None, workspace: str = "default") 
     return stats
 
 
+def _default_ollama_desktop_db() -> Path:
+    """Return the default Ollama Desktop SQLite database path."""
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    candidates = [
+        local_app / "Ollama" / "db.sqlite",
+        home / "Library" / "Application Support" / "Ollama" / "db.sqlite",
+        home / ".local" / "share" / "ollama" / "db.sqlite",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0] if sys.platform == "win32" else (candidates[1] if sys.platform == "darwin" else candidates[2])
+
+
+def watch_ollama_desktop(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest standalone Ollama Desktop conversations from db.sqlite (read-only)."""
+    target = Path(root).expanduser() if root is not None else _default_ollama_desktop_db()
+    db_path = (target / "db.sqlite") if target.is_dir() else target
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not db_path.is_file():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "ollama")
+    ro_con = None
+    try:
+        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con.row_factory = sqlite3.Row
+        tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "chats" not in tables and "messages" not in tables:
+            return stats
+        if "chats" in tables and "messages" in tables:
+            chat_cols = {r[1] for r in ro_con.execute("PRAGMA table_info(chats)").fetchall()}
+            msg_cols = {r[1] for r in ro_con.execute("PRAGMA table_info(messages)").fetchall()}
+            if "id" not in chat_cols or "content" not in msg_cols:
+                return stats
+            fk_col = "chat_id" if "chat_id" in msg_cols else ("conversation_id" if "conversation_id" in msg_cols else "")
+            if not fk_col:
+                return stats
+            role_col = "role" if "role" in msg_cols else ""
+            order_col = "created_at" if "created_at" in msg_cols else ("id" if "id" in msg_cols else "rowid")
+            title_col = "title" if "title" in chat_cols else ("name" if "name" in chat_cols else "")
+            upd_col = "updated_at" if "updated_at" in chat_cols else ("created_at" if "created_at" in chat_cols else "")
+            sel_cols = ["id"] + ([title_col] if title_col else []) + ([upd_col] if upd_col else [])
+            rows = ro_con.execute(f"SELECT {', '.join(sel_cols)} FROM chats").fetchall()
+            db_mtime = db_path.stat().st_mtime
+            for row in rows:
+                try:
+                    raw_id = str(row["id"])
+                    chat_id = f"ollama:{raw_id}"
+                    upd = db_mtime
+                    if upd_col and row[upd_col] is not None:
+                        try:
+                            upd = float(row[upd_col])
+                        except (TypeError, ValueError):
+                            upd = db_mtime
+                    if _is_mtime_current(mtime_cache, chat_id, upd):
+                        stats["skipped"] += 1
+                        continue
+                    msg_rows = ro_con.execute(
+                        f"SELECT {role_col + ', ' if role_col else ''}content FROM messages WHERE {fk_col} = ? ORDER BY {order_col} ASC",
+                        (row["id"],),
+                    ).fetchall()
+                    msgs = []
+                    for mr in msg_rows:
+                        raw_role = str(mr["role"] if role_col else "assistant").lower()
+                        role = "user" if raw_role in ("user", "human") else "assistant"
+                        txt = redact_secrets(_extract_text_content(mr["content"] or ""))
+                        if txt:
+                            msgs.append({"role": role, "text": txt[:8000]})
+                    if not msgs:
+                        stats["skipped"] += 1
+                        continue
+                    raw_title = str(row[title_col] or "").strip() if title_col else ""
+                    title = raw_title or f"Ollama: {msgs[0]['text'].splitlines()[0][:64]}"
+                    ok, info = ingest_payload(con, {
+                        "id": chat_id,
+                        "source": "ollama",
+                        "title": title,
+                        "workspace": workspace,
+                        "messages": msgs,
+                    })
+                    if ok and not str(info).startswith("censored-"):
+                        _mark_mtime(con, chat_id, upd, str(db_path), commit=False)
+                        stats["new"] += 1
+                    else:
+                        stats["skipped"] += 1
+                except Exception as exc:
+                    print(f"[watchers.ollama_desktop] failed on chat row: {exc}", file=sys.stderr)
+                    stats["failed"] += 1
+    except Exception as exc:
+        print(f"[watchers.ollama_desktop] failed opening {db_path}: {exc}", file=sys.stderr)
+        stats["failed"] += 1
+    finally:
+        if ro_con is not None:
+            ro_con.close()
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_anything_llm_db() -> Path:
+    """Return the default AnythingLLM Desktop SQLite database path."""
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    candidates = [
+        appdata / "anythingllm-desktop" / "storage" / "anythingllm.db",
+        home / "Library" / "Application Support" / "anythingllm-desktop" / "storage" / "anythingllm.db",
+        xdg_config / "anythingllm-desktop" / "storage" / "anythingllm.db",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0] if sys.platform == "win32" else (candidates[1] if sys.platform == "darwin" else candidates[2])
+
+
+def watch_anything_llm(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest AnythingLLM Desktop conversations from anythingllm.db (read-only)."""
+    target = Path(root).expanduser() if root is not None else _default_anything_llm_db()
+    db_path = (target / "anythingllm.db") if target.is_dir() else target
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not db_path.is_file():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "anythingllm")
+    ro_con = None
+    try:
+        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con.row_factory = sqlite3.Row
+        tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "workspace_chats" not in tables:
+            return stats
+        ws_names: dict[int, str] = {}
+        if "workspaces" in tables:
+            for wr in ro_con.execute("SELECT id, name, slug FROM workspaces").fetchall():
+                ws_names[int(wr["id"])] = str(wr["name"] or wr["slug"] or f"Workspace {wr['id']}").strip()
+        thread_names: dict[int, str] = {}
+        if "workspace_threads" in tables:
+            for tr in ro_con.execute("SELECT id, name FROM workspace_threads").fetchall():
+                thread_names[int(tr["id"])] = str(tr["name"] or "").strip()
+        chat_cols = {r[1] for r in ro_con.execute("PRAGMA table_info(workspace_chats)").fetchall()}
+        thread_expr = "thread_id" if "thread_id" in chat_cols else "NULL AS thread_id"
+        rows = ro_con.execute(
+            f"SELECT id, workspaceId, {thread_expr}, prompt, response, createdAt FROM workspace_chats ORDER BY id ASC"
+        ).fetchall()
+        grouped: dict[tuple[int, int], list[sqlite3.Row]] = {}
+        for row in rows:
+            ws_id = int(row["workspaceId"] or 0)
+            th_id = int(row["thread_id"] or 0) if row["thread_id"] is not None else 0
+            grouped.setdefault((ws_id, th_id), []).append(row)
+        db_mtime = db_path.stat().st_mtime
+        for (ws_id, th_id), turns in grouped.items():
+            try:
+                chat_id = f"anythingllm:{ws_id}:{th_id}"
+                if _is_mtime_current(mtime_cache, chat_id, db_mtime):
+                    stats["skipped"] += 1
+                    continue
+                msgs = []
+                for t in turns:
+                    p_txt = redact_secrets(str(t["prompt"] or "").strip())
+                    if p_txt:
+                        msgs.append({"role": "user", "text": p_txt[:8000]})
+                    raw_resp = t["response"]
+                    r_txt = ""
+                    if isinstance(raw_resp, str) and raw_resp.strip():
+                        try:
+                            parsed = json.loads(raw_resp)
+                            if isinstance(parsed, dict):
+                                r_txt = str(parsed.get("text") or "").strip()
+                            else:
+                                r_txt = raw_resp.strip()
+                        except Exception:
+                            r_txt = raw_resp.strip()
+                    r_txt = redact_secrets(r_txt)
+                    if r_txt:
+                        msgs.append({"role": "assistant", "text": r_txt[:8000]})
+                if not msgs:
+                    stats["skipped"] += 1
+                    continue
+                ws_label = ws_names.get(ws_id) or f"Workspace {ws_id}"
+                th_label = thread_names.get(th_id, "")
+                title = f"AnythingLLM ({ws_label}): {th_label}" if th_label else f"AnythingLLM ({ws_label}): {msgs[0]['text'].splitlines()[0][:56]}"
+                ok, info = ingest_payload(con, {
+                    "id": chat_id,
+                    "source": "anythingllm",
+                    "title": title,
+                    "workspace": workspace,
+                    "messages": msgs,
+                })
+                if ok and not str(info).startswith("censored-"):
+                    _mark_mtime(con, chat_id, db_mtime, str(db_path), commit=False)
+                    stats["new"] += 1
+                else:
+                    stats["skipped"] += 1
+            except Exception as exc:
+                print(f"[watchers.anything_llm] failed on thread {(ws_id, th_id)}: {exc}", file=sys.stderr)
+                stats["failed"] += 1
+    except Exception as exc:
+        print(f"[watchers.anything_llm] failed opening {db_path}: {exc}", file=sys.stderr)
+        stats["failed"] += 1
+    finally:
+        if ro_con is not None:
+            ro_con.close()
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_bionic_dir() -> Path:
+    """Return the default LM Studio Bionic session directory."""
+    home = Path.home()
+    candidates = [
+        home / ".lmstudio" / "bionic",
+        home / ".lmstudio" / "sessions",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+def watch_lm_studio_bionic(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest LM Studio Bionic session JSON/JSONL transcripts if present."""
+    base = Path(root).expanduser() if root is not None else _default_bionic_dir()
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not base.exists():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "bionic")
+    for cf in sorted(list(base.rglob("*.json")) + list(base.rglob("*.jsonl"))):
+        try:
+            mtime = cf.stat().st_mtime
+            chat_id = f"bionic:{cf.stem}"
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
+                stats["skipped"] += 1
+                continue
+            msgs = []
+            title = ""
+            if cf.suffix.lower() == ".jsonl":
+                for ln in cf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    raw_role = str(obj.get("role") or "").lower()
+                    if raw_role not in ("user", "assistant", "human", "model"):
+                        continue
+                    role = "user" if raw_role in ("user", "human") else "assistant"
+                    txt = redact_secrets(_extract_text_content(obj.get("content") or obj.get("text") or ""))
+                    if txt:
+                        msgs.append({"role": role, "text": txt[:8000]})
+            else:
+                data = json.loads(cf.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    stats["skipped"] += 1
+                    continue
+                raw_msgs = data.get("messages")
+                if not isinstance(raw_msgs, list):
+                    stats["skipped"] += 1
+                    continue
+                title = str(data.get("name") or data.get("title") or "").strip()
+                for m in raw_msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    raw_role = str(m.get("role") or "").lower()
+                    if raw_role not in ("user", "assistant", "human", "model"):
+                        continue
+                    role = "user" if raw_role in ("user", "human") else "assistant"
+                    txt = redact_secrets(_extract_text_content(m.get("content") or m.get("text") or ""))
+                    if txt:
+                        msgs.append({"role": role, "text": txt[:8000]})
+            if not msgs:
+                stats["skipped"] += 1
+                continue
+            final_title = title or f"Bionic: {msgs[0]['text'].splitlines()[0][:64]}"
+            ok, info = ingest_payload(con, {
+                "id": chat_id,
+                "source": "bionic",
+                "title": final_title,
+                "workspace": workspace,
+                "messages": msgs,
+            })
+            if ok and not str(info).startswith("censored-"):
+                _mark_mtime(con, chat_id, mtime, str(cf), commit=False)
+                stats["new"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            print(f"[watchers.lm_studio_bionic] failed on {cf}: {exc}", file=sys.stderr)
+            stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_msty_db() -> Path:
+    """Return the default Msty Desktop SQLite database path (msty.db)."""
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    candidates = [
+        appdata / "Msty" / "msty.db",
+        home / "Library" / "Application Support" / "Msty" / "msty.db",
+        xdg_config / "Msty" / "msty.db",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0] if sys.platform == "win32" else (candidates[1] if sys.platform == "darwin" else candidates[2])
+
+
+def _ingest_generic_sqlite_chats(
+    con,
+    db_path: Path,
+    source: str,
+    label: str,
+    workspace: str = "default",
+) -> dict[str, int]:
+    """Read-only SQLite chat extractor that adapts to common chat/message schemas."""
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not db_path.is_file():
+        return stats
+    mtime_cache = _load_source_mtimes(con, source)
+    ro_con = None
+    try:
+        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con.row_factory = sqlite3.Row
+        tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        db_mtime = db_path.stat().st_mtime
+
+        chat_tbl = next((t for t in ("chats", "conversations", "chat", "sessions", "threads") if t in tables), "")
+        msg_tbl = next((t for t in ("messages", "chat_messages", "conversation_messages", "message") if t in tables), "")
+
+        if chat_tbl and msg_tbl:
+            chat_cols = {r[1] for r in ro_con.execute(f"PRAGMA table_info({chat_tbl})").fetchall()}
+            msg_cols = {r[1] for r in ro_con.execute(f"PRAGMA table_info({msg_tbl})").fetchall()}
+            fk_col = next((c for c in ("chat_id", "conversation_id", "session_id", "thread_id", "chatId", "conversationId") if c in msg_cols), "")
+            txt_col = next((c for c in ("content", "text", "message", "body") if c in msg_cols), "")
+            if fk_col and txt_col and "id" in chat_cols:
+                role_col = next((c for c in ("role", "sender", "author", "type") if c in msg_cols), "")
+                order_col = next((c for c in ("created_at", "createdAt", "timestamp", "id") if c in msg_cols), "rowid")
+                title_col = next((c for c in ("title", "name", "subject") if c in chat_cols), "")
+                upd_col = next((c for c in ("updated_at", "updatedAt", "created_at", "createdAt") if c in chat_cols), "")
+                sel_cols = ["id"] + ([title_col] if title_col else []) + ([upd_col] if upd_col else [])
+                rows = ro_con.execute(f"SELECT {', '.join(sel_cols)} FROM {chat_tbl}").fetchall()
+                for row in rows:
+                    try:
+                        raw_id = str(row["id"])
+                        chat_id = f"{source}:{raw_id}"
+                        upd = db_mtime
+                        if upd_col and row[upd_col] is not None:
+                            try:
+                                upd = float(row[upd_col])
+                            except (TypeError, ValueError):
+                                upd = db_mtime
+                        if _is_mtime_current(mtime_cache, chat_id, upd):
+                            stats["skipped"] += 1
+                            continue
+                        m_sel = (f"{role_col}, " if role_col else "") + txt_col
+                        msg_rows = ro_con.execute(
+                            f"SELECT {m_sel} FROM {msg_tbl} WHERE {fk_col} = ? ORDER BY {order_col} ASC",
+                            (row["id"],),
+                        ).fetchall()
+                        msgs = []
+                        for mr in msg_rows:
+                            raw_role = str(mr[role_col] if role_col else "assistant").lower()
+                            role = "user" if raw_role in ("user", "human", "prompt") else "assistant"
+                            txt = redact_secrets(_extract_text_content(mr[txt_col] or ""))
+                            if txt:
+                                msgs.append({"role": role, "text": txt[:8000]})
+                        if not msgs:
+                            stats["skipped"] += 1
+                            continue
+                        raw_title = str(row[title_col] or "").strip() if title_col else ""
+                        title = raw_title or f"{label}: {msgs[0]['text'].splitlines()[0][:64]}"
+                        ok, info = ingest_payload(con, {
+                            "id": chat_id,
+                            "source": source,
+                            "title": title,
+                            "workspace": workspace,
+                            "messages": msgs,
+                        })
+                        if ok and not str(info).startswith("censored-"):
+                            _mark_mtime(con, chat_id, upd, str(db_path), commit=False)
+                            stats["new"] += 1
+                        else:
+                            stats["skipped"] += 1
+                    except Exception as exc:
+                        print(f"[watchers.{source}] failed on chat row: {exc}", file=sys.stderr)
+                        stats["failed"] += 1
+        elif chat_tbl:
+            chat_cols = {r[1] for r in ro_con.execute(f"PRAGMA table_info({chat_tbl})").fetchall()}
+            blob_col = next((c for c in ("chat", "messages", "data", "content", "payload") if c in chat_cols), "")
+            if blob_col and "id" in chat_cols:
+                title_col = next((c for c in ("title", "name") if c in chat_cols), "")
+                upd_col = next((c for c in ("updated_at", "updatedAt", "created_at", "createdAt") if c in chat_cols), "")
+                sel_cols = ["id", blob_col] + ([title_col] if title_col else []) + ([upd_col] if upd_col else [])
+                rows = ro_con.execute(f"SELECT {', '.join(sel_cols)} FROM {chat_tbl}").fetchall()
+                for row in rows:
+                    try:
+                        raw_id = str(row["id"])
+                        chat_id = f"{source}:{raw_id}"
+                        upd = db_mtime
+                        if upd_col and row[upd_col] is not None:
+                            try:
+                                upd = float(row[upd_col])
+                            except (TypeError, ValueError):
+                                upd = db_mtime
+                        if _is_mtime_current(mtime_cache, chat_id, upd):
+                            stats["skipped"] += 1
+                            continue
+                        raw_blob = row[blob_col]
+                        parsed = json.loads(raw_blob) if isinstance(raw_blob, str) else raw_blob
+                        raw_msgs = parsed if isinstance(parsed, list) else (parsed.get("messages") if isinstance(parsed, dict) else [])
+                        if not isinstance(raw_msgs, list):
+                            stats["skipped"] += 1
+                            continue
+                        msgs = []
+                        for m in raw_msgs:
+                            if not isinstance(m, dict):
+                                continue
+                            raw_role = str(m.get("role") or m.get("sender") or "").lower()
+                            role = "user" if raw_role in ("user", "human", "prompt") else "assistant"
+                            txt = redact_secrets(_extract_text_content(m.get("content") or m.get("text") or ""))
+                            if txt:
+                                msgs.append({"role": role, "text": txt[:8000]})
+                        if not msgs:
+                            stats["skipped"] += 1
+                            continue
+                        raw_title = str(row[title_col] or "").strip() if title_col else ""
+                        title = raw_title or f"{label}: {msgs[0]['text'].splitlines()[0][:64]}"
+                        ok, info = ingest_payload(con, {
+                            "id": chat_id,
+                            "source": source,
+                            "title": title,
+                            "workspace": workspace,
+                            "messages": msgs,
+                        })
+                        if ok and not str(info).startswith("censored-"):
+                            _mark_mtime(con, chat_id, upd, str(db_path), commit=False)
+                            stats["new"] += 1
+                        else:
+                            stats["skipped"] += 1
+                    except Exception as exc:
+                        print(f"[watchers.{source}] failed on blob row: {exc}", file=sys.stderr)
+                        stats["failed"] += 1
+    except Exception as exc:
+        print(f"[watchers.{source}] failed opening {db_path}: {exc}", file=sys.stderr)
+        stats["failed"] += 1
+    finally:
+        if ro_con is not None:
+            ro_con.close()
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def watch_msty(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Msty Desktop conversations from msty.db (read-only)."""
+    target = Path(root).expanduser() if root is not None else _default_msty_db()
+    db_path = (target / "msty.db") if target.is_dir() else target
+    return _ingest_generic_sqlite_chats(con, db_path, source="msty", label="Msty", workspace=workspace)
+
+
+def _default_gpt4all_dir() -> Path:
+    """Return the default GPT4All data directory (holds saved chats and localdocs)."""
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    candidates = [
+        local_app / "nomic.ai" / "GPT4All",
+        home / "Library" / "Application Support" / "nomic.ai" / "GPT4All",
+        home / ".local" / "share" / "nomic.ai" / "GPT4All",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0] if sys.platform == "win32" else (candidates[1] if sys.platform == "darwin" else candidates[2])
+
+
+def watch_gpt4all(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest GPT4All local chat transcripts (*.json / *.chat) from the GPT4All data folder."""
+    base = Path(root).expanduser() if root is not None else _default_gpt4all_dir()
+    stats = {"new": 0, "skipped": 0, "failed": 0}
+    if not base.exists():
+        return stats
+    mtime_cache = _load_source_mtimes(con, "gpt4all")
+    candidates = sorted(list(base.rglob("*.chat")) + list(base.rglob("*.json")))
+    for cf in candidates:
+        try:
+            name_low = cf.name.lower()
+            if name_low.startswith(("models", "settings", "config")):
+                continue
+            mtime = cf.stat().st_mtime
+            chat_id = f"gpt4all:{cf.stem}"
+            if _is_mtime_current(mtime_cache, chat_id, mtime):
+                stats["skipped"] += 1
+                continue
+            raw_text = cf.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw_text or not raw_text.startswith(("{", "[")):
+                stats["skipped"] += 1
+                continue
+            data = json.loads(raw_text)
+            raw_msgs = data if isinstance(data, list) else (data.get("messages") or data.get("chat") or [] if isinstance(data, dict) else [])
+            if not isinstance(raw_msgs, list) or not raw_msgs:
+                stats["skipped"] += 1
+                continue
+            msgs = []
+            for m in raw_msgs:
+                if not isinstance(m, dict):
+                    continue
+                raw_role = str(m.get("role") or ("user" if m.get("name") == "Prompt" else "assistant")).lower()
+                role = "user" if raw_role in ("user", "human", "prompt") else "assistant"
+                txt = redact_secrets(_extract_text_content(m.get("content") or m.get("value") or m.get("text") or ""))
+                if txt:
+                    msgs.append({"role": role, "text": txt[:8000]})
+            if not msgs:
+                stats["skipped"] += 1
+                continue
+            title = (str(data.get("name") or data.get("title") or "").strip() if isinstance(data, dict) else "") or f"GPT4All: {msgs[0]['text'].splitlines()[0][:64]}"
+            ok, info = ingest_payload(con, {
+                "id": chat_id,
+                "source": "gpt4all",
+                "title": title,
+                "workspace": workspace,
+                "messages": msgs,
+            })
+            if ok and not str(info).startswith("censored-"):
+                _mark_mtime(con, chat_id, mtime, str(cf), commit=False)
+                stats["new"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            print(f"[watchers.gpt4all] failed on {cf}: {exc}", file=sys.stderr)
+            stats["failed"] += 1
+    if stats["new"] > 0:
+        con.commit()
+    return stats
+
+
+def _default_askimo_db() -> Path:
+    """Return the default Askimo Desktop SQLite database path (~/.askimo/askimo.db)."""
+    return Path.home() / ".askimo" / "askimo.db"
+
+
+def watch_askimo(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
+    """Ingest Askimo Desktop conversations from ~/.askimo/askimo.db (read-only)."""
+    target = Path(root).expanduser() if root is not None else _default_askimo_db()
+    db_path = (target / "askimo.db") if target.is_dir() else target
+    return _ingest_generic_sqlite_chats(con, db_path, source="askimo", label="Askimo", workspace=workspace)
+
+
 def watch_kilo_code(con, root: Path | None = None, workspace: str = "default") -> dict[str, int]:
     """Ingest Kilo Code (VS Code) task conversations (api_conversation_history.json)."""
     base = Path(root).expanduser() if root is not None else _pick_config_dir(Path("Code/User/globalStorage/kilocode.kilo-code/tasks"))
@@ -843,6 +1397,18 @@ def run_all_watchers(
         out["jan"] = watch_jan(con, root=r.get("jan"), workspace=workspace)
     if "open_webui" not in off:
         out["open_webui"] = watch_open_webui(con, root=r.get("open_webui"), workspace=workspace)
+    if "ollama_desktop" not in off:
+        out["ollama_desktop"] = watch_ollama_desktop(con, root=r.get("ollama_desktop"), workspace=workspace)
+    if "anything_llm" not in off:
+        out["anything_llm"] = watch_anything_llm(con, root=r.get("anything_llm"), workspace=workspace)
+    if "lm_studio_bionic" not in off:
+        out["lm_studio_bionic"] = watch_lm_studio_bionic(con, root=r.get("lm_studio_bionic"), workspace=workspace)
+    if "msty" not in off:
+        out["msty"] = watch_msty(con, root=r.get("msty"), workspace=workspace)
+    if "gpt4all" not in off:
+        out["gpt4all"] = watch_gpt4all(con, root=r.get("gpt4all"), workspace=workspace)
+    if "askimo" not in off:
+        out["askimo"] = watch_askimo(con, root=r.get("askimo"), workspace=workspace)
     return out
 
 
@@ -867,8 +1433,14 @@ def get_watcher_targets(
         ("kilo_code", "Kilo Code", _pick_config_dir(Path("Code/User/globalStorage/kilocode.kilo-code/tasks")), "api_conversation_history.json"),
         ("continue_dev", "Continue.dev", home / ".continue" / "sessions", "*.json"),
         ("lm_studio", "LM Studio", home / ".lmstudio" / "conversations", "*.conversation.json"),
+        ("lm_studio_bionic", "LM Studio Bionic", _default_bionic_dir(), "*.json"),
         ("jan", "Jan (Local LM)", _default_jan_threads_dir(), "*/messages.jsonl"),
         ("open_webui", "Open WebUI (Ollama)", _default_open_webui_db(), "webui.db"),
+        ("ollama_desktop", "Ollama Desktop", _default_ollama_desktop_db(), "db.sqlite"),
+        ("anything_llm", "AnythingLLM Desktop", _default_anything_llm_db(), "anythingllm.db"),
+        ("msty", "Msty Desktop", _default_msty_db(), "msty.db"),
+        ("gpt4all", "GPT4All", _default_gpt4all_dir(), "*.chat, *.json"),
+        ("askimo", "Askimo Desktop", _default_askimo_db(), "askimo.db"),
     ]
     out = []
     for cid, name, default_p, pat in specs:

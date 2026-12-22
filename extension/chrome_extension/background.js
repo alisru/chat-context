@@ -5,7 +5,7 @@ const CANDIDATE_PORTS = [8767, 8768, 8769, 8770, 8771, 8772, 8765, 8766];
 const BASE_URL_CACHE_TTL_MS = 45_000;
 const NATIVE_HOST_NAME = 'com.jarrod.chatcontext';
 
-const AI_TAB_URL_RE = /^https:\/\/(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com)\//;
+const AI_TAB_URL_RE = /^https:\/\/(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com|(www\.)?perplexity\.ai|grok\.com|chat\.deepseek\.com|chat\.mistral\.ai|aistudio\.google\.com|copilot\.microsoft\.com|poe\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|(www\.)?kimi\.com|kimi\.ai|(www\.)?meta\.ai|huggingface\.co\/chat|duck\.ai)\//;
 
 const _storageQueues = new Map();
 function enqueueStorageTask(key, taskFn) {
@@ -37,6 +37,65 @@ async function reportActiveTab(url, title = '') {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url, title: title || '' })
   }, 3000).catch(() => {});
+}
+
+let _openTabsTimer = null;
+let _lastOpenTabsPostAt = 0;
+let _lastOpenTabsCheckAt = 0;
+const OPEN_TABS_FORCE_SYNC_MS = 60_000;
+const OPEN_TABS_EMPTY_CHECK_MS = 15_000;
+
+function scheduleOpenTabsReport(delayMs = 500, force = false) {
+  if (_openTabsTimer) clearTimeout(_openTabsTimer);
+  _openTabsTimer = setTimeout(() => {
+    _openTabsTimer = null;
+    reportOpenChatTabs(force).catch(() => {});
+  }, delayMs);
+}
+
+async function reportOpenChatTabs(force = false) {
+  try {
+    const allTabs = await chrome.tabs.query({});
+    const tabs = allTabs
+      .filter((t) => t.id && t.url && AI_TAB_URL_RE.test(t.url))
+      .map((t) => ({
+        tab_id: t.id,
+        window_id: t.windowId,
+        title: t.title || '',
+        url: t.url,
+        active: !!t.active,
+        group_id: typeof t.groupId === 'number' ? t.groupId : -1,
+      }));
+    const sig = JSON.stringify(tabs.map((t) => [t.tab_id, t.window_id, t.active, t.title, t.url]));
+    const stale = (Date.now() - _lastOpenTabsPostAt) >= OPEN_TABS_FORCE_SYNC_MS;
+    if (!force && !stale) {
+      const stored = await chrome.storage?.session?.get(['lastOpenTabsSig']).catch(() => ({}));
+      if (stored?.lastOpenTabsSig === sig) return;
+    }
+    const res = await apiFetch('/api/open-tabs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tabs }),
+    }, 3000);
+    if (res && res.ok) {
+      _lastOpenTabsPostAt = Date.now();
+      await chrome.storage?.session?.set({ lastOpenTabsSig: sig }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+async function ensureOpenTabsSynced() {
+  const now = Date.now();
+  if (now < _canvasPatchOfflineUntil || (now - _lastOpenTabsCheckAt) < OPEN_TABS_EMPTY_CHECK_MS) return;
+  _lastOpenTabsCheckAt = now;
+  try {
+    const r = await apiFetch('/api/open-tabs', { skipPortProbe: true }, 3000);
+    if (!r.ok) return;
+    const d = await r.json().catch(() => ({}));
+    if (!d || !Number(d.updated_at)) {
+      await reportOpenChatTabs(true);
+    }
+  } catch (_) {}
 }
 
 let _cachedApiToken = undefined;
@@ -154,6 +213,7 @@ try {
         reportActiveTab(tab.url, tab.title || '');
       }
     });
+    scheduleOpenTabsReport(200);
   });
   chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
     const u = changeInfo.url || tab?.url || '';
@@ -163,12 +223,16 @@ try {
     if (tab?.active && (changeInfo.url || changeInfo.title) && AI_TAB_URL_RE.test(u)) {
       reportActiveTab(u, changeInfo.title || tab?.title || '');
     }
+    if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete') {
+      scheduleOpenTabsReport(400);
+    }
   });
   chrome.tabs?.onRemoved?.addListener((tabId) => {
     const key = getArtifactSessionKey(tabId);
     enqueueStorageTask(key, async () => {
       await chrome.storage?.session?.remove([key]);
     }).catch(() => {});
+    scheduleOpenTabsReport(200);
   });
 } catch (e) {}
 
@@ -1182,11 +1246,40 @@ async function pollPendingDomRequests() {
   }
 }
 
+let _tabCmdPolling = false;
+async function pollPendingTabCommands() {
+  if (_tabCmdPolling || Date.now() < _canvasPatchOfflineUntil) return;
+  _tabCmdPolling = true;
+  try {
+    const r = await apiFetch('/api/open-tabs/pending?wait_s=20', { skipPortProbe: true }, 24000);
+    if (!r.ok) return;
+    const d = await r.json().catch(() => ({}));
+    const cmds = Array.isArray(d.commands) ? d.commands : [];
+    for (const cmd of cmds) {
+      if (cmd.action === 'focus' && cmd.tab_id != null) {
+        try {
+          if (cmd.window_id != null) {
+            await chrome.windows.update(cmd.window_id, { focused: true });
+          }
+          await chrome.tabs.update(cmd.tab_id, { active: true });
+        } catch (_) {}
+      } else if (cmd.action === 'refresh') {
+        await reportOpenChatTabs(true);
+      }
+    }
+  } catch (_) {
+    // Ignore when server offline
+  } finally {
+    _tabCmdPolling = false;
+  }
+}
+
 try {
   chrome.alarms?.onAlarm?.addListener((alarm) => {
     if (alarm?.name === CANVAS_PATCH_ALARM) {
       pollPendingCanvasPatches().catch(() => {});
       pollPendingDomRequests().catch(() => {});
+      pollPendingTabCommands().catch(() => {});
     }
   });
   chrome.runtime?.onInstalled?.addListener(() => _ensureCanvasPatchAlarm());
@@ -1194,6 +1287,7 @@ try {
   chrome.tabs?.onActivated?.addListener(() => {
     pollPendingCanvasPatches().catch(() => {});
     pollPendingDomRequests().catch(() => {});
+    pollPendingTabCommands().catch(() => {});
   });
   _ensureCanvasPatchAlarm();
 } catch (_) {}
@@ -1202,6 +1296,8 @@ try {
 setInterval(() => {
   pollPendingCanvasPatches().catch(() => {});
   pollPendingDomRequests().catch(() => {});
+  pollPendingTabCommands().catch(() => {});
+  ensureOpenTabsSynced().catch(() => {});
 }, 4000);
 
 

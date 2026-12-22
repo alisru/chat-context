@@ -1198,6 +1198,17 @@ _COMMAND_CENTER_TEMPLATE = r"""<!DOCTYPE html>
       <!-- Top Workspace: Quick Picker + Active/Recent Continuation & Expanded Details -->
       <div class="split-pane">
         <aside class="card" aria-label="Quick Chat Picker">
+          <div class="card-header" style="margin-bottom: 8px;">
+            <h2 class="card-title">Open Browser Tabs</h2>
+            <div class="row-nowrap" style="gap: 4px;">
+              <span id="open-tabs-count" class="badge badge-accent">0</span>
+              <button class="btn btn-ghost btn-sm" type="button" onclick="window.CC_T1.refreshOpenTabs()" title="Refresh open browser tabs">&#8635;</button>
+            </div>
+          </div>
+          <div id="open-tabs-list" class="stack-sm" style="margin-bottom: 14px;">
+            <div class="empty-state">Scanning open tabs&hellip;</div>
+          </div>
+
           <div class="card-header" style="margin-bottom: 10px;">
             <h2 class="card-title">Quick Picker</h2>
             <div class="row-nowrap" style="gap: 4px;">
@@ -1907,7 +1918,69 @@ _COMMAND_CENTER_TEMPLATE = r"""<!DOCTYPE html>
       }
     },
 
+    async refreshOpenTabs() {
+      const listEl = document.getElementById("open-tabs-list");
+      const countEl = document.getElementById("open-tabs-count");
+      try {
+        const res = await apiGet("/api/open-tabs");
+        const tabs = Array.isArray(res && res.tabs) ? res.tabs : [];
+        if (countEl) countEl.textContent = String(tabs.length);
+        if (!listEl) return;
+        if (!tabs.length) {
+          listEl.innerHTML = `<div class="empty-state">No open AI tabs reported yet.</div>`;
+          return;
+        }
+        listEl.innerHTML = tabs.map((t) => {
+          const tabId = t.tab_id != null ? String(t.tab_id) : "";
+          const winId = t.window_id != null ? String(t.window_id) : "";
+          const ref = t.chat_id || t.url || t.title || "";
+          const title = t.title || t.url || `Tab ${tabId}`;
+          const activeBadge = t.active ? `<span class="badge badge-ok">Active</span>` : "";
+          return `
+            <div class="list-row" style="gap: 6px; padding: 6px 8px;">
+              <div class="stack-sm grow" style="gap: 2px; min-width: 0;">
+                <span class="truncate text-sm" style="font-weight: 500; color: var(--text-primary);" title="${esc(title)}">${esc(title)}</span>
+                <div class="row" style="gap: 4px;">
+                  ${t.source ? sourcePill(t.source) : ""}
+                  ${activeBadge}
+                </div>
+              </div>
+              <div class="row-nowrap" style="gap: 4px;">
+                <button class="btn btn-primary btn-xs" type="button" data-tab-id="${esc(tabId)}" data-win-id="${esc(winId)}" onclick="window.CC_T1.switchToTab(this.dataset.tabId, this.dataset.winId)" title="Switch Chrome to this tab">Switch</button>
+                ${ref ? `<button class="btn btn-ghost btn-xs" type="button" data-ref="${esc(ref)}" onclick="window.CC_T1.selectPicker(this.dataset.ref)" title="Load continuation brief">Load</button>` : ""}
+              </div>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        if (listEl) listEl.innerHTML = `<div class="empty-state">Could not load open tabs.</div>`;
+      }
+    },
+
+    async switchToTab(tabId, winId) {
+      const payload = {};
+      if (tabId !== "" && tabId != null) payload.tab_id = Number(tabId);
+      if (winId !== "" && winId != null) payload.window_id = Number(winId);
+      try {
+        const resp = await fetch("/api/open-tabs/focus", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) {
+          showToast(data.error || "Could not switch tab", true);
+          return;
+        }
+        showToast("Switched tab in Chrome");
+        setTimeout(() => this.refreshOpenTabs(), 450);
+      } catch (err) {
+        showToast(`Switch failed: ${err.message || err}`, true);
+      }
+    },
+
     async refreshPicker() {
+      this.refreshOpenTabs();
       const res = await apiGet("/api/radar?limit=20").catch(() => ({}));
       const loops = Array.isArray(res && res.open_loops) ? res.open_loops : [];
       const seen = new Set();

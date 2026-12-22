@@ -183,4 +183,57 @@
     });
   }
 
+  // --- Open AI Chat Tabs (list & click to switch) ---
+  const openTabsListEl = document.getElementById('cc-open-tabs-list');
+  const openTabsCountEl = document.getElementById('cc-open-tabs-count');
+  const AI_HOST_RE = /^https:\/\/(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com|(www\.)?perplexity\.ai|grok\.com|chat\.deepseek\.com|chat\.mistral\.ai|aistudio\.google\.com|copilot\.microsoft\.com|poe\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|(www\.)?kimi\.com|kimi\.ai|(www\.)?meta\.ai|huggingface\.co\/chat|duck\.ai)\//;
+
+  function renderOpenTabsPopup() {
+    if (!openTabsListEl || !chrome.tabs?.query) return;
+    chrome.tabs.query({}, (allTabs) => {
+      if (chrome.runtime.lastError || !Array.isArray(allTabs)) {
+        openTabsListEl.textContent = 'Could not read tabs.';
+        return;
+      }
+      const tabs = allTabs.filter((t) => t.id && t.url && AI_HOST_RE.test(t.url));
+      if (openTabsCountEl) openTabsCountEl.textContent = String(tabs.length);
+      openTabsListEl.innerHTML = '';
+      if (tabs.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:11px;color:var(--muted);padding:4px 2px;';
+        empty.textContent = 'No AI chat tabs open.';
+        openTabsListEl.appendChild(empty);
+        return;
+      }
+      tabs.forEach((t) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:6px 8px;border-radius:7px;border:1px solid ' + (t.active ? 'rgba(56,189,248,0.55)' : 'var(--border)') + ';background:var(--panel);color:var(--text);font:500 11.5px/1.25 system-ui,sans-serif;cursor:pointer;text-align:left;';
+        let host = '';
+        try { host = new URL(t.url).hostname.replace(/^www\./, '').split('.')[0]; } catch (_) {}
+        const label = document.createElement('span');
+        label.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;';
+        label.textContent = t.title || t.url;
+        const badge = document.createElement('span');
+        badge.style.cssText = 'font:600 9.5px/1 ui-monospace,monospace;color:' + (t.active ? 'var(--ok)' : 'var(--accent)') + ';flex-shrink:0;text-transform:uppercase;';
+        badge.textContent = t.active ? 'active' : (host || 'tab');
+        row.appendChild(label);
+        row.appendChild(badge);
+        row.title = t.url;
+        row.addEventListener('click', () => {
+          chrome.windows.update(t.windowId, { focused: true }, () => {
+            void chrome.runtime.lastError;
+            chrome.tabs.update(t.id, { active: true }, () => {
+              void chrome.runtime.lastError;
+              window.close();
+            });
+          });
+        });
+        openTabsListEl.appendChild(row);
+      });
+    });
+  }
+
+  renderOpenTabsPopup();
+
 })();

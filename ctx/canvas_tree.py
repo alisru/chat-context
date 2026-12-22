@@ -201,23 +201,60 @@ def _fetch_canvas_row(con, canvas_id: str = "", title: str = "", workspace: Opti
     return None
 
 
-def get_canvas_outline(con, canvas_id: str = "", title: str = "", workspace: Optional[str] = None) -> dict[str, Any]:
+def get_canvas_outline(
+    con,
+    canvas_id: str = "",
+    title: str = "",
+    workspace: Optional[str] = None,
+    max_level: int = 0,
+    query: str = "",
+    pending_only: bool = False,
+    compact: bool = False,
+) -> dict[str, Any]:
     row = _fetch_canvas_row(con, canvas_id=canvas_id, title=title, workspace=workspace)
     if not row:
         return {"error": f"Canvas not found: {canvas_id or title}"}
     from .db import resolve_canvas_content
     text = resolve_canvas_content(row["file_path"], row["content"])
-    nodes = parse_canvas_outline(text, row["type"] or "")
+    lines = text.splitlines()
+    all_nodes = parse_canvas_outline(text, row["type"] or "")
+    nodes = all_nodes
+    if max_level and int(max_level) > 0:
+        ml = int(max_level)
+        nodes = [n for n in nodes if int(n.get("level", 1)) <= ml]
+    q = str(query or "").strip().lower()
+    if q:
+        nodes = [n for n in nodes if q in str(n.get("title") or "").lower()]
+    if pending_only:
+        filtered = []
+        for n in nodes:
+            snippet = "\n".join(lines[n["start_line"] - 1 : n["end_line"]])
+            if "[pending]" in snippet.lower() or "[ ]" in snippet:
+                filtered.append(n)
+        nodes = filtered
+    if compact:
+        nodes = [
+            {
+                "node_id": n["node_id"],
+                "title": n["title"],
+                "level": n["level"],
+                "start_line": n["start_line"],
+                "end_line": n["end_line"],
+                "sha256": n["sha256"],
+            }
+            for n in nodes
+        ]
     return {
         "ok": True,
         "canvas_id": row["id"],
         "title": row["title"],
         "type": row["type"] or "markdown",
         "updated": row["updated"],
-        "total_lines": len(text.splitlines()),
+        "total_lines": len(lines),
         "total_chars": len(text),
         "doc_sha256": _sha256(text),
-        "node_count": len(nodes),
+        "node_count": len(all_nodes),
+        "filtered_count": len(nodes),
         "nodes": nodes,
     }
 
@@ -307,62 +344,103 @@ def patch_canvas_node(
     title: str = "",
     push_live: bool = True,
     workspace: Optional[str] = None,
+    patches: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Surgically patch a single node or line range in a Canvas, leaving untouched lines byte-for-byte intact."""
+    """Surgically patch a single node, line range, or sequential batch of patches in a Canvas."""
     row = _fetch_canvas_row(con, canvas_id=canvas_id, title=title, workspace=workspace)
     if not row:
         return {"error": f"Canvas not found: {canvas_id or title}"}
 
-    mode_clean = str(mode or "replace").strip().lower()
-    if mode_clean not in ("replace", "insert_after", "insert_before", "delete"):
-        return {"error": f"Invalid mode '{mode_clean}'. Use replace, insert_after, insert_before, or delete."}
+    if patches is not None:
+        if not isinstance(patches, list) or not patches:
+            return {"error": "patches must be a non-empty list of patch objects."}
+        patch_list = patches
+    else:
+        patch_list = [
+            {
+                "node_id": node_id,
+                "node_title": node_title,
+                "new_content": new_content,
+                "mode": mode,
+                "expected_hash": expected_hash,
+                "start_line": start_line,
+                "end_line": end_line,
+            }
+        ]
 
     from .db import resolve_canvas_content
     orig_text = resolve_canvas_content(row["file_path"], row["content"])
     eol = "\r\n" if ("\r\n" in orig_text) else "\n"
     trailing_nl = orig_text.endswith("\n")
     lines = orig_text.splitlines()
-    total = len(lines)
+    orig_total = len(lines)
+    applied: list[dict[str, Any]] = []
 
-    if start_line and start_line > 0:
-        s = max(1, int(start_line))
-        if total > 0 and s > total:
-            return {"error": f"start_line ({s}) exceeds total lines ({total})"}
-        e = min(total, int(end_line) if end_line and end_line >= s else s)
-        target_id = f"lines:{s}-{e}"
-        current_slice = eol.join(lines[s - 1 : e])
-    else:
-        nodes = parse_canvas_outline(orig_text, row["type"] or "")
-        target = _resolve_node(nodes, node_id=node_id, node_title=node_title)
-        if not target:
-            return {
-                "error": f"Node not found: {node_id or node_title}",
-                "available_nodes": [{"node_id": n["node_id"], "title": n["title"]} for n in nodes[:40]],
-            }
-        s = target["start_line"]
-        e = target["end_line"]
-        target_id = target["node_id"]
-        current_slice = "\n".join(lines[s - 1 : e])
+    for idx, p in enumerate(patch_list):
+        if not isinstance(p, dict):
+            return {"error": f"Patch at index {idx} must be an object."}
+        p_mode = str(p.get("patch_mode") or p.get("mode") or "replace").strip().lower()
+        if p_mode == "patch_node":
+            p_mode = "replace"
+        if p_mode not in ("replace", "insert_after", "insert_before", "delete"):
+            return {"error": f"Invalid mode '{p_mode}' at patch {idx}. Use replace, insert_after, insert_before, or delete."}
 
-    if expected_hash:
-        actual_hash = _sha256(current_slice)
-        if actual_hash != str(expected_hash).strip():
-            return {
-                "error": f"Hash mismatch on {target_id}: expected {expected_hash}, actual {actual_hash}. Re-read node before patching.",
-                "actual_hash": actual_hash,
-            }
+        p_nid = str(p.get("node_id") or "").strip()
+        p_nttl = str(p.get("node_title") or "").strip()
+        p_content = p.get("new_content") or ""
+        p_hash = str(p.get("expected_hash") or "").strip()
+        p_start = int(p.get("start_line") or 0)
+        p_end = int(p.get("end_line") or 0)
+        total = len(lines)
 
-    replacement_lines = (new_content or "").splitlines()
-    if mode_clean == "replace":
-        new_lines = lines[: s - 1] + replacement_lines + lines[e:]
-    elif mode_clean == "insert_after":
-        new_lines = lines[:e] + replacement_lines + lines[e:]
-    elif mode_clean == "insert_before":
-        new_lines = lines[: s - 1] + replacement_lines + lines[s - 1 :]
-    else:  # delete
-        new_lines = lines[: s - 1] + lines[e:]
+        if p_start and p_start > 0:
+            s = max(1, p_start)
+            if total > 0 and s > total:
+                return {"error": f"Patch {idx}: start_line ({s}) exceeds total lines ({total})"}
+            e = min(total, p_end if p_end and p_end >= s else s)
+            target_id = f"lines:{s}-{e}"
+            current_slice = eol.join(lines[s - 1 : e])
+        else:
+            current_text = eol.join(lines)
+            nodes = parse_canvas_outline(current_text, row["type"] or "")
+            target = _resolve_node(nodes, node_id=p_nid, node_title=p_nttl)
+            if not target:
+                return {
+                    "error": f"Patch {idx}: Node not found: {p_nid or p_nttl}",
+                    "available_nodes": [{"node_id": n["node_id"], "title": n["title"]} for n in nodes[:40]],
+                }
+            s = target["start_line"]
+            e = target["end_line"]
+            target_id = target["node_id"]
+            current_slice = "\n".join(lines[s - 1 : e])
 
-    assembled = eol.join(new_lines) + (eol if trailing_nl and new_lines else "")
+        if p_hash:
+            actual_hash = _sha256(current_slice)
+            if actual_hash != p_hash:
+                return {
+                    "error": f"Patch {idx}: Hash mismatch on {target_id}: expected {p_hash}, actual {actual_hash}. Re-read node before patching.",
+                    "actual_hash": actual_hash,
+                }
+
+        replacement_lines = str(p_content).splitlines()
+        if p_mode == "replace":
+            lines = lines[: s - 1] + replacement_lines + lines[e:]
+        elif p_mode == "insert_after":
+            lines = lines[:e] + replacement_lines + lines[e:]
+        elif p_mode == "insert_before":
+            lines = lines[: s - 1] + replacement_lines + lines[s - 1 :]
+        else:  # delete
+            lines = lines[: s - 1] + lines[e:]
+
+        applied.append({
+            "index": idx,
+            "node_id": target_id,
+            "node_title": p_nttl,
+            "mode": p_mode,
+            "old_line_span": [s, e],
+        })
+
+    assembled = eol.join(lines) + (eol if trailing_nl and lines else "")
     now = _now_iso()
     doc_hash = _sha256(assembled)
 
@@ -383,38 +461,44 @@ def patch_canvas_node(
         (stored_content, now, row["id"]),
     )
 
+    last_op = applied[-1]
     event_seq = None
     if push_live:
         ensure_patch_events_table(con)
         pe_tbl = _patch_events_table(con)
+        ev_node = ",".join(a["node_id"] for a in applied) if len(applied) > 1 else last_op["node_id"]
+        ev_mode = "batch" if len(applied) > 1 else last_op["mode"]
         cur = con.execute(
             f"""
             INSERT INTO {pe_tbl} (canvas_id, title, content, node_id, mode, sha256, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (row["id"], row["title"], assembled, target_id, mode_clean, doc_hash, now),
+            (row["id"], row["title"], assembled, ev_node, ev_mode, doc_hash, now),
         )
         event_seq = cur.lastrowid
-        # Keep only the latest 100 patch events to avoid table bloat
         con.execute(
             f"DELETE FROM {pe_tbl} WHERE seq NOT IN (SELECT seq FROM {pe_tbl} ORDER BY seq DESC LIMIT 100)"
         )
 
     con.commit()
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "canvas_id": row["id"],
         "title": row["title"],
-        "patched_node_id": target_id,
-        "mode": mode_clean,
-        "old_line_span": [s, e],
-        "old_total_lines": total,
-        "new_total_lines": len(new_lines),
+        "patched_node_id": last_op["node_id"],
+        "mode": "batch" if len(applied) > 1 else last_op["mode"],
+        "old_line_span": last_op["old_line_span"],
+        "old_total_lines": orig_total,
+        "new_total_lines": len(lines),
         "doc_sha256": doc_hash,
         "pushed_live": bool(push_live),
         "patch_seq": event_seq,
         "updated": now,
     }
+    if len(applied) > 1:
+        res["patches_applied"] = len(applied)
+        res["applied"] = applied
+    return res
 
 
 def list_pending_canvas_patches(con, since_seq: int = 0, limit: int = 20) -> dict[str, Any]:

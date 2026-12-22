@@ -316,7 +316,7 @@ def _score_canvas_window_title(
     # never match a *different* open Canvas Harness window just because it contains
     # "chat context harness" or shares the same Chromium browser PID — otherwise
     # new canvases hijack an unrelated open window instead of popping open!
-    if norm_hints and not hint_matched:
+    if norm_hints and not hint_matched and not pid_match:
         return 0
     if "live showcase" in norm:
         score += 40
@@ -1967,7 +1967,7 @@ function renderMarkdown(md) {{
       out.push(`<div class="math-block" data-line="${{i+1}}">${{renderMathHtml(tex, true)}}</div>`);
       continue;
     }}
-    if (/^(\\*{3,}|-{3,}|_{3,})$/.test(trimmed)) {{
+    if (/^(\\*{{3,}}|-{{3,}}|_{{3,}})$/.test(trimmed)) {{
       flushList();
       out.push(`<hr data-line="${{i+1}}">`);
       continue;

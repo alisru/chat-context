@@ -148,9 +148,9 @@ class TestRelatedContextPack(unittest.TestCase):
                 snap = sd_mod.read_server_state()
                 self.assertEqual(snap["state"], "restarting")
 
-                # 2. When CHAT_CONTEXT_UNITTEST=1 is set (as in run_local_tests),
+                # 2. When CHAT_CONTEXT_SKIP_WAITING_ROOM=1 (or CHAT_CONTEXT_UNITTEST=1),
                 # wait_for_server_ready bypasses the live restarting state immediately
-                os.environ["CHAT_CONTEXT_UNITTEST"] = "1"
+                os.environ["CHAT_CONTEXT_SKIP_WAITING_ROOM"] = "1"
                 with patch("urllib.request.urlopen", side_effect=AssertionError("should not probe live server")):
                     wr = sd_mod.wait_for_server_ready(max_wait_s=0.2, poll_interval_s=0.05)
                 self.assertTrue(wr["ok"])

@@ -14,7 +14,8 @@
     "nativeMessaging",
     "downloads",
     "alarms",
-    "scripting"
+    "scripting",
+    "tabs"
   ],
   "host_permissions": [
     "<all_urls>"

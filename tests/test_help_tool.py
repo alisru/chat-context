@@ -8,7 +8,7 @@ from ctx import help_guide, mcp_server, server
 
 class TestHelpToolAndGuide(unittest.TestCase):
     def test_all_topics_present_and_non_empty(self):
-        expected = ("overview", "editing", "reading", "ui", "dev_runner")
+        expected = ("quickstart", "overview", "editing", "reading", "ui", "dev_runner")
         for topic in expected:
             res = help_guide.get_help(topic)
             self.assertTrue(res["ok"], f"topic={topic} should return ok=True")

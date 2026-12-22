@@ -22,7 +22,7 @@ import zipfile
 from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -8277,6 +8277,139 @@ def api_get_active_tab():
         con.close()
 
 
+_OPEN_TABS_LOCK = threading.Lock()
+_OPEN_TABS_EVENT = threading.Event()
+_OPEN_TABS_STATE: dict[str, Any] = {"tabs": [], "updated_at": 0.0}
+_OPEN_TABS_CMD_QUEUE: list[dict[str, Any]] = []
+
+
+def _enrich_open_tabs_with_db(con, tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for raw in tabs:
+        if not isinstance(raw, dict):
+            continue
+        url = str(raw.get("url") or "").strip()
+        if not url:
+            continue
+        tab_rec = {
+            "tab_id": raw.get("tab_id"),
+            "window_id": raw.get("window_id"),
+            "title": str(raw.get("title") or "").strip(),
+            "url": url,
+            "active": bool(raw.get("active")),
+            "group_id": int(raw.get("group_id")) if isinstance(raw.get("group_id"), (int, float)) else -1,
+            "chat_id": str(raw.get("chat_id") or "").strip(),
+            "source": str(raw.get("source") or "").strip(),
+        }
+        try:
+            canon_id, norm_url, src = canonicalize_chat_ref(url=url)
+            if src and not tab_rec["source"]:
+                tab_rec["source"] = str(src)
+            row = con.execute(
+                "SELECT id, title, source FROM chats WHERE id=? OR url=? OR url=? LIMIT 1",
+                (canon_id, norm_url, url),
+            ).fetchone()
+            if row:
+                tab_rec["chat_id"] = str(row["id"] or "")
+                if not tab_rec["title"]:
+                    tab_rec["title"] = str(row["title"] or "")
+                if not tab_rec["source"]:
+                    tab_rec["source"] = str(row["source"] or "")
+            elif canon_id and not tab_rec["chat_id"]:
+                tab_rec["chat_id"] = canon_id
+        except Exception:
+            pass
+        enriched.append(tab_rec)
+    return enriched
+
+
+@app.post("/api/open-tabs")
+def api_set_open_tabs(payload: dict = Body(...)):
+    """Record the list of open AI browser tabs reported by the Chrome extension."""
+    raw_tabs = payload.get("tabs") if isinstance(payload, dict) else None
+    if not isinstance(raw_tabs, list):
+        return JSONResponse({"ok": False, "error": "tabs list is required"}, status_code=400)
+    con = connect()
+    try:
+        tabs = _enrich_open_tabs_with_db(con, raw_tabs)
+    finally:
+        con.close()
+    now = time.time()
+    with _OPEN_TABS_LOCK:
+        _OPEN_TABS_STATE["tabs"] = tabs
+        _OPEN_TABS_STATE["updated_at"] = now
+    return {"ok": True, "count": len(tabs), "updated_at": now, "tabs": tabs}
+
+
+@app.get("/api/open-tabs")
+def api_get_open_tabs():
+    """Return the most recently reported list of open AI browser tabs."""
+    with _OPEN_TABS_LOCK:
+        tabs = list(_OPEN_TABS_STATE.get("tabs") or [])
+        updated_at = float(_OPEN_TABS_STATE.get("updated_at") or 0.0)
+    return {"ok": True, "count": len(tabs), "updated_at": updated_at, "tabs": tabs}
+
+
+def _drain_open_tab_commands(wait_s: float = 0.0) -> dict[str, Any]:
+    with _OPEN_TABS_LOCK:
+        if _OPEN_TABS_CMD_QUEUE:
+            cmds = list(_OPEN_TABS_CMD_QUEUE)
+            _OPEN_TABS_CMD_QUEUE.clear()
+            _OPEN_TABS_EVENT.clear()
+            return {"ok": True, "commands": cmds}
+    if wait_s > 0:
+        timeout = max(0.1, min(float(wait_s), 25.0))
+        _OPEN_TABS_EVENT.wait(timeout=timeout)
+        with _OPEN_TABS_LOCK:
+            cmds = list(_OPEN_TABS_CMD_QUEUE)
+            _OPEN_TABS_CMD_QUEUE.clear()
+            _OPEN_TABS_EVENT.clear()
+            return {"ok": True, "commands": cmds}
+    return {"ok": True, "commands": []}
+
+
+@app.get("/api/open-tabs/pending")
+async def api_open_tabs_pending(wait_s: float = 0.0):
+    """Long-poll endpoint for background.js to receive focus/refresh tab commands."""
+    if wait_s and wait_s > 0:
+        return await asyncio.to_thread(_drain_open_tab_commands, wait_s=wait_s)
+    return _drain_open_tab_commands(wait_s=0.0)
+
+
+@app.post("/api/open-tabs/focus")
+def api_focus_open_tab(payload: dict = Body(...)):
+    """Queue a browser tab focus command by tab_id/window_id, chat_id, or url."""
+    tab_id = payload.get("tab_id")
+    window_id = payload.get("window_id")
+    chat_id = str(payload.get("chat_id") or "").strip()
+    url = str(payload.get("url") or "").strip()
+
+    matched = None
+    with _OPEN_TABS_LOCK:
+        tabs = list(_OPEN_TABS_STATE.get("tabs") or [])
+        if tab_id is not None:
+            matched = next((t for t in tabs if str(t.get("tab_id")) == str(tab_id)), None)
+        elif chat_id:
+            matched = next((t for t in tabs if t.get("chat_id") == chat_id), None)
+        elif url:
+            matched = next((t for t in tabs if t.get("url") == url or url in str(t.get("url") or "")), None)
+
+        if matched:
+            cmd = {
+                "action": "focus",
+                "tab_id": matched.get("tab_id"),
+                "window_id": matched.get("window_id"),
+            }
+        elif tab_id is not None:
+            cmd = {"action": "focus", "tab_id": tab_id, "window_id": window_id}
+        else:
+            return JSONResponse({"ok": False, "error": "No matching open tab found"}, status_code=404)
+
+        _OPEN_TABS_CMD_QUEUE.append(cmd)
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "queued": cmd, "tab": matched}
+
+
 @app.get("/api/continue")
 def api_continue_chat(
     chat_name: str = "",
@@ -9606,7 +9739,7 @@ if __name__ == "__main__":
 
     class _QuietPollAccessFilter(logging.Filter):
         _QUIET_PAT = re.compile(
-            r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|dom-snapshot/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
+            r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|dom-snapshot/pending|open-tabs/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/(?:active-tab|open-tabs))(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
         )
         def filter(self, record: logging.LogRecord) -> bool:
             try:

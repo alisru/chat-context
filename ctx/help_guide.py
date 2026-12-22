@@ -5,6 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 HELP_TOPICS: dict[str, dict[str, Any]] = {
+    "quickstart": {
+        "title": "Quickstart & First Win",
+        "summary": "60-second setup, Chrome extension capture, MCP connection, and a 2-minute first-win checklist.",
+        "markdown": (
+            "1. Start the server (`python -m ctx.server` on `127.0.0.1:8767`) and open the Control Panel or Dashboard.\n"
+            "2. Load `extension/chrome_extension` in `chrome://extensions` (Developer mode -> Load unpacked) and refresh your AI tab.\n"
+            "3. Run `python -m ctx.setup_mcp` or connect your MCP client to `/mcp` (use `/mcp/readonly` for `ctx_ro_...` share keys).\n\n"
+            "First 2-minute check:\n"
+            "- Open the side drawer -> **Related** -> check 1-3 chats -> **Insert Pack** (or **Copy Pack**).\n"
+            "- Save a Markdown doc or HTML app to Canvas and verify live reload plus version history.\n"
+            "- Open **Console** if auto-popup or tunneling needs a check."
+        ),
+    },
     "overview": {
         "title": "Overview & Endpoints",
         "summary": "What Chat Context exposes, which scoped endpoint to use, and which tool to reach for first.",

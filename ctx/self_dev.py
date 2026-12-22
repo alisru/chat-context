@@ -1662,7 +1662,13 @@ def _waiting_room_bypassed_for_tests() -> bool:
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return bool(os.environ.get("CHAT_CONTEXT_UNITTEST") == "1")
+    if os.environ.get("CHAT_CONTEXT_UNITTEST") == "1":
+        return True
+    # Also detect pytest/unittest test runners if env wasn't explicitly set
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return True
+    argv_low = [str(a).lower() for a in (sys.argv or ())]
+    return any("unittest" in a or "pytest" in a for a in argv_low)
 
 
 def read_server_state(root_dir: Path | None = None) -> dict[str, Any]:

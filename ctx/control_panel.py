@@ -282,6 +282,9 @@ def run_pywebview_window(
     title: str = "Chat Context",
     width: int = 1220,
     height: int = 820,
+    x: int | None = None,
+    y: int | None = None,
+    maximized: bool = False,
     background_color: str = "#0b1220",
 ) -> int:
     """Launch a standalone native WebView2/pywebview window (zero browser tabs/address bar)."""
@@ -295,13 +298,37 @@ def run_pywebview_window(
     import webview
 
     ico_path = Path(__file__).resolve().parent.parent / "ui" / "icon.ico"
-    win = webview.create_window(
-        title,
-        url,
-        width=width,
-        height=height,
-        background_color=background_color,
-    )
+    role = "canvas" if "/app/" in (url or "") else "workspace"
+    create_kwargs: dict[str, Any] = {
+        "width": int(width),
+        "height": int(height),
+        "background_color": background_color,
+        "maximized": bool(maximized),
+    }
+    if x is not None and y is not None:
+        create_kwargs["x"] = int(x)
+        create_kwargs["y"] = int(y)
+    try:
+        win = webview.create_window(title, url, **create_kwargs)
+    except TypeError:
+        create_kwargs.pop("maximized", None)
+        win = webview.create_window(title, url, **create_kwargs)
+
+    def _capture_pywebview_bounds() -> None:
+        try:
+            save_window_bounds(
+                role,
+                {
+                    "x": int(getattr(win, "x", 0) or 0),
+                    "y": int(getattr(win, "y", 0) or 0),
+                    "width": int(getattr(win, "width", width) or width),
+                    "height": int(getattr(win, "height", height) or height),
+                    "maximized": False,
+                },
+                ROOT_DIR,
+            )
+        except Exception:
+            pass
 
     def _on_shown() -> None:
         native_hwnd = None
@@ -314,6 +341,7 @@ def run_pywebview_window(
 
     try:
         win.events.shown += _on_shown
+        win.events.closing += _capture_pywebview_bounds
     except Exception:
         pass
 
@@ -507,6 +535,217 @@ def set_ui_window_mode(root_dir: Path | None, mode: str) -> str:
     return norm
 
 
+_WINDOW_BOUNDS_LOCK = threading.Lock()
+_LAST_SAVED_BOUNDS: dict[str, dict[str, Any]] = {}
+
+
+def _window_bounds_path(root_dir: Path | None = None) -> Path:
+    return (root_dir or ROOT_DIR) / "data" / "window_bounds.json"
+
+
+def _get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return (vx, vy, vw, vh) for the combined desktop virtual screen."""
+    if platform.system().lower() == "windows":
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            vx = int(u.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(u.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(u.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(u.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return vx, vy, vw, vh
+        except Exception:
+            pass
+    return 0, 0, 1920, 1080
+
+
+def _normalize_window_bounds(bounds: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        w = max(360, int(bounds.get("width") or 0))
+        h = max(260, int(bounds.get("height") or 0))
+        x = int(bounds.get("x"))
+        y = int(bounds.get("y"))
+        maximized = bool(bounds.get("maximized", False))
+    except (TypeError, ValueError):
+        return None
+    vx, vy, vw, vh = _get_virtual_screen_bounds()
+    w = min(w, max(640, vw))
+    h = min(h, max(480, vh))
+    # Keep at least 120px horizontally and 60px vertically visible on the virtual screen
+    max_x = vx + vw - 120
+    max_y = vy + vh - 60
+    min_x = vx - w + 120
+    min_y = vy
+    x = max(min_x, min(x, max_x))
+    y = max(min_y, min(y, max_y))
+    return {"x": x, "y": y, "width": w, "height": h, "maximized": maximized}
+
+
+def load_window_bounds(role: str, root_dir: Path | None = None) -> dict[str, Any] | None:
+    p = _window_bounds_path(root_dir)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        raw = data.get(role)
+        if not isinstance(raw, dict):
+            return None
+        return _normalize_window_bounds(raw)
+    except Exception:
+        return None
+
+
+def save_window_bounds(role: str, bounds: dict[str, Any], root_dir: Path | None = None) -> None:
+    norm = _normalize_window_bounds(bounds)
+    if not norm:
+        return
+    with _WINDOW_BOUNDS_LOCK:
+        if _LAST_SAVED_BOUNDS.get(role) == norm:
+            return
+        p = _window_bounds_path(root_dir)
+        data: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        if data.get(role) == norm:
+            _LAST_SAVED_BOUNDS[role] = dict(norm)
+            return
+        data[role] = norm
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, p)
+            _LAST_SAVED_BOUNDS[role] = dict(norm)
+        except Exception:
+            pass
+
+
+def _list_chat_context_hwnds_win32() -> set[int]:
+    if platform.system().lower() != "windows":
+        return set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        found: set[int] = set()
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if not u.IsWindowVisible(hwnd):
+                return True
+            n = u.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            wt = buf.value.strip().lower()
+            if wt == "chat context" or wt.endswith("chat context harness"):
+                cbuf = ctypes.create_unicode_buffer(64)
+                u.GetClassNameW(hwnd, cbuf, 64)
+                if "chrome_widgetwin" in cbuf.value.lower():
+                    found.add(int(hwnd))
+            return True
+
+        u.EnumWindows(EnumWindowsProc(_cb), 0)
+        return found
+    except Exception:
+        return set()
+
+
+def _snapshot_open_window_bounds_win32(root_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read live rects of open Main Workspace & topmost Canvas Harness windows and persist changes."""
+    captured: dict[str, dict[str, Any]] = {}
+    if platform.system().lower() != "windows":
+        return captured
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        class WINDOWPLACEMENT(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.UINT),
+                ("flags", wintypes.UINT),
+                ("showCmd", wintypes.UINT),
+                ("ptMinPosition", POINT),
+                ("ptMaxPosition", POINT),
+                ("rcNormalPosition", RECT),
+            ]
+
+        u = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+                return True
+            n = u.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            wt = buf.value.strip().lower()
+            role = ""
+            if wt == "chat context":
+                role = "workspace"
+            elif wt.endswith("chat context harness"):
+                role = "canvas"
+            if not role or role in captured:
+                return True
+            cbuf = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd, cbuf, 64)
+            if "chrome_widgetwin" not in cbuf.value.lower():
+                return True
+            maximized = bool(u.IsZoomed(hwnd))
+            rect = RECT()
+            if maximized:
+                wp = WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+                if u.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+                    rect = wp.rcNormalPosition
+                else:
+                    u.GetWindowRect(hwnd, ctypes.byref(rect))
+            else:
+                if not u.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+            if w < 300 or h < 200:
+                return True
+            b = {
+                "x": int(rect.left),
+                "y": int(rect.top),
+                "width": w,
+                "height": h,
+                "maximized": maximized,
+            }
+            captured[role] = b
+            save_window_bounds(role, b, root_dir)
+            return True
+
+        u.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+    return captured
+
+
 def open_app_popup(
     url: str,
     width: int = 1220,
@@ -534,6 +773,18 @@ def open_app_popup(
         webbrowser.open(url)
         return None
 
+    role = "canvas" if "/app/" in (url or "") else "workspace"
+    saved_bounds = load_window_bounds(role, ROOT_DIR)
+    pos_x: int | None = None
+    pos_y: int | None = None
+    maximized = False
+    if saved_bounds:
+        width = int(saved_bounds["width"])
+        height = int(saved_bounds["height"])
+        pos_x = int(saved_bounds["x"])
+        pos_y = int(saved_bounds["y"])
+        maximized = bool(saved_bounds.get("maximized", False))
+
     kwargs: dict[str, Any] = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -556,11 +807,18 @@ def open_app_popup(
             "--height",
             str(int(height)),
         ]
+        if pos_x is not None and pos_y is not None:
+            cmd.extend(["--x", str(pos_x), "--y", str(pos_y)])
+        if maximized:
+            cmd.append("--maximized")
         return subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
 
     browser = find_chromium_binary()
     if browser:
+        pre_hwnds = _list_chat_context_hwnds_win32() if platform.system().lower() == "windows" else set()
         cmd = [browser, f"--app={url}", f"--window-size={width},{height}", "--new-window"]
+        if pos_x is not None and pos_y is not None:
+            cmd.append(f"--window-position={pos_x},{pos_y}")
         if eff_mode == "app_isolated":
             import tempfile
             eff_profile = profile_dir or (Path(tempfile.gettempdir()) / "chat_context_app_window_profile")
@@ -572,8 +830,15 @@ def open_app_popup(
             ])
         proc = subprocess.Popen(cmd, cwd=str(ROOT_DIR), **kwargs)
         ico_path = ROOT_DIR / "ui" / "icon.ico"
-        if platform.system().lower() == "windows" and ico_path.is_file():
-            _apply_window_icon_win32_async(title, ico_path, pid=proc.pid)
+        if platform.system().lower() == "windows" and (ico_path.is_file() or saved_bounds):
+            _apply_window_icon_win32_async(
+                title,
+                ico_path,
+                pid=proc.pid,
+                bounds=saved_bounds,
+                ignore_hwnds=pre_hwnds,
+                role=role,
+            )
         return proc
     else:
         webbrowser.open(url)
@@ -663,8 +928,16 @@ def _set_window_aumid_and_icon_win32(hwnd: int, ico_path: Path, *, aumid: str = 
         return False
 
 
-def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int = 0) -> None:
-    """Apply crisp multi-size ui/icon.ico + unique AppUserModelID to a Chromium --app= window."""
+def _apply_window_icon_win32_async(
+    title_match: str,
+    ico_path: Path,
+    *,
+    pid: int = 0,
+    bounds: dict[str, Any] | None = None,
+    ignore_hwnds: set[int] | None = None,
+    role: str = "workspace",
+) -> None:
+    """Apply crisp multi-size ui/icon.ico + unique AppUserModelID (and optional saved bounds once) to a Chromium --app= window."""
     def _worker() -> None:
         try:
             import ctypes
@@ -691,22 +964,33 @@ def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int
             ]
             user32.LoadImageW.restype = wintypes.HANDLE
 
-            ico_str = str(ico_path.resolve())
-            sm_w = user32.GetSystemMetrics(SM_CXSMICON) or 16
-            sm_h = user32.GetSystemMetrics(SM_CYSMICON) or 16
-            h_small = user32.LoadImageW(None, ico_str, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE)
-            # Load the 256px frame for ICON_BIG so Windows taskbar always downscales crisply
-            h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
-            if not h_big:
-                lg_w = user32.GetSystemMetrics(SM_CXICON) or 32
-                lg_h = user32.GetSystemMetrics(SM_CYICON) or 32
-                h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, lg_w, lg_h, LR_LOADFROMFILE)
-            if not h_small and not h_big:
-                return
+            ico_str = str(ico_path.resolve()) if ico_path and ico_path.is_file() else ""
+            h_small = None
+            h_big = None
+            if ico_str:
+                sm_w = user32.GetSystemMetrics(SM_CXSMICON) or 16
+                sm_h = user32.GetSystemMetrics(SM_CYSMICON) or 16
+                h_small = user32.LoadImageW(None, ico_str, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE)
+                # Load the 256px frame for ICON_BIG so Windows taskbar always downscales crisply
+                h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
+                if not h_big:
+                    lg_w = user32.GetSystemMetrics(SM_CXICON) or 32
+                    lg_h = user32.GetSystemMetrics(SM_CYICON) or 32
+                    h_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, lg_w, lg_h, LR_LOADFROMFILE)
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
 
             EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             needle = (title_match or "Chat Context").strip().lower()
             aumid_done: set[int] = set()
+            ignored = set(ignore_hwnds or ())
+            bounds_applied = False
 
             # Re-apply across several seconds because Chromium overwrites WM_SETICON
             # once the page favicon finishes loading.
@@ -714,6 +998,7 @@ def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int
                 time.sleep(delay)
 
                 def _cb(hwnd: int, _lparam: int) -> bool:
+                    nonlocal bounds_applied
                     if not user32.IsWindowVisible(hwnd):
                         return True
                     length = user32.GetWindowTextLengthW(hwnd)
@@ -732,13 +1017,33 @@ def _apply_window_icon_win32_async(title_match: str, ico_path: Path, *, pid: int
                         cbuf = ctypes.create_unicode_buffer(64)
                         user32.GetClassNameW(hwnd, cbuf, 64)
                         if "chrome_widgetwin" in cbuf.value.lower():
-                            if int(hwnd) not in aumid_done:
+                            if ico_str and int(hwnd) not in aumid_done:
                                 _set_window_aumid_and_icon_win32(int(hwnd), ico_path, aumid="ChatContext.App")
                                 aumid_done.add(int(hwnd))
                             if h_small:
                                 user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
                             if h_big:
                                 user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+                            if bounds and not bounds_applied and int(hwnd) not in ignored:
+                                try:
+                                    tx = int(bounds["x"])
+                                    ty = int(bounds["y"])
+                                    tw = int(bounds["width"])
+                                    th = int(bounds["height"])
+                                    if role == "canvas":
+                                        for oh in ignored:
+                                            rc = _RECT()
+                                            if user32.GetWindowRect(oh, ctypes.byref(rc)):
+                                                if abs(int(rc.left) - tx) < 12 and abs(int(rc.top) - ty) < 12:
+                                                    tx += 28
+                                                    ty += 28
+                                                    break
+                                    user32.MoveWindow(hwnd, tx, ty, tw, th, True)
+                                    if bounds.get("maximized"):
+                                        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+                                    bounds_applied = True
+                                except Exception:
+                                    pass
                     return True
 
                 user32.EnumWindows(EnumWindowsProc(_cb), 0)
@@ -1022,7 +1327,7 @@ class ProcessController:
             return
         try:
             quiet_re = re.compile(
-                r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/active-tab)(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
+                r'"(?:GET /api/(?:status|control-panel/status|organize/stamp|canvas-patches/pending|open-tabs/pending|scribe/settings|storage/settings|app/[^/]+/meta)|POST /api/(?:active-tab|open-tabs))(?:\?[^ ]*)? HTTP/[\d.]+" 200\b'
             )
             for line in proc.stdout:
                 cleaned = line.rstrip("\r\n")
@@ -1130,9 +1435,56 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 root.after(120, _bind_tk_aumid)
     except Exception:
         pass
-    root.geometry("980x680")
+    _saved_console = load_window_bounds("console", ctrl.root_dir)
+    if _saved_console:
+        root.geometry(f"{_saved_console['width']}x{_saved_console['height']}+{_saved_console['x']}+{_saved_console['y']}")
+        if _saved_console.get("maximized"):
+            try:
+                root.state("zoomed")
+            except Exception:
+                pass
+    else:
+        root.geometry("980x680")
     root.minsize(820, 560)
     root.configure(bg=BG)
+
+    _console_cfg_timer: dict[str, Any] = {"id": None}
+
+    def _save_console_bounds() -> None:
+        try:
+            st = str(root.state())
+            if st == "iconic" or not root.winfo_viewable():
+                return
+            maximized = st == "zoomed"
+            if maximized:
+                prev = load_window_bounds("console", ctrl.root_dir) or {"x": 80, "y": 60, "width": 980, "height": 680}
+                save_window_bounds("console", {**prev, "maximized": True}, ctrl.root_dir)
+                return
+            save_window_bounds(
+                "console",
+                {
+                    "x": int(root.winfo_x()),
+                    "y": int(root.winfo_y()),
+                    "width": int(root.winfo_width()),
+                    "height": int(root.winfo_height()),
+                    "maximized": False,
+                },
+                ctrl.root_dir,
+            )
+        except Exception:
+            pass
+
+    def _on_console_configure(evt) -> None:
+        if evt.widget is not root:
+            return
+        if _console_cfg_timer["id"] is not None:
+            try:
+                root.after_cancel(_console_cfg_timer["id"])
+            except Exception:
+                pass
+        _console_cfg_timer["id"] = root.after(450, _save_console_bounds)
+
+    root.bind("<Configure>", _on_console_configure)
 
     state_cache: dict[str, Any] = {
         "canvases": [],
@@ -1825,6 +2177,11 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 if [c.get("id") for c in recent] != [c.get("id") for c in state_cache.get("canvases", [])]:
                     state_cache["canvases"] = recent
 
+                try:
+                    _snapshot_open_window_bounds_win32(ctrl.root_dir)
+                except Exception:
+                    pass
+
                 evt = st_json.get("active_event")
                 if _check_canvas_activity_event(evt, state_cache):
                     cid = evt.get("canvas_id", "")
@@ -2209,6 +2566,7 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         return False
 
     def on_close() -> None:
+        _save_console_bounds()
         # When "Quit to background" is checked and Main Workspace is still open,
         # hide Console cleanly instead of killing the server; click Console in the
         # Main Workspace anytime to restore it. When unchecked, shut everything down.
@@ -2288,11 +2646,14 @@ def main() -> int:
     parser.add_argument("--title", default="Chat Context", help="Window title for --workspace mode")
     parser.add_argument("--width", type=int, default=1220, help="Window width for --workspace mode")
     parser.add_argument("--height", type=int, default=820, help="Window height for --workspace mode")
+    parser.add_argument("--x", type=int, default=None, help="Window X position for --workspace mode")
+    parser.add_argument("--y", type=int, default=None, help="Window Y position for --workspace mode")
+    parser.add_argument("--maximized", action="store_true", help="Open --workspace window maximized")
     args = parser.parse_args()
 
     if args.workspace and args.url:
         if has_pywebview():
-            return run_pywebview_window(args.url, title=args.title, width=args.width, height=args.height)
+            return run_pywebview_window(args.url, title=args.title, width=args.width, height=args.height, x=args.x, y=args.y, maximized=args.maximized)
         open_app_popup(args.url, width=args.width, height=args.height, title=args.title, prefer_pywebview=False)
         return 0
     if args.canvas:

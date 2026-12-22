@@ -336,6 +336,29 @@ TOOLS = [
         },
     },
     {
+        "name": "list_open_tabs",
+        "description": "List AI chat tabs currently open in the browser (reported by the Chrome extension via /api/open-tabs), enriched with canonical chat_id and source.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "focus_tab",
+        "description": "Switch the browser to an open AI chat tab via /api/open-tabs/focus, matching by tab_id, chat_id, or url.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {"type": "integer", "description": "Chrome tab_id from list_open_tabs"},
+                "window_id": {"type": "integer", "description": "Optional Chrome window_id"},
+                "chat_id": {"type": "string", "description": "Canonical chat_id to match against open tabs"},
+                "url": {"type": "string", "description": "Exact or partial URL to match against open tabs"},
+            },
+        },
+    },
+    {
         "name": "get_recent_turns",
         "description": "Fetch the last N turns of a specific chat OR across the most recent chats for instant working-memory catchup.",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
@@ -1317,6 +1340,8 @@ _COMPACT_CORE_NAMES = {
     "get_chat", "get_chats_bulk", "export_prompts_doc",
     "get_recent_turns",
     "list_recent",
+    "list_open_tabs",
+    "focus_tab",
     "get_digest",
     "get_canvas",
     "save_memory_note",
@@ -1371,6 +1396,29 @@ CORE_TOOLS = [
                 "source": {"type": "string", "description": "Optional source filter (gemini, claude, chatgpt, antigravity, notebooklm)"},
                 "since": {"type": "string", "description": "Optional ISO date lower bound"},
                 "until": {"type": "string", "description": "Optional ISO date upper bound"},
+            },
+        },
+    },
+    {
+        "name": "list_open_tabs",
+        "description": "List AI chat tabs currently open in the browser (reported by the Chrome extension via /api/open-tabs), enriched with canonical chat_id and source.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "focus_tab",
+        "description": "Switch the browser to an open AI chat tab via /api/open-tabs/focus, matching by tab_id, chat_id, or url.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {"type": "integer", "description": "Chrome tab_id from list_open_tabs"},
+                "window_id": {"type": "integer", "description": "Optional Chrome window_id"},
+                "chat_id": {"type": "string", "description": "Canonical chat_id to match against open tabs"},
+                "url": {"type": "string", "description": "Exact or partial URL to match against open tabs"},
             },
         },
     },
@@ -1493,7 +1541,11 @@ CORE_TOOLS = [
                 "node_title": {"type": "string", "default": ""},
                 "new_content": {"type": "string", "default": ""},
                 "patch_mode": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"], "default": "replace"},
+                "patches": {"type": "array", "items": {"type": "object"}, "description": "Optional sequential batch of patch objects for mode='patch_node' (each with node_id/node_title/start_line, new_content, mode/patch_mode, optional expected_hash)"},
                 "expected_hash": {"type": "string", "default": ""},
+                "max_level": {"type": "integer", "default": 0, "description": "Optional max heading level (1-6) filter for mode='outline'"},
+                "pending_only": {"type": "boolean", "default": False, "description": "Return only nodes containing [Pending] or [ ] for mode='outline'"},
+                "compact": {"type": "boolean", "default": False, "description": "Omit verbose metadata fields in mode='outline'"},
                 "push_live": {"type": "boolean", "default": True},
                 "filename": {"type": "string"},
                 "zip_b64": {"type": "string"},
@@ -1972,22 +2024,29 @@ def _call_tool_raw(name: str, args: dict):
         from .self_dev import request_server_restart
         return request_server_restart(reason=str(args.get("reason") or ""))
 
-    # Waiting-room gate for MCP calls: pass if running, short bounded wait if restarting, fail fast if stopped.
-    if name not in ("read_console_logs", "read_edit_ledger", "list_staged_edits", "apply_staged_edit", "drop_staged_edit"):
-        try:
-            from .self_dev import wait_for_server_ready
-            wr = wait_for_server_ready(max_wait_s=6.0, poll_interval_s=0.5)
-            if not wr.get("ok"):
-                return {
-                    "ok": False,
-                    "state": wr.get("state", "stopped"),
-                    "wait": bool(wr.get("wait", False)),
-                    "retry": bool(wr.get("retry", False)),
-                    "retry_after_s": int(wr.get("retry_after_s", 0)),
-                    "error": wr.get("error") or "Server unavailable",
-                }
-        except Exception:
-            pass
+    if name == "list_open_tabs":
+        from .server import api_get_open_tabs
+        return api_get_open_tabs()
+
+    if name == "focus_tab":
+        from .server import api_focus_open_tab
+        payload = {}
+        if args.get("tab_id") is not None:
+            payload["tab_id"] = args.get("tab_id")
+        if args.get("window_id") is not None:
+            payload["window_id"] = args.get("window_id")
+        if args.get("chat_id"):
+            payload["chat_id"] = str(args.get("chat_id")).strip()
+        if args.get("url"):
+            payload["url"] = str(args.get("url")).strip()
+        res = api_focus_open_tab(payload)
+        if hasattr(res, "body") and hasattr(res, "status_code"):
+            try:
+                body = json.loads(res.body.decode("utf-8"))
+            except Exception:
+                body = {"ok": False, "error": f"HTTP {res.status_code}"}
+            return body
+        return res
 
     con = connect()
     try:
@@ -2779,9 +2838,16 @@ def _call_tool_raw(name: str, args: dict):
             key = (args.get("canvas_id") or args.get("title") or "").strip()
             if not key:
                 return {"error": "canvas_id is required"}
-            res = get_canvas_outline(con, canvas_id=key, workspace=args.get("workspace") or None)
+            o_kw = {
+                "workspace": args.get("workspace") or None,
+                "max_level": int(args.get("max_level") or 0),
+                "query": str(args.get("query") or ""),
+                "pending_only": bool(args.get("pending_only", False)),
+                "compact": bool(args.get("compact", False)),
+            }
+            res = get_canvas_outline(con, canvas_id=key, **o_kw)
             if res.get("error"):
-                res = get_canvas_outline(con, title=key, workspace=args.get("workspace") or None)
+                res = get_canvas_outline(con, title=key, **o_kw)
             return res
 
         if name == "get_canvas_node":
@@ -2818,33 +2884,22 @@ def _call_tool_raw(name: str, args: dict):
             pmode = args.get("patch_mode") or args.get("mode") or "replace"
             if pmode == "patch_node":
                 pmode = "replace"
-            res = patch_canvas_node(
-                con,
-                canvas_id=key,
-                node_id=args.get("node_id") or "",
-                node_title=args.get("node_title") or "",
-                new_content=args.get("new_content") or "",
-                mode=pmode,
-                expected_hash=args.get("expected_hash") or "",
-                start_line=int(args.get("start_line") or 0),
-                end_line=int(args.get("end_line") or 0),
-                push_live=bool(args.get("push_live", True)),
-                workspace=args.get("workspace") or None,
-            )
+            p_batch = args.get("patches") if isinstance(args.get("patches"), list) else None
+            p_kw = {
+                "node_id": args.get("node_id") or "",
+                "node_title": args.get("node_title") or "",
+                "new_content": args.get("new_content") or "",
+                "mode": pmode,
+                "expected_hash": args.get("expected_hash") or "",
+                "start_line": int(args.get("start_line") or 0),
+                "end_line": int(args.get("end_line") or 0),
+                "push_live": bool(args.get("push_live", True)),
+                "workspace": args.get("workspace") or None,
+                "patches": p_batch,
+            }
+            res = patch_canvas_node(con, canvas_id=key, **p_kw)
             if res.get("error") and "Canvas not found" in str(res.get("error")):
-                res = patch_canvas_node(
-                    con,
-                    title=key,
-                    node_id=args.get("node_id") or "",
-                    node_title=args.get("node_title") or "",
-                    new_content=args.get("new_content") or "",
-                    mode=pmode,
-                    expected_hash=args.get("expected_hash") or "",
-                    start_line=int(args.get("start_line") or 0),
-                    end_line=int(args.get("end_line") or 0),
-                    push_live=bool(args.get("push_live", True)),
-                    workspace=args.get("workspace") or None,
-                )
+                res = patch_canvas_node(con, title=key, **p_kw)
             if res.get("ok") and res.get("canvas_id"):
                 from .app_harness import (
                     _compute_changed_lines,
@@ -2855,7 +2910,10 @@ def _call_tool_raw(name: str, args: dict):
                     record_canvas_version,
                     set_canvas_spotlight,
                 )
-                patch_note = str(args.get("node_title") or "").strip()[:80] or "edited"
+                if res.get("patches_applied"):
+                    patch_note = f"{res['patches_applied']} patches"
+                else:
+                    patch_note = str(args.get("node_title") or "").strip()[:80] or "edited"
                 row_c = con.execute("SELECT title, content FROM canvases WHERE id = ?", (res["canvas_id"],)).fetchone()
                 if row_c is not None:
                     new_body = str(row_c[1] or "")
@@ -5090,6 +5148,8 @@ MCP_TIERS = ("chats", "canvases", "files", "git")
 _TIER_CHAT_TOOLS = frozenset({
     "help",
     "list_recent",
+    "list_open_tabs",
+    "focus_tab",
     "get_chat",
     "get_chat_by_url",
     "get_chats_bulk",
