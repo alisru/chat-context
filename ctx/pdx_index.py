@@ -644,21 +644,34 @@ class IncrementalPDXIndex:
         # Track strided background sample rows (256-vector uniform stride over active corpus)
         bg_scores = empty_bg
         if return_bg_sample:
-            if target_ws_id is not None:
-                valid_all = np.flatnonzero(self._active_mask[:n] & (self._ws_idx[:n] == target_ws_id))
-            else:
-                valid_all = np.flatnonzero(self._active_mask[:n])
-            if valid_all.size > 0:
-                if valid_all.size <= 256:
-                    bg_rows = valid_all
+            if target_ws_id is None and self.n_deleted == 0:
+                if n > 0:
+                    if n <= 256:
+                        bg_rows = np.arange(n, dtype=np.int64)
+                    else:
+                        stride = max(1, n // 256)
+                        bg_rows = np.arange(0, n, stride, dtype=np.int64)[:256]
                 else:
-                    stride = max(1, valid_all.size // 256)
-                    bg_rows = valid_all[::stride][:256]
+                    return empty_i64, [], empty_f32, empty_bg
                 bg_h = _eval_lut_block(head_lut, self._head_codes[bg_rows])
                 bg_t = _eval_lut_block(tail_lut, self._tail_codes[bg_rows]) * self._tail_scales[bg_rows].astype(np.float32)
                 bg_scores = (bg_h + bg_t).astype(np.float64)
             else:
-                return empty_i64, [], empty_f32, empty_bg
+                if target_ws_id is not None:
+                    valid_all = np.flatnonzero(self._active_mask[:n] & (self._ws_idx[:n] == target_ws_id))
+                else:
+                    valid_all = np.flatnonzero(self._active_mask[:n])
+                if valid_all.size > 0:
+                    if valid_all.size <= 256:
+                        bg_rows = valid_all
+                    else:
+                        stride = max(1, valid_all.size // 256)
+                        bg_rows = valid_all[::stride][:256]
+                    bg_h = _eval_lut_block(head_lut, self._head_codes[bg_rows])
+                    bg_t = _eval_lut_block(tail_lut, self._tail_codes[bg_rows]) * self._tail_scales[bg_rows].astype(np.float32)
+                    bg_scores = (bg_h + bg_t).astype(np.float64)
+                else:
+                    return empty_i64, [], empty_f32, empty_bg
 
         # Stage-1 + Stage-2 in 8,192-row cache blocks
         block = self.block_size
@@ -727,7 +740,6 @@ class IncrementalPDXIndex:
             rr_cids = self._chunk_ids[rr_rows]
             blob_map = self._fetch_rerank_blobs(rr_cids.tolist(), con=con, rerank_loader=rerank_loader)
             if blob_map:
-                exact_scores = cand_scores[:rr_n].copy()
                 dec_vecs: List[np.ndarray] = []
                 dec_pos: List[int] = []
                 for pos_i, cid_val in enumerate(rr_cids.tolist()):
@@ -739,14 +751,22 @@ class IncrementalPDXIndex:
                         dec_vecs.append(v)
                         dec_pos.append(pos_i)
                 if dec_vecs:
+                    dec_pos_arr = np.asarray(dec_pos, dtype=np.int32)
                     mat = np.vstack(dec_vecs).astype(np.float32, copy=False)
                     mat_c = mat - self.abtt_mean
                     mat_u = _l2_normalize_rows(mat_c)
                     dots = mat_u @ q_abtt
-                    exact_scores[np.asarray(dec_pos, dtype=np.int32)] = dots
-                rr_order = np.argsort(-exact_scores)
-                cand_rows = rr_rows[rr_order]
-                cand_scores = exact_scores[rr_order]
+                    exact_order = np.argsort(-dots)
+                    verified_rows = rr_rows[dec_pos_arr[exact_order]]
+                    verified_scores = dots[exact_order]
+                    dec_set = set(dec_pos)
+                    fallback_pos = np.asarray([i for i in range(rr_n) if i not in dec_set], dtype=np.int32)
+                    if fallback_pos.size > 0:
+                        cand_rows = np.concatenate([verified_rows, rr_rows[fallback_pos]])
+                        cand_scores = np.concatenate([verified_scores, cand_scores[:rr_n][fallback_pos]])
+                    else:
+                        cand_rows = verified_rows
+                        cand_scores = verified_scores
 
         final_k = min(int(top_k), cand_rows.size)
         final_rows = cand_rows[:final_k]
@@ -1181,7 +1201,16 @@ class CoarseChunkTree49:
         cand_scores_parts: List[np.ndarray] = []
 
         for c in probed:
-            dots = (self._cell_mat_i8[c].astype(np.float32) @ q_u) * self._cell_scales[c]
+            mat_c = self._cell_mat_i8[c]
+            sc_c = self._cell_scales[c]
+            m_c = mat_c.shape[0]
+            if m_c <= 4096:
+                dots = (mat_c.astype(np.float32) @ q_u) * sc_c
+            else:
+                dots = np.empty(m_c, dtype=np.float32)
+                for s_blk in range(0, m_c, 4096):
+                    e_blk = min(m_c, s_blk + 4096)
+                    dots[s_blk:e_blk] = (mat_c[s_blk:e_blk].astype(np.float32) @ q_u) * sc_c[s_blk:e_blk]
             cand_cids_parts.append(self._cell_cids[c])
             cand_chats_parts.append(self._cell_chat_idx[c])
             cand_scores_parts.append(dots)
@@ -1227,18 +1256,40 @@ class CoarseChunkTree49:
         chats_all = np.concatenate(self._cell_chat_idx) if self._n > 0 else np.zeros(0, dtype=np.int32)
         meta_json = json.dumps({"dim": self.dim, "chat_id_table": self._chat_id_table}).encode("utf-8")
 
-        np.savez(
-            target,
-            meta=np.frombuffer(meta_json, dtype=np.uint8),
-            l1_centroids=self.l1_centroids if self.l1_centroids is not None else np.zeros((self.L1_K, self.dim), dtype=np.float32),
-            l2_centroids=self.l2_centroids if self.l2_centroids is not None else np.zeros((self.L1_K, self.L2_K, self.dim), dtype=np.float32),
-            abtt_mean=self.abtt_mean if self.abtt_mean is not None else np.zeros(0, dtype=np.float32),
-            cell_offsets=offsets,
-            mat_i8=mat_all,
-            scales=sc_all,
-            chunk_ids=cids_all,
-            chat_idx=chats_all,
-        )
+        tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                np.savez(
+                    f,
+                    meta=np.frombuffer(meta_json, dtype=np.uint8),
+                    l1_centroids=self.l1_centroids if self.l1_centroids is not None else np.zeros((self.L1_K, self.dim), dtype=np.float32),
+                    l2_centroids=self.l2_centroids if self.l2_centroids is not None else np.zeros((self.L1_K, self.L2_K, self.dim), dtype=np.float32),
+                    abtt_mean=self.abtt_mean if self.abtt_mean is not None else np.zeros(0, dtype=np.float32),
+                    cell_offsets=offsets,
+                    mat_i8=mat_all,
+                    scales=sc_all,
+                    chunk_ids=cids_all,
+                    chat_idx=chats_all,
+                )
+                f.flush()
+            last_err: Optional[Exception] = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.05 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
         return target
 
     @classmethod

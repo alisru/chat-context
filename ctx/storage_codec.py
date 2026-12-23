@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import struct
+import threading
 import zlib
 from typing import Iterable
 
@@ -142,19 +143,22 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
     ]
     first_len = lengths[0]
 
-    # Fast path 1: all 388-byte symmetric int8 (zero-loop C-level buffer concat)
+    # Fast path 1: all 388-byte symmetric int8 (fill preallocated buffer to avoid b"".join copy)
     if first_len == EMB_BYTES_I8_SYM and all(ln == EMB_BYTES_I8_SYM for ln in lengths):
-        raw = b"".join(b if isinstance(b, bytes) else bytes(b) for b in blobs)  # type: ignore[arg-type]
-        arr = np.frombuffer(raw, dtype=np.uint8).reshape(n, EMB_BYTES_I8_SYM)
-        scales = arr[:, :4].view("<f4")
-        scales = np.where(np.isfinite(scales), scales, np.float32(0.0))
-        q = arr[:, 4:].view(np.int8).astype(np.float32)
-        return q * scales, np.ones(n, dtype=bool)
+        buf = np.empty((n, EMB_BYTES_I8_SYM), dtype=np.uint8)
+        for i, b in enumerate(blobs):
+            buf[i] = np.frombuffer(b, dtype=np.uint8, count=EMB_BYTES_I8_SYM)  # type: ignore[arg-type]
+        scales = buf[:, :4].view("<f4")
+        valid_mask = np.isfinite(scales[:, 0]) & (scales[:, 0] > 0)
+        safe_scales = np.where(np.isfinite(scales) & (scales > 0), scales, np.float32(0.0))
+        q = buf[:, 4:].view(np.int8).astype(np.float32)
+        return q * safe_scales, valid_mask
 
-    # Fast path 2: all 1536-byte float32 (zero-loop C-level buffer concat)
+    # Fast path 2: all 1536-byte float32 (fill preallocated buffer to avoid b"".join copy)
     if first_len == EMB_BYTES_F32 and all(ln == EMB_BYTES_F32 for ln in lengths):
-        raw = b"".join(b if isinstance(b, bytes) else bytes(b) for b in blobs)  # type: ignore[arg-type]
-        mat = np.frombuffer(raw, dtype="<f4").reshape(n, EMB_DIM).copy()
+        mat = np.empty((n, EMB_DIM), dtype=np.float32)
+        for i, b in enumerate(blobs):
+            mat[i] = np.frombuffer(b, dtype="<f4", count=EMB_DIM)  # type: ignore[arg-type]
         return mat, np.ones(n, dtype=bool)
 
     # Mixed / general path: group by length for vectorized decoding per format
@@ -172,20 +176,30 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
             buf[pos] = np.frombuffer(blobs[idx], dtype=np.uint8, count=ln)  # type: ignore[arg-type]
         if ln == EMB_BYTES_I8_SYM:
             scales = buf[:, :4].view("<f4")
-            scales = np.where(np.isfinite(scales), scales, np.float32(0.0))
-            decoded = buf[:, 4:].view(np.int8).astype(np.float32) * scales
+            ok = np.isfinite(scales[:, 0]) & (scales[:, 0] > 0)
+            safe_scales = np.where(np.isfinite(scales) & (scales > 0), scales, np.float32(0.0))
+            decoded = buf[:, 4:].view(np.int8).astype(np.float32) * safe_scales
+            mat[idxs] = decoded
+            valid[idxs] = ok
         elif ln == EMB_BYTES_F32:
             decoded = buf.view("<f4").reshape(k, EMB_DIM).astype(np.float32, copy=False)
+            mat[idxs] = decoded
+            valid[idxs] = True
         elif ln == EMB_BYTES_I8_F16:
             scales = buf[:, :2].view("<f2").astype(np.float32)
-            scales = np.where(np.isfinite(scales), scales, np.float32(0.0))
-            decoded = buf[:, 2:].view(np.int8).astype(np.float32) * scales
+            ok = np.isfinite(scales[:, 0]) & (scales[:, 0] > 0)
+            safe_scales = np.where(np.isfinite(scales) & (scales > 0), scales, np.float32(0.0))
+            decoded = buf[:, 2:].view(np.int8).astype(np.float32) * safe_scales
+            mat[idxs] = decoded
+            valid[idxs] = ok
         elif ln == EMB_BYTES_F16:
             decoded = buf.view("<f2").reshape(k, EMB_DIM).astype(np.float32)
+            mat[idxs] = decoded
+            valid[idxs] = True
         else:  # EMB_BYTES_I8_LEGACY (384)
             decoded = buf.view(np.int8).reshape(k, EMB_DIM).astype(np.float32) / np.float32(127.0)
-        mat[idxs] = decoded
-        valid[idxs] = True
+            mat[idxs] = decoded
+            valid[idxs] = True
 
     return mat, valid
 
@@ -407,6 +421,7 @@ def _reconstruct_from_messages(
 
 
 _CHUNKS_SPANS_CACHE: dict[tuple[str, int], bool] = {}
+_CHUNKS_SPANS_CACHE_LOCK = threading.Lock()
 
 
 def _chunks_has_spans(con) -> bool:
@@ -423,14 +438,16 @@ def _chunks_has_spans(con) -> bool:
     except Exception:
         schema_ver = -1
     cache_key = (db_file, schema_ver)
-    cached = _CHUNKS_SPANS_CACHE.get(cache_key)
+    with _CHUNKS_SPANS_CACHE_LOCK:
+        cached = _CHUNKS_SPANS_CACHE.get(cache_key)
     if cached is not None:
         return cached
     cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)")}
     has_spans = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
-    if len(_CHUNKS_SPANS_CACHE) >= 256:
-        _CHUNKS_SPANS_CACHE.clear()
-    _CHUNKS_SPANS_CACHE[cache_key] = has_spans
+    with _CHUNKS_SPANS_CACHE_LOCK:
+        if len(_CHUNKS_SPANS_CACHE) >= 256:
+            _CHUNKS_SPANS_CACHE.clear()
+        _CHUNKS_SPANS_CACHE[cache_key] = has_spans
     return has_spans
 
 

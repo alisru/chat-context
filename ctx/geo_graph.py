@@ -10,7 +10,7 @@ Pure stdlib + numpy semantic graph providing:
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 import sqlite3
 from typing import Any, Optional, Sequence
@@ -59,7 +59,8 @@ class ImprovedGapJumpingGraph:
         self.edges: dict[str, dict[str, dict[str, float]]] = {}
         self.landmarks: list[str] = []
         # Multi-bucket jump history keyed by (src_landmark, dst_landmark)
-        self._jump_buckets: dict[tuple[Any, Any], deque[tuple[str, str, np.ndarray]]] = {}
+        self._max_jump_buckets = 512
+        self._jump_buckets: OrderedDict[tuple[Any, Any], deque[tuple[str, str, np.ndarray]]] = OrderedDict()
 
     def _ensure_node(self, chat_id: str) -> dict[str, dict[str, float]]:
         cid = str(chat_id)
@@ -263,6 +264,9 @@ class ImprovedGapJumpingGraph:
             old = list(bucket) if bucket is not None else []
             bucket = deque(old[-win:], maxlen=win)
             self._jump_buckets[bucket_key] = bucket
+        self._jump_buckets.move_to_end(bucket_key)
+        while len(self._jump_buckets) > self._max_jump_buckets:
+            self._jump_buckets.popitem(last=False)
 
         bucket.append((src, dst, q))
 

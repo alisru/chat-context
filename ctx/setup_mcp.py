@@ -52,10 +52,15 @@ def resolve_python_executable(project_root: Path = PROJECT_ROOT) -> Path:
     return Path(sys.executable).resolve()
 
 
-def build_server_entry(project_root: Path = PROJECT_ROOT, *, target_id: str | None = None) -> dict[str, Any]:
-    python_exe = resolve_python_executable(project_root)
+def build_server_entry(
+    project_root: Path = PROJECT_ROOT,
+    *,
+    target_id: str | None = None,
+    python_exe: Path | None = None,
+) -> dict[str, Any]:
+    resolved_exe = python_exe if python_exe is not None else resolve_python_executable(project_root)
     entry: dict[str, Any] = {
-        "command": str(python_exe),
+        "command": str(resolved_exe),
         "args": ["-B", "-m", "ctx.mcp_server"],
         "env": {
             "PYTHONPATH": str(project_root.resolve()),
@@ -207,7 +212,7 @@ def _client_is_present(target: ClientTarget) -> bool:
     if target.config_path.is_file():
         return True
     if target.is_msix:
-        return target.config_path.parents[3].is_dir()
+        return len(target.config_path.parents) > 3 and target.config_path.parents[3].is_dir()
     if target.id == "claude-code":
         return (Path.home() / ".claude").is_dir()
     return target.config_path.parent.is_dir()
@@ -215,8 +220,9 @@ def _client_is_present(target: ClientTarget) -> bool:
 
 def get_mcp_client_status(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    python_exe = resolve_python_executable(project_root)
     for target in get_client_targets():
-        expected = build_server_entry(project_root, target_id=target.id)
+        expected = build_server_entry(project_root, target_id=target.id, python_exe=python_exe)
         top_key = _top_servers_key(target)
         config_exists = target.config_path.is_file()
         installed = _client_is_present(target)
@@ -264,12 +270,13 @@ def setup_client(
     project_root: Path = PROJECT_ROOT,
     create_missing: bool = False,
     dry_run: bool = False,
+    python_exe: Path | None = None,
 ) -> dict[str, Any]:
     present = _client_is_present(target)
     if not present and not create_missing:
         return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "skipped", "reason": "client not detected"}
 
-    entry = build_server_entry(project_root, target_id=target.id)
+    entry = build_server_entry(project_root, target_id=target.id, python_exe=python_exe)
     top_key = _top_servers_key(target)
     try:
         data = _load_json_object(target.config_path)
@@ -344,13 +351,17 @@ def setup_all_mcp_clients(
     if client_ids:
         wanted = set(client_ids)
         targets = [t for t in targets if t.id in wanted]
-    results = [setup_client(t, project_root=project_root, create_missing=create_missing, dry_run=dry_run) for t in targets]
+    python_exe = resolve_python_executable(project_root)
+    results = [
+        setup_client(t, project_root=project_root, create_missing=create_missing, dry_run=dry_run, python_exe=python_exe)
+        for t in targets
+    ]
     return {
         "updated": sum(1 for r in results if r["status"] == "updated"),
         "unchanged": sum(1 for r in results if r["status"] == "unchanged"),
         "skipped": sum(1 for r in results if r["status"] == "skipped"),
         "errors": sum(1 for r in results if r["status"] == "error"),
-        "command": str(resolve_python_executable(project_root)),
+        "command": str(python_exe),
         "clients": results,
     }
 

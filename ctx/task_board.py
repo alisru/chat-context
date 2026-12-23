@@ -69,8 +69,21 @@ def split_project_path(project_name: str = "", sub_project: str = "") -> tuple[s
     return p, s
 
 
+_ENSURED_TASK_DB_PATHS: set[str] = set()
+
+
 def ensure_task_columns(con: sqlite3.Connection) -> None:
     """Idempotently add Trello task, project/sub-project, and Semantic Gluon columns to memory_notes."""
+    db_path = ""
+    try:
+        for row in con.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                db_path = str(row[2])
+                break
+    except sqlite3.OperationalError:
+        db_path = ""
+    if db_path and db_path in _ENSURED_TASK_DB_PATHS:
+        return
     cols = {r[1] for r in con.execute("PRAGMA table_info(memory_notes)")}
     additions = [
         ("project_name", "TEXT DEFAULT ''"),
@@ -91,6 +104,8 @@ def ensure_task_columns(con: sqlite3.Connection) -> None:
     )
     if changed:
         con.commit()
+    if db_path:
+        _ENSURED_TASK_DB_PATHS.add(db_path)
 
 
 def normalize_depends_on(raw: Any) -> list[int]:

@@ -509,13 +509,52 @@ class BatonHandoffBuilder:
                         lines.pop(len(lines) // 2)
                     text = "\n".join(lines)
                     if estimate_tokens(text) > token_budget:
-                        text = truncate_text(text, char_limit)
-                        # Close any unclosed top-level root tag if sliced mid-document
                         m_root = re.match(r"\s*<([a-zA-Z_][a-zA-Z0-9_-]*)\b", text)
-                        if m_root and f"</{m_root.group(1)}>" not in text:
-                            close_tag = f"</{m_root.group(1)}>"
-                            keep = max(0, char_limit - len(close_tag))
-                            text = text[:keep].rsplit("<", 1)[0] + close_tag if "<" in text[keep - 16 : keep] else text[:keep] + close_tag
+                        if m_root:
+                            root_tag = m_root.group(1)
+                            root_close = f"</{root_tag}>"
+                            if char_limit < len(root_close):
+                                text = ""
+                            else:
+                                def _closing_suffix(xml_frag: str) -> str:
+                                    stack: list[str] = []
+                                    for m in re.finditer(r"<(/?)([a-zA-Z_][a-zA-Z0-9_-]*)(?:\s[^>]*)?(/?)>", xml_frag):
+                                        is_close, tag, is_self = m.group(1), m.group(2), m.group(3)
+                                        if is_self:
+                                            continue
+                                        if is_close:
+                                            if stack and stack[-1] == tag:
+                                                stack.pop()
+                                            elif tag in stack:
+                                                while stack and stack[-1] != tag:
+                                                    stack.pop()
+                                                if stack:
+                                                    stack.pop()
+                                        else:
+                                            stack.append(tag)
+                                    return "".join(f"</{t}>" for t in reversed(stack))
+
+                                keep = max(0, char_limit - len(root_close))
+                                cut = text[:keep]
+                                keep_start = max(0, len(cut) - 16)
+                                if "<" in cut[keep_start:]:
+                                    last_lt = cut.rfind("<")
+                                    if ">" not in cut[last_lt:]:
+                                        cut = cut[:last_lt]
+                                suffix = _closing_suffix(cut)
+                                while cut and len(cut) + len(suffix) > char_limit:
+                                    excess = len(cut) + len(suffix) - char_limit
+                                    cut = cut[:max(0, len(cut) - excess)]
+                                    last_lt = cut.rfind("<")
+                                    if last_lt >= 0 and ">" not in cut[last_lt:]:
+                                        cut = cut[:last_lt]
+                                    suffix = _closing_suffix(cut)
+                                if cut and len(cut) + len(suffix) <= char_limit:
+                                    text = cut + suffix
+                                else:
+                                    text = ""
+                        else:
+                            text = truncate_text(text, char_limit)
                 else:
                     text = truncate_text(text, char_limit)
                 break
@@ -553,8 +592,12 @@ class PastSelfCritic:
                 ov = prop_toks & extract_token_set(full)
                 if not ov:
                     continue
-                signals = [lbl for lbl, pat, _ in _CAUTION_CUES if pat.search(full)]
-                caution_w = sum(w for _, pat, w in _CAUTION_CUES if pat.search(full))
+                signals: list[str] = []
+                caution_w = 0.0
+                for lbl, pat, w in _CAUTION_CUES:
+                    if pat.search(full):
+                        signals.append(lbl)
+                        caution_w += w
                 status_l = str(r.get("status", "")).lower()
                 cat_l = str(r.get("category", "")).lower()
                 if status_l == "superseded":
@@ -629,14 +672,18 @@ class PastSelfCritic:
             ov = prop_toks & extract_token_set(txt)
             if not ov:
                 continue
-            signals = [lbl for lbl, pat, _ in _CAUTION_CUES if pat.search(txt)]
+            signals: list[str] = []
+            caution_w = 0.0
+            for lbl, pat, w in _CAUTION_CUES:
+                if pat.search(txt):
+                    signals.append(lbl)
+                    caution_w += w
             if not signals:
                 continue
             cid = str(r.get("chat_id", ""))
             if cid in seen_cids:
                 continue
             seen_cids.add(cid)
-            caution_w = sum(w for _, pat, w in _CAUTION_CUES if pat.search(txt))
             score = (len(ov) / max(1, len(prop_toks))) * 2.5 + caution_w
             echoes.append(
                 CautionaryEcho(

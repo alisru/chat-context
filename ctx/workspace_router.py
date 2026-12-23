@@ -35,6 +35,9 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
         *(f"lpt{i}" for i in range(1, 10)),
     }
 )
+_CHAT_COUNT_CACHE_LOCK = threading.Lock()
+_CHAT_COUNT_CACHE: dict[tuple[str, int, int, int, int], int] = {}
+_CHAT_COUNT_CACHE_MAX = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +73,10 @@ class WorkspaceRouter:
             ).strip("-_")
             if not cleaned_pin:
                 raise ValueError(f"Invalid {ENV_WORKSPACE_PIN} pin: {raw_pin!r}")
+            if len(cleaned_pin) > MAX_SLUG_LENGTH:
+                raise ValueError(
+                    f"Invalid {ENV_WORKSPACE_PIN} pin (exceeds {MAX_SLUG_LENGTH} chars): {raw_pin!r}"
+                )
             pinned = self.slugify(raw_pin)
             if not pinned or (pinned == DEFAULT_WORKSPACE and raw_pin.lower() != DEFAULT_WORKSPACE):
                 raise ValueError(f"Invalid {ENV_WORKSPACE_PIN} pin: {raw_pin!r}")
@@ -135,10 +142,11 @@ class WorkspaceRouter:
         if db_path.is_symlink():
             raise ValueError(f"Unsafe workspace database symlink: {effective!r}")
         resolved_db = db_path.resolve()
-        try:
-            resolved_db.relative_to(ws_root)
-        except ValueError as exc:
-            raise ValueError(f"Workspace path escapes workspaces root: {effective!r}") from exc
+        expected_db = ws_root / effective / "chats.sqlite"
+        if resolved_db != expected_db:
+            raise ValueError(
+                f"Workspace path escapes or redirects outside canonical location: {effective!r}"
+            )
         if create_dirs:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
@@ -177,7 +185,8 @@ class WorkspaceRouter:
                     db_path = child / "chats.sqlite"
                     if db_path.is_symlink() or not db_path.is_file():
                         continue
-                    db_path.resolve().relative_to(ws_root)
+                    if db_path.resolve() != (ws_root / slug / "chats.sqlite"):
+                        continue
                 except (OSError, ValueError):
                     continue
                 entries.append(
@@ -198,7 +207,7 @@ class WorkspaceRouter:
         enabled_bool = bool(enabled)
 
         with self._prefs_lock:
-            prefs = self._load_prefs()
+            prefs = self._load_prefs(strict=True)
             capture_map = dict(self._extract_capture_map(prefs))
             capture_map[slug] = enabled_bool
 
@@ -253,14 +262,37 @@ class WorkspaceRouter:
 
     @staticmethod
     def _safe_chat_count(db_path: Path) -> int:
-        """Read ``COUNT(*) FROM chats`` in strict read-only mode."""
+        """Read ``COUNT(*) FROM chats`` in strict read-only mode with stat-based caching."""
+        try:
+            resolved = db_path.resolve()
+            st = resolved.stat()
+            wal_path = resolved.with_name(resolved.name + "-wal")
+            try:
+                wal_st = wal_path.stat()
+                wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+            except OSError:
+                wal_sig = (0, 0)
+            cache_key = (str(resolved), st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+        except OSError:
+            return 0
+
+        with _CHAT_COUNT_CACHE_LOCK:
+            cached = _CHAT_COUNT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
         conn: sqlite3.Connection | None = None
         try:
-            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            uri = f"{resolved.as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=1.0)
             conn.execute("PRAGMA query_only = ON")
             row = conn.execute("SELECT COUNT(*) FROM chats").fetchone()
-            return int(row[0]) if row and row[0] is not None else 0
+            count = int(row[0]) if row and row[0] is not None else 0
+            with _CHAT_COUNT_CACHE_LOCK:
+                if len(_CHAT_COUNT_CACHE) >= _CHAT_COUNT_CACHE_MAX:
+                    _CHAT_COUNT_CACHE.clear()
+                _CHAT_COUNT_CACHE[cache_key] = count
+            return count
         except (sqlite3.Error, OSError, ValueError):
             return 0
         finally:
@@ -270,14 +302,28 @@ class WorkspaceRouter:
                 except sqlite3.Error:
                     pass
 
-    def _load_prefs(self) -> dict[str, Any]:
+    def _load_prefs(self, *, strict: bool = False) -> dict[str, Any]:
+        if not self.prefs_path.exists():
+            return {}
         if not self.prefs_path.is_file():
+            if strict:
+                raise RuntimeError(f"Refusing to overwrite non-file prefs path: {self.prefs_path}")
             return {}
         try:
             raw = self.prefs_path.read_text(encoding="utf-8")
             data = json.loads(raw)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+            if not isinstance(data, dict):
+                if strict:
+                    raise RuntimeError(
+                        f"Refusing to overwrite unexpected prefs format in {self.prefs_path}"
+                    )
+                return {}
+            return data
+        except (OSError, json.JSONDecodeError) as exc:
+            if strict:
+                raise RuntimeError(
+                    f"Refusing to overwrite unreadable workspace prefs {self.prefs_path}: {exc}"
+                ) from exc
             return {}
 
     @classmethod

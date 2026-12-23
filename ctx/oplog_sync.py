@@ -238,8 +238,8 @@ class DeltaOplogManager:
             if new_ek and new_st == "active":
                 self.conn.execute(
                     "UPDATE memory_notes SET status = 'superseded', valid_to = COALESCE(NULLIF(valid_to, ''), ?) "
-                    "WHERE entity_key = ? AND status = 'active' AND id != ?",
-                    (now_upd, new_ek, rid),
+                    "WHERE entity_key = ? AND status = 'active' AND COALESCE(workspace, 'default') = ? AND id != ?",
+                    (now_upd, new_ek, ws, rid),
                 )
             self.conn.execute(
                 "UPDATE memory_notes SET content=?, tags=?, category=?, entity_key=?, status=?, superseded_by=?, valid_from=?, valid_to=?, updated=? WHERE id=?",
@@ -259,8 +259,8 @@ class DeltaOplogManager:
         if new_ek and new_st == "active":
             self.conn.execute(
                 "UPDATE memory_notes SET status = 'superseded', valid_to = COALESCE(NULLIF(valid_to, ''), ?) "
-                "WHERE entity_key = ? AND status = 'active'",
-                (now_ins, new_ek),
+                "WHERE entity_key = ? AND status = 'active' AND COALESCE(workspace, 'default') = ?",
+                (now_ins, new_ek, ws),
             )
         self.conn.execute(
             "INSERT INTO memory_notes (title, content, tags, category, entity_key, status, superseded_by, valid_from, valid_to, workspace, created, updated) "
@@ -278,7 +278,8 @@ class DeltaOplogManager:
     def replay_remote_oplogs(self) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
-            seen_hashes: set[str] = set(state["applied_hashes"])
+            seen_hashes_order: list[str] = list(state["applied_hashes"])
+            seen_hashes: set[str] = set(seen_hashes_order)
             seen_hlcs: set[str] = set(state["applied_hlcs"])
             batch_hashes: set[str] = set(seen_hashes)
             batch_hlcs: set[str] = set(seen_hlcs)
@@ -351,18 +352,25 @@ class DeltaOplogManager:
                             elif out == "updated":
                                 updated += 1
                                 note_hlcs[nkey] = hlc
-                    seen_hashes.add(sha)
+                    if sha not in seen_hashes:
+                        seen_hashes.add(sha)
+                        seen_hashes_order.append(sha)
                     seen_hlcs.add(hlc)
             for hlc in clock_updates:
                 self.clock.update(hlc)
 
             _MAX_STATE_ENTRIES = 50000
+            _trimmed_hlcs = sorted(seen_hlcs, key=HLCClock.parse)[-_MAX_STATE_ENTRIES:]
+            _trimmed_note_hlcs = note_hlcs
+            if len(note_hlcs) > _MAX_STATE_ENTRIES:
+                _sorted_notes = sorted(note_hlcs.items(), key=lambda kv: HLCClock.parse(kv[1]))
+                _trimmed_note_hlcs = dict(_sorted_notes[-_MAX_STATE_ENTRIES:])
             _atomic_write_json(
                 self.state_path,
                 {
-                    "applied_hashes": sorted(seen_hashes)[-_MAX_STATE_ENTRIES:],
-                    "applied_hlcs": sorted(seen_hlcs)[-_MAX_STATE_ENTRIES:],
-                    "note_hlcs": note_hlcs,
+                    "applied_hashes": seen_hashes_order[-_MAX_STATE_ENTRIES:],
+                    "applied_hlcs": _trimmed_hlcs,
+                    "note_hlcs": _trimmed_note_hlcs,
                     "last_hlc": last_hlc,
                 },
             )

@@ -458,7 +458,8 @@ def watch_lm_studio(con, root: Path | None = None, workspace: str = "default") -
     for cf in sorted(base.rglob("*.conversation.json")):
         try:
             mtime = cf.stat().st_mtime
-            chat_id = f"lmstudio:{cf.stem}"
+            _path_h = hashlib.sha1(str(cf.resolve()).encode("utf-8", errors="replace")).hexdigest()[:8]
+            chat_id = f"lmstudio:{cf.stem}-{_path_h}"
             if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
@@ -963,10 +964,11 @@ def watch_lm_studio_bionic(con, root: Path | None = None, workspace: str = "defa
     if not base.exists():
         return stats
     mtime_cache = _load_source_mtimes(con, "bionic")
-    for cf in sorted(list(base.rglob("*.json")) + list(base.rglob("*.jsonl"))):
+    for cf in sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in (".json", ".jsonl")):
         try:
             mtime = cf.stat().st_mtime
-            chat_id = f"bionic:{cf.stem}"
+            _path_h = hashlib.sha1(str(cf.resolve()).encode("utf-8", errors="replace")).hexdigest()[:8]
+            chat_id = f"bionic:{cf.stem}-{_path_h}"
             if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue
@@ -1226,14 +1228,15 @@ def watch_gpt4all(con, root: Path | None = None, workspace: str = "default") -> 
     if not base.exists():
         return stats
     mtime_cache = _load_source_mtimes(con, "gpt4all")
-    candidates = sorted(list(base.rglob("*.chat")) + list(base.rglob("*.json")))
+    candidates = sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in (".chat", ".json"))
     for cf in candidates:
         try:
             name_low = cf.name.lower()
             if name_low.startswith(("models", "settings", "config")):
                 continue
             mtime = cf.stat().st_mtime
-            chat_id = f"gpt4all:{cf.stem}"
+            _path_h = hashlib.sha1(str(cf.resolve()).encode("utf-8", errors="replace")).hexdigest()[:8]
+            chat_id = f"gpt4all:{cf.stem}-{_path_h}"
             if _is_mtime_current(mtime_cache, chat_id, mtime):
                 stats["skipped"] += 1
                 continue

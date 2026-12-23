@@ -8,10 +8,12 @@ resource types without ever allowing edits, uploads, or writes.
 from __future__ import annotations
 
 import atexit
+import copy
 import json
 import math
 import os
 import secrets
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .db import DB_PATH
+from .workspace_router import WorkspaceRouter
 
 DATA_DIR = DB_PATH.parent
 SHARE_KEYS_PATH = DATA_DIR / "share_keys.json"
@@ -26,7 +29,7 @@ _LOCK = threading.Lock()
 _TOUCH_FLUSH_INTERVAL_S = 30.0
 _PENDING_TOUCHES: dict[str, dict[str, dict[str, Any]]] = {}
 _LAST_FLUSH_TS: dict[str, float] = {}
-_KEYS_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+_KEYS_CACHE: dict[str, tuple[tuple[int, int, int, int], list[dict[str, Any]]]] = {}
 
 
 def _flush_touches_unlocked(path: Path, force: bool = False) -> None:
@@ -116,20 +119,20 @@ def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]
         if strict:
             raise RuntimeError(f"Refusing to overwrite unreadable share_keys store {path}: {exc}") from exc
         return []
-    cache_key = (st.st_mtime_ns, st.st_size)
+    cache_key = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
     cached = _KEYS_CACHE.get(pkey)
-    if cached is not None and cached[0] == cache_key[0] and cached[1] == cache_key[1]:
-        return [dict(k) for k in cached[2]]
+    if cached is not None and cached[0] == cache_key:
+        return copy.deepcopy(cached[1])
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("keys"), list):
             parsed = [k for k in raw["keys"] if isinstance(k, dict)]
-            _KEYS_CACHE[pkey] = (cache_key[0], cache_key[1], [dict(k) for k in parsed])
-            return [dict(k) for k in parsed]
+            _KEYS_CACHE[pkey] = (cache_key, copy.deepcopy(parsed))
+            return copy.deepcopy(parsed)
         if isinstance(raw, list):
             parsed = [k for k in raw if isinstance(k, dict)]
-            _KEYS_CACHE[pkey] = (cache_key[0], cache_key[1], [dict(k) for k in parsed])
-            return [dict(k) for k in parsed]
+            _KEYS_CACHE[pkey] = (cache_key, copy.deepcopy(parsed))
+            return copy.deepcopy(parsed)
         if strict:
             raise ValueError(f"Unexpected share_keys.json format in {path}")
     except Exception as exc:
@@ -142,9 +145,13 @@ def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]
 
 def _save_keys_unlocked(path: Path, keys: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
     payload = json.dumps({"version": 1, "keys": keys}, indent=2, ensure_ascii=False)
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp = Path(tmp_name)
     try:
         try:
             os.chmod(tmp, 0o600)
@@ -153,13 +160,21 @@ def _save_keys_unlocked(path: Path, keys: list[dict[str, Any]]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    tmp.replace(path)
     _KEYS_CACHE.pop(str(path), None)
     try:
         os.chmod(path, 0o600)
@@ -193,10 +208,27 @@ def is_key_active(key_rec: dict[str, Any]) -> bool:
         return False
     if key_rec.get("revoked"):
         return False
-    exp = _parse_iso(key_rec.get("expires_at"))
-    if exp is not None and datetime.now(timezone.utc) >= exp:
-        return False
+    raw_exp = key_rec.get("expires_at")
+    if raw_exp is not None and str(raw_exp).strip() != "":
+        exp = _parse_iso(raw_exp)
+        if exp is None or datetime.now(timezone.utc) >= exp:
+            return False
     return True
+
+
+def _coerce_int_id(raw: Any, field_name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {field_name} value (bool not allowed): {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                return int(s)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {field_name} value: {raw!r}") from exc
+    raise ValueError(f"Invalid {field_name} value: {raw!r}")
 
 
 def create_share_key(
@@ -217,20 +249,14 @@ def create_share_key(
         raise ValueError("No valid scopes provided")
     clean_canvas_ids = [str(c).strip() for c in (canvas_ids or []) if str(c).strip()]
     clean_chat_ids = [str(c).strip() for c in (chat_ids or []) if str(c).strip()]
-    clean_memory_ids: list[int] = []
-    for mid in (memory_ids or []):
-        try:
-            clean_memory_ids.append(int(mid))
-        except (TypeError, ValueError):
-            pass
+    clean_memory_ids: list[int] = [
+        _coerce_int_id(mid, "memory_ids") for mid in (memory_ids or [])
+    ]
     clean_skill_names = [str(s).strip() for s in (skill_names or []) if str(s).strip()]
-    clean_topic_ids: list[int] = []
-    for tid in (topic_ids or []):
-        try:
-            clean_topic_ids.append(int(tid))
-        except (TypeError, ValueError):
-            pass
-    ws = str(workspace or "default").strip() or "default"
+    clean_topic_ids: list[int] = [
+        _coerce_int_id(tid, "topic_ids") for tid in (topic_ids or [])
+    ]
+    ws = WorkspaceRouter.slugify(str(workspace or "default"))
     now = datetime.now(timezone.utc)
     expires_at = None
     if expires_days is not None:
@@ -240,7 +266,10 @@ def create_share_key(
             raise ValueError(f"Invalid expires_days: {expires_days!r}") from exc
         if not math.isfinite(days_f) or days_f <= 0:
             raise ValueError(f"expires_days must be a finite positive number, got {expires_days!r}")
-        expires_at = (now + timedelta(days=days_f)).isoformat()
+        try:
+            expires_at = (now + timedelta(days=days_f)).isoformat()
+        except OverflowError as exc:
+            raise ValueError(f"expires_days is out of range: {expires_days!r}") from exc
 
     rec = {
         "id": "sk_" + secrets.token_hex(4),
@@ -265,7 +294,7 @@ def create_share_key(
         keys = _load_keys_unlocked(path, strict=True)
         keys.insert(0, rec)
         _save_keys_unlocked(path, keys)
-    return dict(rec)
+    return copy.deepcopy(rec)
 
 
 def list_share_keys(store_path: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -275,7 +304,7 @@ def list_share_keys(store_path: Optional[Path] = None) -> list[dict[str, Any]]:
         pending = _PENDING_TOUCHES.get(str(path), {})
         out = []
         for k in keys:
-            item = dict(k)
+            item = copy.deepcopy(k)
             delta = pending.get(str(k.get("id") or ""))
             if delta:
                 item["use_count"] = int(item.get("use_count") or 0) + int(delta.get("count") or 0)
@@ -325,7 +354,7 @@ def verify_share_key(
                 pass
         else:
             pending_count = int(cur_delta["count"])
-        result = dict(rec)
+        result = copy.deepcopy(rec)
         result["use_count"] = int(rec.get("use_count") or 0) + pending_count
         if cur_delta.get("last_used_at"):
             result["last_used_at"] = cur_delta["last_used_at"]

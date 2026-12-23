@@ -569,6 +569,7 @@ def record_co_retrieval(
     updated = 0
 
     db_k = _co_retrieval_db_key(con)
+    dst_list = [int(raw_dst) for raw_dst in dst_node_ids if int(raw_dst) != src]
     with _CO_RETRIEVAL_LOCK:
         buf_key = (db_k, src)
         buf = _CO_RETRIEVAL_BUFFER.get(buf_key)
@@ -577,13 +578,10 @@ def record_co_retrieval(
                 _CO_RETRIEVAL_BUFFER.pop(next(iter(_CO_RETRIEVAL_BUFFER)))
             buf = deque(maxlen=_CO_RETRIEVAL_WINDOW)
             _CO_RETRIEVAL_BUFFER[buf_key] = buf
+        for dst in dst_list:
+            buf.append((dst, s))
 
-    for raw_dst in dst_node_ids:
-        dst = int(raw_dst)
-        if dst == src:
-            continue
-
-        buf.append((dst, s))
+    for dst in dst_list:
 
         rows = con.execute(
             """

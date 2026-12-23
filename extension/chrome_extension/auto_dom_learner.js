@@ -205,6 +205,7 @@
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
           chrome.storage.local.get([STORAGE_KEY], (res) => {
+            if (chrome.runtime && chrome.runtime.lastError) return;
             if (res && res[STORAGE_KEY] && typeof res[STORAGE_KEY] === 'object') {
               this.rules = res[STORAGE_KEY];
             }
@@ -217,7 +218,15 @@
       this.rules[host] = rule;
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({ [STORAGE_KEY]: this.rules });
+          chrome.storage.local.get([STORAGE_KEY], (res) => {
+            if (chrome.runtime && chrome.runtime.lastError) return;
+            const existing = (res && res[STORAGE_KEY] && typeof res[STORAGE_KEY] === 'object') ? res[STORAGE_KEY] : {};
+            const merged = { ...existing, [host]: rule };
+            this.rules = merged;
+            chrome.storage.local.set({ [STORAGE_KEY]: merged }, () => {
+              void (chrome.runtime && chrome.runtime.lastError);
+            });
+          });
         }
       } catch (_) {}
     }
@@ -231,7 +240,15 @@
       delete this.rules[h];
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({ [STORAGE_KEY]: this.rules });
+          chrome.storage.local.get([STORAGE_KEY], (res) => {
+            if (chrome.runtime && chrome.runtime.lastError) return;
+            const existing = (res && res[STORAGE_KEY] && typeof res[STORAGE_KEY] === 'object') ? { ...res[STORAGE_KEY] } : {};
+            delete existing[h];
+            this.rules = existing;
+            chrome.storage.local.set({ [STORAGE_KEY]: existing }, () => {
+              void (chrome.runtime && chrome.runtime.lastError);
+            });
+          });
         }
       } catch (_) {}
     }
@@ -292,45 +309,66 @@
     }
 
     _attachListeners() {
-      const recordDraft = (e) => {
+      this._onRecordDraft = (e) => {
         if (e.target && e.target.closest && e.target.closest('#chat-context-drawer')) return;
         const txt = this._readActiveInputText();
         if (txt) this.lastDraft = { text: txt, ts: Date.now() };
       };
-      document.addEventListener('input', recordDraft, true);
-      document.addEventListener('keyup', recordDraft, true);
-
-      document.addEventListener('keydown', (e) => {
+      this._onKeydown = (e) => {
         if (e.target && e.target.closest && e.target.closest('#chat-context-drawer')) return;
         this.lastKeystrokeTs = Date.now();
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           const txt = this._readActiveInputText();
           if (txt) this._armPrompt(txt);
         }
-      }, true);
-
-      document.addEventListener('pointerdown', (e) => {
+      };
+      this._onPointerdown = (e) => {
         const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
         if (!btn || btn.closest('#chat-context-drawer')) return;
         const txt = this._readActiveInputText();
         if (txt) this.lastDraft = { text: txt, ts: Date.now() };
-      }, true);
-
-      document.addEventListener('click', (e) => {
+      };
+      this._onClick = (e) => {
         const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
         if (!btn || btn.closest('#chat-context-drawer')) return;
         const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}`.toLowerCase();
         const nearForm = Boolean(btn.closest('form') || (btn.parentElement && btn.parentElement.querySelector('textarea, [contenteditable="true"]')));
-        if (btn.type === 'submit' || nearForm || /send|submit|ask|arrow|go/.test(label)) {
+        if (btn.type === 'submit' || nearForm || /\b(send|submit|ask|go)\b/i.test(label)) {
           const txt = this._readActiveInputText();
           if (txt) this._armPrompt(txt);
         }
-      }, true);
-
-      document.addEventListener('submit', () => {
+      };
+      this._onSubmit = () => {
         const txt = this._readActiveInputText();
         if (txt) this._armPrompt(txt);
-      }, true);
+      };
+      this._onPageHide = () => this.cleanup();
+
+      document.addEventListener('input', this._onRecordDraft, true);
+      document.addEventListener('keyup', this._onRecordDraft, true);
+      document.addEventListener('keydown', this._onKeydown, true);
+      document.addEventListener('pointerdown', this._onPointerdown, true);
+      document.addEventListener('click', this._onClick, true);
+      document.addEventListener('submit', this._onSubmit, true);
+      window.addEventListener('pagehide', this._onPageHide);
+    }
+
+    cleanup() {
+      if (this.learnTimer) { clearTimeout(this.learnTimer); this.learnTimer = null; }
+      if (this._dirtyFlushTimer) { clearTimeout(this._dirtyFlushTimer); this._dirtyFlushTimer = null; }
+      if (this.observer) {
+        try { this.observer.disconnect(); } catch (_) {}
+        this.observer = null;
+      }
+      if (this._onRecordDraft) {
+        document.removeEventListener('input', this._onRecordDraft, true);
+        document.removeEventListener('keyup', this._onRecordDraft, true);
+      }
+      if (this._onKeydown) document.removeEventListener('keydown', this._onKeydown, true);
+      if (this._onPointerdown) document.removeEventListener('pointerdown', this._onPointerdown, true);
+      if (this._onClick) document.removeEventListener('click', this._onClick, true);
+      if (this._onSubmit) document.removeEventListener('submit', this._onSubmit, true);
+      if (this._onPageHide) window.removeEventListener('pagehide', this._onPageHide);
     }
 
     _isEligibleNode(el) {

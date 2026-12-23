@@ -1290,7 +1290,7 @@ TOOLS.extend([
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy"], "default": "queue_unsummarized"},
+                "mode": {"type": "string", "enum": ["queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "queue_unsummarized"},
                 "kind": {"type": "string", "enum": ["canvases", "chats"], "default": "canvases"},
                 "target_type": {"type": "string", "enum": ["canvas", "chat"]},
                 "target_id": {"type": "string"},
@@ -1956,7 +1956,7 @@ def _call_tool_raw(name: str, args: dict):
         elif not args.get("chat_name") and (args.get("chat_id") or args.get("url")):
             args = dict(args, chat_name=args.get("chat_id") or args.get("url"))
     elif name == "local_dev":
-        name = {
+        _local_dev_map = {
             "list_files": "list_files",
             "read_file": "read_file",
             "grep_files": "grep_files",
@@ -1971,7 +1971,10 @@ def _call_tool_raw(name: str, args: dict):
             "capture_frames": "capture_frames",
             "capture_dom": "capture_dom",
             "setup_shortcuts": "setup_app_shortcuts",
-        }.get(_mode, "list_files")
+        }
+        if _mode and _mode not in _local_dev_map:
+            return {"error": f"Unknown mode '{_mode}' for local_dev"}
+        name = _local_dev_map.get(_mode, "list_files")
     elif name == "canvases":
         if _mode == "upload_zip":
             name = "upload_zip_artifact"
@@ -2023,34 +2026,60 @@ def _call_tool_raw(name: str, args: dict):
             name = "organize_items"
         elif _mode in ("list_files", "read_file", "grep_files"):
             name = _mode
-        else:
+        elif _mode in ("list", "get") or not _mode:
             name = "get_canvas" if (_mode == "get" or (not _mode and args.get("canvas_id"))) else "list_canvases"
+        else:
+            return {"error": f"Unknown mode '{_mode}' for canvases"}
     elif name == "memory_notes":
-        name = {
+        _mem_map = {
+            "list": "list_memory_notes",
             "save": "save_memory_note",
             "update": "update_memory_note",
             "supersede": "supersede_memory_note",
             "board": "get_task_board",
             "ready": "get_task_board",
-        }.get(_mode, "list_memory_notes")
+        }
+        if _mode and _mode not in _mem_map:
+            return {"error": f"Unknown mode '{_mode}' for memory_notes"}
+        name = _mem_map.get(_mode, "list_memory_notes")
         if _mode == "ready":
             args = dict(args, ready_only=True)
     elif name == "skills":
-        name = {
+        _skills_map = {
+            "list": "list_skills",
             "get": "get_skill",
             "save": "save_skill_to_library",
             "sync": "sync_skills_to_local_agents",
-        }.get(_mode, "list_skills")
+        }
+        if _mode and _mode not in _skills_map:
+            return {"error": f"Unknown mode '{_mode}' for skills"}
+        name = _skills_map.get(_mode, "list_skills")
     elif name == "notebook":
-        name = "suggest_notebook_sources" if _mode == "suggest_sources" else "get_notebook_overview"
+        _nb_map = {
+            "overview": "get_notebook_overview",
+            "suggest_sources": "suggest_notebook_sources",
+        }
+        if _mode and _mode not in _nb_map:
+            return {"error": f"Unknown mode '{_mode}' for notebook"}
+        name = _nb_map.get(_mode, "get_notebook_overview")
     elif name == "cross_ai_insights":
-        name = "past_self_critic" if _mode == "critic" else "compare_ai_council"
+        _cai_map = {
+            "council": "compare_ai_council",
+            "critic": "past_self_critic",
+        }
+        if _mode and _mode not in _cai_map:
+            return {"error": f"Unknown mode '{_mode}' for cross_ai_insights"}
+        name = _cai_map.get(_mode, "compare_ai_council")
     elif name == "idea_and_lineage":
-        name = {
+        _ial_map = {
+            "radar": "get_morning_radar",
             "stalled": "find_stalled_ideas",
             "unfinished": "unfinished_ideas",
             "concept_evolution": "concept_evolution",
-        }.get(_mode, "get_morning_radar")
+        }
+        if _mode and _mode not in _ial_map:
+            return {"error": f"Unknown mode '{_mode}' for idea_and_lineage"}
+        name = _ial_map.get(_mode, "get_morning_radar")
 
     if name in ("list_skills", "get_skill", "save_skill_to_library", "sync_skills_to_local_agents"):
         from . import skills_library
@@ -2141,7 +2170,7 @@ def _call_tool_raw(name: str, args: dict):
     con = connect()
     try:
         if name == "list_recent":
-            lim = min(50, max(1, int(args.get("limit", 10))))
+            lim = min(50, max(1, _safe_int(args.get("limit"), 10)))
             src = (args.get("source") or "").strip()
             since = (args.get("since") or "").strip()
             until = (args.get("until") or "").strip()
@@ -2175,7 +2204,7 @@ def _call_tool_raw(name: str, args: dict):
         if name == "get_recent_turns":
             raw_cid = (args.get("chat_id") or "").strip()
             raw_url = (args.get("url") or "").strip()
-            turns = min(40, max(1, int(args.get("turns_per_chat", 6))))
+            turns = min(40, max(1, _safe_int(args.get("turns_per_chat"), 6)))
             if raw_cid or raw_url:
                 resolved_cid, err = _resolve_chat_id(con, chat_id=raw_cid, url=raw_url)
                 if err:
@@ -3446,8 +3475,8 @@ def _call_tool_raw(name: str, args: dict):
             gate_action = "save"
             gate_target_id = None
             gate_reason = ""
-            room_id = int(args.get("room_id", 0) or 0)
-            omega_tier = int(args.get("omega_tier", 3) or 3)
+            room_id = _safe_int(args.get("room_id"), 0)
+            omega_tier = _safe_int(args.get("omega_tier"), 3)
             try:
                 from .memory_guard import MemoryLifecycleGuard
                 guard = MemoryLifecycleGuard(con)
@@ -3501,6 +3530,32 @@ def _call_tool_raw(name: str, args: dict):
                 if _is_task_or_bug and not entity_key:
                     gate_action = "save"
 
+            _has_task_args = any(args.get(k) is not None for k in ("project_name", "sub_project", "task_status", "priority", "gluon_vertex", "depends_on"))
+            _task_fields: dict | None = None
+            if _has_task_args:
+                from .task_board import (
+                    check_gluon_conflicts,
+                    ensure_task_columns,
+                    infer_default_status,
+                    normalize_depends_on,
+                    split_project_path,
+                )
+                ensure_task_columns(con)
+                p_name, sub_p = split_project_path(str(args.get("project_name") or ""), str(args.get("sub_project") or ""))
+                gv = str(args.get("gluon_vertex") or "").strip().lower()
+                t_stat = infer_default_status(gv, str(args.get("task_status") or ""))
+                prio = str(args.get("priority") or "p2").strip().lower()
+                deps = normalize_depends_on(args.get("depends_on"))
+                _task_fields = {
+                    "project_name": p_name,
+                    "sub_project": sub_p,
+                    "task_status": t_stat,
+                    "priority": prio,
+                    "gluon_vertex": gv,
+                    "depends_on": deps,
+                    "depends_on_json": json.dumps(deps),
+                }
+
             result_payload: dict = {}
             if gate_action == "flip_opposite":
                 superseded_ids: list[int] = []
@@ -3513,8 +3568,8 @@ def _call_tool_raw(name: str, args: dict):
                         superseded_ids.append(int(gate_target_id))
                     if entity_key:
                         ex_ek = con.execute(
-                            "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
-                            (entity_key,),
+                            "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(workspace,'default')=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                            (entity_key, workspace),
                         ).fetchone()
                         if ex_ek and int(ex_ek["id"]) not in superseded_ids:
                             con.execute(
@@ -3529,6 +3584,23 @@ def _call_tool_raw(name: str, args: dict):
                     new_id = cur.lastrowid
                     for sid in superseded_ids:
                         con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, sid))
+                    if _task_fields is not None:
+                        conf = check_gluon_conflicts(
+                            con,
+                            project_name=_task_fields["project_name"],
+                            sub_project=_task_fields["sub_project"],
+                            title=title,
+                            content=content,
+                            gluon_vertex=_task_fields["gluon_vertex"],
+                            exclude_note_id=new_id,
+                        )
+                        if conf["auto_status"]:
+                            _task_fields["task_status"] = conf["auto_status"]
+                        con.execute(
+                            "UPDATE memory_notes SET project_name=?, sub_project=?, task_status=?, priority=?, gluon_vertex=?, depends_on_json=? WHERE id=?",
+                            (_task_fields["project_name"], _task_fields["sub_project"], _task_fields["task_status"], _task_fields["priority"], _task_fields["gluon_vertex"], _task_fields["depends_on_json"], int(new_id)),
+                        )
+                        _task_fields["gluon_conflicts"] = conf["conflicts"]
                 result_payload = {
                     "ok": True,
                     "id": new_id,
@@ -3543,8 +3615,8 @@ def _call_tool_raw(name: str, args: dict):
                 with _write_tx(con):
                     if entity_key:
                         existing = con.execute(
-                            "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
-                            (entity_key,),
+                            "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(workspace,'default')=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                            (entity_key, workspace),
                         ).fetchone()
                     else:
                         existing = con.execute(
@@ -3556,9 +3628,10 @@ def _call_tool_raw(name: str, args: dict):
                             "UPDATE memory_notes SET title=?, content=?, tags=COALESCE(NULLIF(?,''), tags), category=?, entity_key=COALESCE(NULLIF(?,''), entity_key), workspace=?, valid_from=?, valid_to=?, expires_at=?, room_id=?, omega_tier=?, memory_tier='active', updated=? WHERE id=?",
                             (title, content, tags, category, entity_key, workspace, valid_from, valid_to, expires_at, room_id, omega_tier, now, existing["id"]),
                         )
+                        note_id_saved = existing["id"]
                         result_payload = {
                             "ok": True,
-                            "id": existing["id"],
+                            "id": note_id_saved,
                             "updated": now,
                             "mode": "upserted",
                             "action": gate_action,
@@ -3576,17 +3649,35 @@ def _call_tool_raw(name: str, args: dict):
                             (title, content, tags, category, entity_key, "active", valid_from, valid_to, expires_at, workspace, room_id, omega_tier, "active", now, now),
                         )
                         new_id = cur.lastrowid
+                        note_id_saved = new_id
                         if existing and supersede_prev:
                             con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, existing["id"]))
                         result_payload = {
                             "ok": True,
-                            "id": new_id,
+                            "id": note_id_saved,
                             "created": now,
                             "action": gate_action,
                             "superseded_id": existing["id"] if (existing and supersede_prev) else None,
                             "room_id": room_id,
                             "omega_tier": omega_tier,
                         }
+                    if _task_fields is not None:
+                        conf = check_gluon_conflicts(
+                            con,
+                            project_name=_task_fields["project_name"],
+                            sub_project=_task_fields["sub_project"],
+                            title=title,
+                            content=content,
+                            gluon_vertex=_task_fields["gluon_vertex"],
+                            exclude_note_id=note_id_saved,
+                        )
+                        if conf["auto_status"]:
+                            _task_fields["task_status"] = conf["auto_status"]
+                        con.execute(
+                            "UPDATE memory_notes SET project_name=?, sub_project=?, task_status=?, priority=?, gluon_vertex=?, depends_on_json=? WHERE id=?",
+                            (_task_fields["project_name"], _task_fields["sub_project"], _task_fields["task_status"], _task_fields["priority"], _task_fields["gluon_vertex"], _task_fields["depends_on_json"], int(note_id_saved)),
+                        )
+                        _task_fields["gluon_conflicts"] = conf["conflicts"]
 
             if guard is not None and hasattr(guard, "enforce_room_cap"):
                 try:
@@ -3595,89 +3686,71 @@ def _call_tool_raw(name: str, args: dict):
                         result_payload["demoted_ids"] = demoted_ids
                 except Exception:
                     pass
-            if any(args.get(k) is not None for k in ("project_name", "sub_project", "task_status", "priority", "gluon_vertex", "depends_on")):
-                from .task_board import (
-                    check_gluon_conflicts,
-                    ensure_task_columns,
-                    infer_default_status,
-                    normalize_depends_on,
-                    split_project_path,
-                )
-                ensure_task_columns(con)
-                p_name, sub_p = split_project_path(str(args.get("project_name") or ""), str(args.get("sub_project") or ""))
-                gv = str(args.get("gluon_vertex") or "").strip().lower()
-                t_stat = infer_default_status(gv, str(args.get("task_status") or ""))
-                prio = str(args.get("priority") or "p2").strip().lower()
-                deps = normalize_depends_on(args.get("depends_on"))
-                note_id_saved = result_payload.get("id")
-                conf = check_gluon_conflicts(
-                    con,
-                    project_name=p_name,
-                    sub_project=sub_p,
-                    title=title,
-                    content=content,
-                    gluon_vertex=gv,
-                    exclude_note_id=note_id_saved,
-                )
-                if conf["auto_status"]:
-                    t_stat = conf["auto_status"]
-                if note_id_saved is not None:
-                    with _write_tx(con):
-                        con.execute(
-                            "UPDATE memory_notes SET project_name=?, sub_project=?, task_status=?, priority=?, gluon_vertex=?, depends_on_json=? WHERE id=?",
-                            (p_name, sub_p, t_stat, prio, gv, json.dumps(deps), int(note_id_saved)),
-                        )
+            if _task_fields is not None:
                 result_payload.update({
-                    "project_name": p_name,
-                    "sub_project": sub_p,
-                    "task_status": t_stat,
-                    "priority": prio,
-                    "gluon_vertex": gv,
-                    "depends_on": deps,
-                    "gluon_conflicts": conf["conflicts"],
+                    "project_name": _task_fields["project_name"],
+                    "sub_project": _task_fields["sub_project"],
+                    "task_status": _task_fields["task_status"],
+                    "priority": _task_fields["priority"],
+                    "gluon_vertex": _task_fields["gluon_vertex"],
+                    "depends_on": _task_fields["depends_on"],
+                    "gluon_conflicts": _task_fields.get("gluon_conflicts", []),
                 })
             return result_payload
 
         if name == "update_memory_note":
+            import sqlite3 as _sqlite3
             _ensure_notes_table(con)
             if args.get("note_id") is None:
                 return {"error": "note_id is required"}
-            nid = int(args["note_id"])
-            with _write_tx(con):
-                row = con.execute("SELECT * FROM memory_notes WHERE id=?", (nid,)).fetchone()
-                if not row:
-                    return {"error": f"Memory note not found: {nid}"}
-                now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                norm_t = _norm_tags(args.get("tags")) if args.get("tags") is not None else ""
-                con.execute(
-                    "UPDATE memory_notes SET title=?, content=?, tags=?, category=?, status=?, updated=? WHERE id=?",
-                    (
-                        (args.get("title") or "").strip() or row["title"],
-                        (args.get("content") or "").strip() or row["content"],
-                        norm_t if norm_t != "" else row["tags"],
-                        (args.get("category") or "").strip() or row["category"],
-                        (args.get("status") or "").strip() or row["status"],
-                        now,
-                        nid,
-                    ),
-                )
-            if any(args.get(k) is not None for k in ("project_name", "sub_project", "task_status", "priority", "gluon_vertex", "depends_on")):
+            nid = _safe_int(args.get("note_id"), -1)
+            if nid < 0:
+                return {"error": f"Invalid note_id: {args.get('note_id')}"}
+            _ALLOWED_NOTE_STATUSES = {"active", "superseded", "archived"}
+            raw_status = args.get("status")
+            validated_status = None
+            if raw_status is not None and str(raw_status).strip() != "":
+                validated_status = str(raw_status).strip().lower()
+                if validated_status not in _ALLOWED_NOTE_STATUSES:
+                    return {"error": f"Invalid status '{raw_status}'; expected one of: active, archived, superseded"}
+            _has_task_args = any(args.get(k) is not None for k in ("project_name", "sub_project", "task_status", "priority", "gluon_vertex", "depends_on"))
+            if _has_task_args:
                 from .task_board import ensure_task_columns, normalize_depends_on, split_project_path
                 ensure_task_columns(con)
-                row_t = con.execute("SELECT project_name, sub_project, task_status, priority, gluon_vertex, depends_on_json FROM memory_notes WHERE id=?", (nid,)).fetchone()
-                if row_t:
-                    p_in = args.get("project_name") if args.get("project_name") is not None else (row_t["project_name"] or "")
-                    s_in = args.get("sub_project") if args.get("sub_project") is not None else (row_t["sub_project"] or "")
-                    p_name, sub_p = split_project_path(str(p_in), str(s_in))
-                    t_stat = str(args.get("task_status") if args.get("task_status") is not None else (row_t["task_status"] or "")).strip().lower()
-                    prio = str(args.get("priority") if args.get("priority") is not None else (row_t["priority"] or "p2")).strip().lower()
-                    gv = str(args.get("gluon_vertex") if args.get("gluon_vertex") is not None else (row_t["gluon_vertex"] or "")).strip().lower()
-                    deps_json = json.dumps(normalize_depends_on(args.get("depends_on"))) if args.get("depends_on") is not None else (row_t["depends_on_json"] or "[]")
-                    with _write_tx(con):
+            try:
+                with _write_tx(con):
+                    row = con.execute("SELECT * FROM memory_notes WHERE id=?", (nid,)).fetchone()
+                    if not row:
+                        return {"error": f"Memory note not found: {nid}"}
+                    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    new_tags = _norm_tags(args.get("tags")) if args.get("tags") is not None else row["tags"]
+                    con.execute(
+                        "UPDATE memory_notes SET title=?, content=?, tags=?, category=?, status=?, updated=? WHERE id=?",
+                        (
+                            (args.get("title") or "").strip() or row["title"],
+                            (args.get("content") or "").strip() or row["content"],
+                            new_tags,
+                            (args.get("category") or "").strip() or row["category"],
+                            validated_status if validated_status is not None else row["status"],
+                            now,
+                            nid,
+                        ),
+                    )
+                    if _has_task_args:
+                        row_keys = set(row.keys())
+                        p_in = args.get("project_name") if args.get("project_name") is not None else ((row["project_name"] if "project_name" in row_keys else "") or "")
+                        s_in = args.get("sub_project") if args.get("sub_project") is not None else ((row["sub_project"] if "sub_project" in row_keys else "") or "")
+                        p_name, sub_p = split_project_path(str(p_in), str(s_in))
+                        t_stat = str(args.get("task_status") if args.get("task_status") is not None else ((row["task_status"] if "task_status" in row_keys else "") or "")).strip().lower()
+                        prio = str(args.get("priority") if args.get("priority") is not None else ((row["priority"] if "priority" in row_keys else "p2") or "p2")).strip().lower()
+                        gv = str(args.get("gluon_vertex") if args.get("gluon_vertex") is not None else ((row["gluon_vertex"] if "gluon_vertex" in row_keys else "") or "")).strip().lower()
+                        deps_json = json.dumps(normalize_depends_on(args.get("depends_on"))) if args.get("depends_on") is not None else ((row["depends_on_json"] if "depends_on_json" in row_keys else "[]") or "[]")
                         con.execute(
                             "UPDATE memory_notes SET project_name=?, sub_project=?, task_status=?, priority=?, gluon_vertex=?, depends_on_json=? WHERE id=?",
                             (p_name, sub_p, t_stat, prio, gv, deps_json, nid),
                         )
+            except _sqlite3.IntegrityError as exc:
+                return {"ok": False, "error": f"Cannot update memory note {nid}: {exc}"}
             return {"ok": True, "id": nid, "updated": now}
 
         if name == "supersede_memory_note":
@@ -3688,7 +3761,11 @@ def _call_tool_raw(name: str, args: dict):
             new_content = str(args.get("content") or "").strip()
             if not new_title or not new_content:
                 return {"error": "title and content are required"}
-            old_id = int(args["old_note_id"])
+            old_id = _safe_int(args.get("old_note_id"), -1)
+            if old_id < 0:
+                return {"error": f"Invalid old_note_id: {args.get('old_note_id')}"}
+            from .task_board import ensure_task_columns, infer_default_status, normalize_depends_on, split_project_path
+            ensure_task_columns(con)
             with _write_tx(con):
                 old_row = con.execute("SELECT * FROM memory_notes WHERE id=?", (old_id,)).fetchone()
                 if not old_row:
@@ -3700,9 +3777,9 @@ def _call_tool_raw(name: str, args: dict):
                 old_keys = set(old_row.keys())
                 ekey = old_row["entity_key"] if "entity_key" in old_keys else ""
                 old_ws = (old_row["workspace"] if "workspace" in old_keys else None) or "default"
-                old_room = int((old_row["room_id"] if "room_id" in old_keys else 0) or 0)
-                old_omega = int((old_row["omega_tier"] if "omega_tier" in old_keys else 3) or 3)
-                new_tags = _norm_tags(args.get("tags")) or (old_row["tags"] or "")
+                old_room = _safe_int(old_row["room_id"] if "room_id" in old_keys else 0, 0)
+                old_omega = _safe_int(old_row["omega_tier"] if "omega_tier" in old_keys else 3, 3)
+                new_tags = _norm_tags(args.get("tags")) if args.get("tags") is not None else (old_row["tags"] or "")
                 con.execute(
                     "UPDATE memory_notes SET status='superseded', valid_to=COALESCE(valid_to, ?), updated=? WHERE id=?",
                     (now, now, old_id),
@@ -3713,21 +3790,23 @@ def _call_tool_raw(name: str, args: dict):
                 )
                 new_id = cur.lastrowid
                 con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, old_id))
-                from .task_board import ensure_task_columns, infer_default_status, split_project_path
-                ensure_task_columns(con)
                 old_gv = str(old_row["gluon_vertex"] or "") if "gluon_vertex" in old_keys else ""
                 old_ts = str(old_row["task_status"] or "") if "task_status" in old_keys else ""
+                old_prio = str(old_row["priority"] or "p2").strip().lower() if "priority" in old_keys else "p2"
+                old_deps_json = str(old_row["depends_on_json"] or "[]") if "depends_on_json" in old_keys else "[]"
                 if old_gv or old_ts:
                     con.execute("UPDATE memory_notes SET gluon_vertex='was_like', task_status='cancelled' WHERE id=?", (old_id,))
                 p_in = args.get("project_name") if args.get("project_name") is not None else (old_row["project_name"] if "project_name" in old_keys else "")
                 s_in = args.get("sub_project") if args.get("sub_project") is not None else (old_row["sub_project"] if "sub_project" in old_keys else "")
                 p_name, sub_p = split_project_path(str(p_in or ""), str(s_in or ""))
                 new_gv = str(args.get("gluon_vertex") or old_gv or "").strip().lower()
-                new_ts = infer_default_status(new_gv, str(args.get("task_status") or ""))
-                if p_name or sub_p or new_gv or new_ts:
+                new_prio = str(args.get("priority") if args.get("priority") is not None else old_prio).strip().lower()
+                new_deps_json = json.dumps(normalize_depends_on(args.get("depends_on"))) if args.get("depends_on") is not None else old_deps_json
+                new_ts = infer_default_status(new_gv, str(args.get("task_status") if args.get("task_status") is not None else old_ts))
+                if p_name or sub_p or new_gv or new_ts or new_prio != "p2" or new_deps_json not in ("", "[]"):
                     con.execute(
-                        "UPDATE memory_notes SET project_name=?, sub_project=?, gluon_vertex=?, task_status=? WHERE id=?",
-                        (p_name, sub_p, new_gv, new_ts, new_id),
+                        "UPDATE memory_notes SET project_name=?, sub_project=?, gluon_vertex=?, task_status=?, priority=?, depends_on_json=? WHERE id=?",
+                        (p_name, sub_p, new_gv, new_ts, new_prio, new_deps_json, new_id),
                     )
             return {"ok": True, "new_id": new_id, "superseded_id": old_id, "updated": now}
 
@@ -3740,7 +3819,7 @@ def _call_tool_raw(name: str, args: dict):
             entity_key = (args.get("entity_key") or "").strip()
             workspace = (args.get("workspace") or "").strip()
             include_expired = bool(args.get("include_expired", False))
-            lim = min(50, max(1, int(args.get("limit", 20))))
+            lim = min(50, max(1, _safe_int(args.get("limit"), 20)))
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             where, params = ["1=1"], []
             if not include_expired:

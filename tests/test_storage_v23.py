@@ -309,7 +309,9 @@ class TestEmbedAndSpans(unittest.TestCase):
 
                 # Verify chunks.emb stored as 388-byte int8_sym_v1
                 c_rows = con.execute(
-                    "SELECT emb FROM chunks WHERE chat_id='c_388' ORDER BY idx"
+                    "SELECT COALESCE(ce.emb, c.emb) AS emb "
+                    "FROM chunks c LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id "
+                    "WHERE c.chat_id='c_388' ORDER BY c.idx"
                 ).fetchall()
                 self.assertEqual(len(c_rows), 2)
                 for i, r in enumerate(c_rows):

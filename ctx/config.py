@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict
 
@@ -117,7 +118,15 @@ def save_config(cfg: Dict[str, Any]) -> None:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_name, CONFIG_PATH)
+            max_attempts = 5 if os.name == "nt" else 1
+            for attempt in range(max_attempts):
+                try:
+                    os.replace(tmp_name, CONFIG_PATH)
+                    break
+                except PermissionError:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
             _CONFIG_CACHE_KEY = None
             _CONFIG_CACHE_VAL = None
         except Exception:

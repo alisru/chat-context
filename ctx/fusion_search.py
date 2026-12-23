@@ -1020,9 +1020,13 @@ class FourArmFusionEngine:
             )
             prev = agg.get(hit.fusion_key)
             if prev is None:
+                hit.metadata["_edge_weights"] = [weight]
                 agg[hit.fusion_key] = hit
             else:
-                prev.raw_score = max(prev.raw_score, weight) + math.log1p(max(0.0, weight)) * 0.25
+                wlist = prev.metadata.setdefault("_edge_weights", [prev.raw_score])
+                wlist.append(weight)
+                w_sorted = sorted(wlist, reverse=True)
+                prev.raw_score = w_sorted[0] + sum(math.log1p(max(0.0, w)) * 0.25 for w in w_sorted[1:])
 
         ranked = sorted(agg.values(), key=lambda h: h.raw_score, reverse=True)[:limit]
         for idx, h in enumerate(ranked, start=1):

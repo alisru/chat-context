@@ -587,8 +587,10 @@ class OrphanCanvasExtractor(SignalExtractor):
             return []
         m_ws_sql, m_ws_params = self._ws_clause(workspace, "workspace")
         try:
+            mn_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(memory_notes)").fetchall()}
+            tier_clause = " AND COALESCE(LOWER(memory_tier), '') != 'l3_archived'" if "memory_tier" in mn_cols else ""
             m_rows = self.conn.execute(
-                f"SELECT title, content, tags FROM memory_notes WHERE (status IS NULL OR LOWER(status) NOT IN ('archived', 'superseded')){m_ws_sql}",
+                f"SELECT title, content, tags FROM memory_notes WHERE (status IS NULL OR LOWER(status) NOT IN ('archived', 'superseded')){tier_clause}{m_ws_sql}",
                 m_ws_params,
             ).fetchall()
         except sqlite3.OperationalError:
@@ -602,8 +604,8 @@ class OrphanCanvasExtractor(SignalExtractor):
             reasons: list[str] = []
             if not (fp and str(fp).strip()):
                 reasons.append("missing_file_path")
-            cands = [s.strip().lower() for s in (cvid, title, fp) if s and len(str(s).strip()) >= 4]
-            if not any(c in corpus for c in cands):
+            cands = [str(s).strip().lower() for s in (cvid, title, fp) if s and len(str(s).strip()) >= 4]
+            if not any(re.search(rf"(?<!\w){re.escape(c)}(?!\w)", corpus) for c in cands):
                 reasons.append("unreferenced_in_memory")
             if reasons:
                 results.append(
@@ -772,17 +774,24 @@ class IdeaLifecycleAnalyzer:
         except sqlite3.OperationalError:
             rows = []
         candidates: list[IdeaCandidate] = []
+        msgs_by_chat: dict[str, list[str]] = {}
+        cand_cids = [str(r[0]) for r in rows]
+        for i in range(0, len(cand_cids), 400):
+            batch = cand_cids[i : i + 400]
+            ph = ",".join("?" for _ in batch)
+            try:
+                for m_cid, m_text in self.conn.execute(
+                    f"SELECT chat_id, text FROM messages WHERE chat_id IN ({ph}) ORDER BY chat_id ASC, idx ASC",
+                    batch,
+                ).fetchall():
+                    msgs_by_chat.setdefault(str(m_cid), []).append(decompress_text(m_text))
+            except sqlite3.OperationalError:
+                pass
 
         for cid, src, title, upd, n_msgs, ws, tname, row_url in rows:
             dt = _parse_timestamp(upd)
             age_days = max(0.0, (ref_now - dt).total_seconds() / 86400.0) if dt else float(days_quiet)
-            try:
-                m_rows = self.conn.execute(
-                    "SELECT text FROM messages WHERE chat_id = ? ORDER BY idx ASC", (cid,)
-                ).fetchall()
-            except sqlite3.OperationalError:
-                m_rows = []
-            texts = [decompress_text(r[0]) for r in m_rows]
+            texts = msgs_by_chat.get(str(cid), [])
             total_turns = max(int(n_msgs or 0), len(texts))
             combined = "\n".join(texts)
             words = max(1, len(combined.split()))

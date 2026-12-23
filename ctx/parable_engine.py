@@ -1220,8 +1220,6 @@ def _check_ampk_resource_ratio(
         4. Scarcity/Excess ratio: `too + <scarcity/excess_adj/much/many> + (<resource>|to|for)`
         5. Demand-exceeds-supply: `(exceed|outstrip|surpass|exhaust|saturat|overrun|overflow) + <resource>`
     """
-    tokens = [t.lower().strip(".,;:!?\"'()[]{}") for t in tokens]
-    stems = [s.lower().strip(".,;:!?\"'()[]{}") for s in stems]
     token_set = set(tokens)
     n = len(tokens)
 
@@ -2154,7 +2152,7 @@ def run_parable_session(turns: list[dict[str, Any]]) -> dict[str, Any]:
                             continue
 
                         shared_sorted = sorted(shared)
-                        dedup_key = (bucket_name, tuple(shared_sorted), prior["id"], rec["id"])
+                        dedup_key = (bucket_name, tuple(shared_sorted))
                         if dedup_key in seen_tethers:
                             continue
                         prev_best = best_edges.get(dedup_key)

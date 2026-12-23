@@ -11,7 +11,7 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
         "markdown": (
             "1. Start the server (`python -m ctx.server` on `127.0.0.1:8767`) and open the Control Panel or Dashboard.\n"
             "2. Load `extension/chrome_extension` in `chrome://extensions` (Developer mode -> Load unpacked) and refresh your AI tab.\n"
-            "3. Run `python -m ctx.setup_mcp` or connect your MCP client to `/mcp` (use `/mcp/readonly` for `ctx_ro_...` share keys).\n\n"
+            "3. Run `python -m ctx.setup_mcp` (supports `--status` and `--dry-run`) or connect your MCP client to `/mcp` (use `/mcp/readonly` for `ctx_ro_...` share keys).\n\n"
             "First 2-minute check:\n"
             "- Open the side drawer -> **Related** -> check 1-3 chats -> **Insert Pack** (or **Copy Pack**).\n"
             "- Save a Markdown doc or HTML app to Canvas and verify live reload plus version history.\n"
@@ -53,8 +53,9 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             "- If a file is locked or needs review, pass `stage=true` and inspect with `list_staged`, `apply_staged`, or `drop_staged`.\n"
             "- Run targeted tests via `local_dev(mode='run_tests', pattern='test_a.py,test_b.py')`.\n"
             "- Queue a restart after Python edits via `local_dev(mode='restart_server', reason='...')`.\n\n"
-            "Protected files (blocked from `patch_file`):\n"
-            "- `config.json`, `api_token.txt`, `.env`, and `self_dev_config.json`.\n\n"
+            "Protected files & directories (blocked from `patch_file`):\n"
+            "- Files: `config.json`, `api_token.txt`, `.env`, and `self_dev_config.json`.\n"
+            "- Directories: `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, and `data`.\n\n"
             "Windows encoding note:\n"
             "- Always write `config.json` as UTF-8 **without BOM** (Chat Context readers also use `utf-8-sig` defensively)."
         ),

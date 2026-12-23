@@ -85,12 +85,15 @@
         return { type: "codemirror", element: cmContent };
       }
 
-      // 3. ProseMirror / rich document canvas
-      const proseMirror = panel.querySelector(
-        "immersive-editor .ProseMirror[contenteditable='true'], .doc-preview [contenteditable='true'], [contenteditable='true']"
+      // 3. ProseMirror / rich document canvas (restricted to editor containers)
+      const candidates = panel.querySelectorAll(
+        "immersive-editor .ProseMirror[contenteditable='true'], .doc-preview [contenteditable='true'], immersive-editor [contenteditable='true']"
       );
-      if (proseMirror) {
-        return { type: "prosemirror", element: proseMirror };
+      for (const el of candidates) {
+        if (el.closest("header, .title-wrapper, [data-test-id='immersive-title'], [data-test-id='canvas-title'], .comment-input, .chat-input")) {
+          continue;
+        }
+        return { type: "prosemirror", element: el };
       }
 
       // 4. Plain textarea fallback
@@ -207,9 +210,11 @@
           cancelable: true,
         });
 
+        const beforeText = editableEl.innerText ?? editableEl.textContent ?? "";
         const handled = !editableEl.dispatchEvent(pasteEvent);
+        let execOk = true;
         if (!handled) {
-          document.execCommand("insertText", false, newContent);
+          execOk = document.execCommand("insertText", false, newContent);
         }
 
         editableEl.dispatchEvent(
@@ -219,7 +224,9 @@
             bubbles: true,
           })
         );
-        return true;
+        if (handled) return true;
+        const afterText = editableEl.innerText ?? editableEl.textContent ?? "";
+        return Boolean(execOk && (afterText !== beforeText || afterText === newContent));
       } catch (err) {
         console.error("[CanvasPatchBridge] ContentEditable injection failed:", err);
         return false;

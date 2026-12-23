@@ -406,6 +406,7 @@
         </div>
         <button type="button" class="pm-btn primary" id="cv-new-save-btn">Save &amp; Open</button>
         <button type="button" class="pm-btn" id="cv-new-cancel-btn">Cancel</button>
+        <span id="cv-new-err" style="display:none;color:#fca5a5;font-size:12px;"></span>
       </div>
       <div class="cv-split">
         <div class="cv-side">
@@ -420,7 +421,7 @@
             <strong style="color:#f1f5f9;font-size:15px;">Pick a Canvas or HTML App on the left</strong>
             <p style="margin-top:6px;">Every Canvas, Live HTML App, Markdown spec, and MCP-saved document renders directly inside this window with live auto-reload.</p>
           </div>
-          <iframe id="cv-shell-frame" class="sv-iframe" style="display:none;"></iframe>
+          <iframe id="cv-shell-frame" class="sv-iframe" sandbox="allow-scripts" style="display:none;"></iframe>
         </div>
       </div>
     </div>
@@ -5939,13 +5940,8 @@ if (_skillsBtn) {
     }
   });
 
-  // Verbatim Prompt Exporter modal
+  // Verbatim Prompt Exporter modal (routed to System -> Exports & Prompts via shell controller)
   const peModal = document.getElementById('prompt-export-modal');
-  document.getElementById('btn-export-my-prompts')?.addEventListener('click', () => {
-    document.getElementById('export-all-menu')?.classList.remove('open');
-    peModal.classList.add('open');
-    document.getElementById('pe-in-query')?.focus();
-  });
   document.getElementById('pe-btn-close')?.addEventListener('click', () => peModal.classList.remove('open'));
   document.getElementById('pe-btn-run')?.addEventListener('click', async () => {
     const q = (document.getElementById('pe-in-query')?.value || '').trim();
@@ -5996,8 +5992,10 @@ if (_skillsBtn) {
     return r.json();
   }
 
+  let _rtBarInFlight = false;
   async function refreshRuntimeBar() {
-    if (document.hidden) return;
+    if (document.hidden || _rtBarInFlight) return;
+    _rtBarInFlight = true;
     try {
       const r = await api('/api/control-panel/status', { cache: 'no-store', timeoutMs: 8000 });
       if (!r.ok) return;
@@ -6026,7 +6024,9 @@ if (_skillsBtn) {
       }
       const togBtn = document.getElementById('rt-tunnel-toggle-btn');
       if (togBtn) togBtn.textContent = _rtTunnelOn ? 'Stop Tunnel' : 'Start Tunnel';
-    } catch (_) {}
+    } catch (_) {} finally {
+      _rtBarInFlight = false;
+    }
   }
 
   async function loadDevSettingsUI() {
@@ -6287,7 +6287,7 @@ if (_skillsBtn) {
             if (j && j.ok) return;
           }
         } catch (_) {}
-        window.open(fallbackUrl, '_blank');
+        window.open(fallbackUrl, '_blank', 'noopener,noreferrer');
       };
       box.append(row);
     });
@@ -6759,6 +6759,7 @@ if (_skillsBtn) {
 
   // Route Export My Prompts menu item cleanly to System -> Exports & Prompts
   document.getElementById('btn-export-my-prompts')?.addEventListener('click', () => {
+    document.getElementById('export-all-menu')?.classList.remove('open');
     setTimeout(() => {
       switchAppView('system', 'exports');
       document.getElementById('pe-in-query')?.focus();
@@ -6774,10 +6775,21 @@ if (_skillsBtn) {
     const dims = (item.width && item.height) ? ` · ${item.width}x${item.height}` : '';
     document.getElementById('img-lb-meta').textContent =
       `${item.alt_text || item.id} (${(item.role || 'ai').toUpperCase()} · ${item.size_human || ''}${dims})${chatLabel ? ' · ' + chatLabel : ''}`;
-    document.getElementById('img-lb-orig').href = item.url + '?download=1';
-    document.getElementById('img-lb-png').href = item.url + '?fmt=png&download=1';
-    document.getElementById('img-lb-jpg').href = item.url + '?fmt=jpg&download=1';
-    document.getElementById('img-lb-webp').href = item.url + '?fmt=webp&download=1';
+    const mkDlUrl = (fmt) => {
+      try {
+        const u = new URL(item.url, location.origin);
+        if (fmt) u.searchParams.set('fmt', fmt);
+        u.searchParams.set('download', '1');
+        return u.pathname + u.search + u.hash;
+      } catch (_) {
+        const sep = String(item.url || '').includes('?') ? '&' : '?';
+        return item.url + sep + (fmt ? `fmt=${encodeURIComponent(fmt)}&` : '') + 'download=1';
+      }
+    };
+    document.getElementById('img-lb-orig').href = mkDlUrl('');
+    document.getElementById('img-lb-png').href = mkDlUrl('png');
+    document.getElementById('img-lb-jpg').href = mkDlUrl('jpg');
+    document.getElementById('img-lb-webp').href = mkDlUrl('webp');
     lb.classList.add('open');
   };
   document.getElementById('img-lb-close')?.addEventListener('click', lbClose);
@@ -6820,8 +6832,13 @@ if (_skillsBtn) {
         cpBtn.className = 'rt-btn green';
         cpBtn.textContent = 'Copy Baton Prompt';
         cpBtn.onclick = async () => {
-          await copyToClipboard(brief);
-          cpBtn.textContent = '✓ Copied!';
+          try {
+            await copyToClipboard(brief);
+            cpBtn.textContent = '✓ Copied!';
+          } catch (err) {
+            console.error('Copy baton prompt failed:', err);
+            cpBtn.textContent = 'Copy failed';
+          }
           setTimeout(() => { cpBtn.textContent = 'Copy Baton Prompt'; }, 1500);
         };
         btns.append(cpBtn);
@@ -6841,9 +6858,18 @@ if (_skillsBtn) {
   });
 
   // ── 2. Canvases & Hosted Apps View ──
+  let _cvListSig = '';
+  let _cvLoadInFlight = false;
   function renderShellCanvases() {
     const listEl = document.getElementById('cv-shell-list');
     if (!listEl) return;
+    if (!listEl.dataset.delegated) {
+      listEl.dataset.delegated = '1';
+      listEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('.cv-row');
+        if (btn && btn.dataset.cid) openShellCanvas(btn.dataset.cid);
+      });
+    }
     const q = (document.getElementById('cv-shell-filter')?.value || '').trim().toLowerCase();
     const filtered = cvItems.filter(it => {
       if (cvTypeFilter !== 'all' && it.type !== cvTypeFilter) return false;
@@ -6851,18 +6877,24 @@ if (_skillsBtn) {
       return [it.title, it.id, it.type].some(v => String(v || '').toLowerCase().includes(q));
     });
     if (!filtered.length) {
-      listEl.innerHTML = '<p class="dim" style="padding:8px;font-size:12px;">No canvases match.</p>';
+      if (_cvListSig !== '__empty__') {
+        _cvListSig = '__empty__';
+        listEl.innerHTML = '<p class="dim" style="padding:8px;font-size:12px;">No canvases match.</p>';
+      }
       return;
     }
-    listEl.innerHTML = filtered.map(it => `
+    const sig = filtered.map(it => `${it.id}:${it.title || ''}:${it.type || ''}:${it.line_count || 0}:${String(it.content_hash || '').slice(0, 7)}`).join('|');
+    if (sig !== _cvListSig) {
+      _cvListSig = sig;
+      listEl.innerHTML = filtered.map(it => `
       <button type="button" class="cv-row ${it.id === activeCvId ? 'active' : ''}" data-cid="${escH(it.id)}">
         <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escH(it.title || it.id)}</span>
         <span style="font-size:10px;color:#7dd3fc;">${escH((it.type || 'doc').toUpperCase())} · ${it.line_count || 0}L · #${escH(String(it.content_hash || '').slice(0, 7))}</span>
       </button>
     `).join('');
-    listEl.querySelectorAll('.cv-row').forEach(btn => {
-      btn.addEventListener('click', () => openShellCanvas(btn.dataset.cid));
-    });
+    } else {
+      listEl.querySelectorAll('.cv-row').forEach(b => b.classList.toggle('active', b.dataset.cid === activeCvId));
+    }
   }
 
   function openShellCanvas(cid) {
@@ -6876,11 +6908,14 @@ if (_skillsBtn) {
       fr.src = '/app/' + encodeURIComponent(cid);
     }
     if (popBtn) popBtn.disabled = false;
-    renderShellCanvases();
+    const listEl = document.getElementById('cv-shell-list');
+    if (listEl) listEl.querySelectorAll('.cv-row').forEach(b => b.classList.toggle('active', b.dataset.cid === activeCvId));
   }
 
   let _lastSeenActSeq = 0;
   async function loadShellCanvases() {
+    if (_cvLoadInFlight) return;
+    _cvLoadInFlight = true;
     try {
       const [appsR, stR] = await Promise.all([
         api('/api/apps?limit=200').then(r => r.json()),
@@ -6904,7 +6939,9 @@ if (_skillsBtn) {
           openShellCanvas(ev.canvas_id);
         }
       }
-    } catch (_) {}
+    } catch (_) {} finally {
+      _cvLoadInFlight = false;
+    }
   }
 
   function syncCanvasAutoPopoutToggle() {
@@ -6933,37 +6970,48 @@ if (_skillsBtn) {
     try {
       const r = await api('/api/app/' + encodeURIComponent(activeCvId) + '/open-popup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const j = await r.json();
-      if (!j.ok) window.open('/app/' + encodeURIComponent(activeCvId), '_blank');
+      if (!j.ok) window.open('/app/' + encodeURIComponent(activeCvId), '_blank', 'noopener,noreferrer');
     } catch (_) {
-      window.open('/app/' + encodeURIComponent(activeCvId), '_blank');
+      window.open('/app/' + encodeURIComponent(activeCvId), '_blank', 'noopener,noreferrer');
     }
   });
   document.getElementById('cv-shell-new-btn')?.addEventListener('click', () => {
     document.getElementById('cv-shell-create-bar')?.classList.toggle('open');
+    const errEl = document.getElementById('cv-new-err');
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
     document.getElementById('cv-new-title')?.focus();
   });
   document.getElementById('cv-new-cancel-btn')?.addEventListener('click', () => {
+    const errEl = document.getElementById('cv-new-err');
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
     document.getElementById('cv-shell-create-bar')?.classList.remove('open');
   });
   document.getElementById('cv-new-save-btn')?.addEventListener('click', async () => {
     const title = (document.getElementById('cv-new-title')?.value || '').trim();
     const content = document.getElementById('cv-new-content')?.value || '';
     const type = document.getElementById('cv-new-type')?.value || '';
-    if (!title || !content) return;
+    const errEl = document.getElementById('cv-new-err');
+    const showErr = (m) => { if (errEl) { errEl.textContent = m; errEl.style.display = 'inline'; } };
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+    if (!title || !content) { showErr('Title and content are required.'); return; }
     try {
       const r = await api('/api/apps/save', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, content, artifact_type: type }),
       });
       const d = await r.json();
-      if (d.canvas_id) {
-        document.getElementById('cv-new-title').value = '';
-        document.getElementById('cv-new-content').value = '';
-        document.getElementById('cv-shell-create-bar')?.classList.remove('open');
-        await loadShellCanvases();
-        openShellCanvas(d.canvas_id);
+      if (!r.ok || !d.canvas_id) {
+        showErr('Save failed: ' + (d.error || d.detail || ('HTTP ' + r.status)));
+        return;
       }
-    } catch (_) {}
+      document.getElementById('cv-new-title').value = '';
+      document.getElementById('cv-new-content').value = '';
+      document.getElementById('cv-shell-create-bar')?.classList.remove('open');
+      await loadShellCanvases();
+      openShellCanvas(d.canvas_id);
+    } catch (err) {
+      showErr('Save failed: ' + (err?.message || err));
+    }
   });
   setInterval(() => { if (!document.hidden && activeNav === 'canvases') loadShellCanvases(); }, 5000);
 
@@ -6977,17 +7025,53 @@ if (_skillsBtn) {
     const orphans = (radarData?.orphan_canvases || radarData?.orphans || []);
 
     if (chipsEl) {
+      if (!chipsEl.dataset.delegated) {
+        chipsEl.dataset.delegated = '1';
+        chipsEl.addEventListener('click', (e) => {
+          const b = e.target.closest('button[data-src]');
+          if (b) { radarSrcFilter = b.dataset.src || 'all'; renderTriage(); }
+        });
+      }
       const counts = { all: loops.length };
       loops.forEach(it => { const s = String(it.source || 'other').toLowerCase(); counts[s] = (counts[s] || 0) + 1; });
       chipsEl.innerHTML = Object.entries(counts).map(([k, v]) =>
         `<button type="button" class="sv-tab ${radarSrcFilter === k ? 'active' : ''}" data-src="${escH(k)}">${escH(k === 'all' ? 'All' : k)} (${v})</button>`
       ).join('');
-      chipsEl.querySelectorAll('button').forEach(b => {
-        b.onclick = () => { radarSrcFilter = b.dataset.src || 'all'; renderTriage(); };
-      });
     }
 
     if (loopsEl) {
+      if (!loopsEl.dataset.delegated) {
+        loopsEl.dataset.delegated = '1';
+        loopsEl.addEventListener('click', async (e) => {
+          const openBtn = e.target.closest('[data-open-chat]');
+          if (openBtn) { window.__ccOpenChatFromIframe(openBtn.dataset.openChat); return; }
+          const doneBtn = e.target.closest('[data-triage-done]');
+          if (doneBtn) {
+            try {
+              const r = await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: doneBtn.dataset.triageDone, state: 'done' }) });
+              if (!r.ok) throw new Error('HTTP ' + r.status);
+              await loadTriage();
+            } catch (err) {
+              console.error('Triage done failed:', err);
+              doneBtn.textContent = 'Failed';
+              setTimeout(() => { doneBtn.textContent = 'Done'; }, 1800);
+            }
+            return;
+          }
+          const snzBtn = e.target.closest('[data-triage-snooze]');
+          if (snzBtn) {
+            try {
+              const r = await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: snzBtn.dataset.triageSnooze, state: 'snooze', snooze_days: 3 }) });
+              if (!r.ok) throw new Error('HTTP ' + r.status);
+              await loadTriage();
+            } catch (err) {
+              console.error('Triage snooze failed:', err);
+              snzBtn.textContent = 'Failed';
+              setTimeout(() => { snzBtn.textContent = 'Snooze 3d'; }, 1800);
+            }
+          }
+        });
+      }
       const filt = loops.filter(it => {
         if (radarSrcFilter !== 'all' && String(it.source || '').toLowerCase() !== radarSrcFilter) return false;
         if (!q) return true;
@@ -7008,18 +7092,16 @@ if (_skillsBtn) {
           </div>
         </div>`;
       }).join('') : '<p class="dim">No matching open loops.</p>';
-      loopsEl.querySelectorAll('[data-open-chat]').forEach(b => b.onclick = () => window.__ccOpenChatFromIframe(b.dataset.openChat));
-      loopsEl.querySelectorAll('[data-triage-done]').forEach(b => b.onclick = async () => {
-        await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: b.dataset.triageDone, state: 'done' }) });
-        loadTriage();
-      });
-      loopsEl.querySelectorAll('[data-triage-snooze]').forEach(b => b.onclick = async () => {
-        await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: b.dataset.triageSnooze, state: 'snooze', snooze_days: 3 }) });
-        loadTriage();
-      });
     }
 
     if (orphEl) {
+      if (!orphEl.dataset.delegated) {
+        orphEl.dataset.delegated = '1';
+        orphEl.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-open-cv]');
+          if (b) window.__ccOpenCanvasFromIframe(b.dataset.openCv);
+        });
+      }
       orphEl.innerHTML = orphans.length ? orphans.map(o => {
         const oid = o.id || o.canvas_id || '';
         return `<div class="triage-card">
@@ -7031,7 +7113,6 @@ if (_skillsBtn) {
           ${oid ? `<div><button type="button" class="rt-btn blue" data-open-cv="${escH(oid)}">Open in Canvases</button></div>` : ''}
         </div>`;
       }).join('') : '<p class="dim">No orphan canvases found.</p>';
-      orphEl.querySelectorAll('[data-open-cv]').forEach(b => b.onclick = () => window.__ccOpenCanvasFromIframe(b.dataset.openCv));
     }
   }
 
@@ -7060,12 +7141,14 @@ if (_skillsBtn) {
         badge.className = 'rt-pill ' + (d.status === 'ok' ? 'ok' : 'warn');
       }
       const checks = d.checks || d.items || [];
-      if (Array.isArray(checks) && checks.length) {
-        body.innerHTML = `<div class="sv-grid" style="padding:0;">${checks.map(c =>
-          `<div class="sv-card"><div class="sv-card-title">${escH(c.name || c.check || 'Check')}</div><div class="rt-pill ${c.ok || c.status === 'ok' ? 'ok' : 'warn'}">${escH(c.status || (c.ok ? 'ok' : 'warn'))}</div><div class="sv-card-desc">${escH(c.detail || c.message || '')}</div></div>`
-        ).join('')}</div>`;
-      } else {
-        body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2))}</pre>`;
+      if (body) {
+        if (Array.isArray(checks) && checks.length) {
+          body.innerHTML = `<div class="sv-grid" style="padding:0;">${checks.map(c =>
+            `<div class="sv-card"><div class="sv-card-title">${escH(c.name || c.check || 'Check')}</div><div class="rt-pill ${c.ok || c.status === 'ok' ? 'ok' : 'warn'}">${escH(c.status || (c.ok ? 'ok' : 'warn'))}</div><div class="sv-card-desc">${escH(c.detail || c.message || '')}</div></div>`
+          ).join('')}</div>`;
+        } else {
+          body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2))}</pre>`;
+        }
       }
     } catch (err) {
       if (body) body.innerHTML = `<p class="dim">Doctor error: ${escH(err?.message || err)}</p>`;
@@ -7081,19 +7164,21 @@ if (_skillsBtn) {
     try {
       const d = await (await api('/api/council' + (q ? '?q=' + encodeURIComponent(q) : ''))).json();
       const clusters = d.clusters || d.sessions || d.topics || [];
-      if (Array.isArray(clusters) && clusters.length) {
-        body.innerHTML = clusters.slice(0, 20).map(cl => {
-          const chats = cl.chats || [];
-          return `<div class="triage-card" style="margin-bottom:8px;">
-            <strong style="color:#f8fafc;">${escH(cl.topic || cl.label || 'Parallel Topic')}</strong>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${chats.map(ch => `<button type="button" class="rt-btn blue" data-ccid="${escH(ch.id || ch.chat_id || '')}">${escH((ch.source || 'ai').toUpperCase())}: ${escH((ch.title || ch.id || '').slice(0, 44))}</button>`).join('')}
-            </div>
-          </div>`;
-        }).join('');
-        body.querySelectorAll('[data-ccid]').forEach(b => b.onclick = () => { if (b.dataset.ccid) window.__ccOpenChatFromIframe(b.dataset.ccid); });
-      } else {
-        body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2).slice(0, 4000))}</pre>`;
+      if (body) {
+        if (Array.isArray(clusters) && clusters.length) {
+          body.innerHTML = clusters.slice(0, 20).map(cl => {
+            const chats = cl.chats || [];
+            return `<div class="triage-card" style="margin-bottom:8px;">
+              <strong style="color:#f8fafc;">${escH(cl.topic || cl.label || 'Parallel Topic')}</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${chats.map(ch => `<button type="button" class="rt-btn blue" data-ccid="${escH(ch.id || ch.chat_id || '')}">${escH((ch.source || 'ai').toUpperCase())}: ${escH((ch.title || ch.id || '').slice(0, 44))}</button>`).join('')}
+              </div>
+            </div>`;
+          }).join('');
+          body.querySelectorAll('[data-ccid]').forEach(b => b.onclick = () => { if (b.dataset.ccid) window.__ccOpenChatFromIframe(b.dataset.ccid); });
+        } else {
+          body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2).slice(0, 4000))}</pre>`;
+        }
       }
     } catch (err) {
       if (body) body.innerHTML = `<p class="dim">Council error: ${escH(err?.message || err)}</p>`;
@@ -7102,24 +7187,17 @@ if (_skillsBtn) {
   document.getElementById('an-council-run')?.addEventListener('click', runShellCouncil);
 
   // ── 5. Scribe Workspace ──
+  let _scribeListFiltered = [];
+  let _scribeListSig = '';
   function renderShellScribeList() {
     const listEl = document.getElementById('sc-shell-list');
     if (!listEl) return;
-    const q = (document.getElementById('sc-shell-filter')?.value || '').trim().toLowerCase();
-    const filt = scribeShellItems.filter(e => !q || [e.title, e.text, e.site, e.url].some(v => String(v || '').toLowerCase().includes(q)));
-    if (!filt.length) {
-      listEl.innerHTML = '<p class="dim" style="font-size:12px;padding:8px;">No Auto-Scribe entries found.</p>';
-      return;
-    }
-    listEl.innerHTML = filt.map((e, i) => `
-      <button type="button" class="cv-row" data-si="${i}">
-        <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escH(e.title || (e.text || '').slice(0, 46) || e.id)}</span>
-        <span style="font-size:10px;color:${e.status === 'posted' ? '#34d399' : '#c084fc'};">${escH((e.site || 'web').toUpperCase())} · ${escH((e.status || 'draft').toUpperCase())} · ${escH((e.updated || '').slice(0, 10))}</span>
-      </button>
-    `).join('');
-    listEl.querySelectorAll('[data-si]').forEach(b => {
-      b.onclick = () => {
-        const entry = filt[Number(b.dataset.si)];
+    if (!listEl.dataset.delegated) {
+      listEl.dataset.delegated = '1';
+      listEl.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-si]');
+        if (!b) return;
+        const entry = _scribeListFiltered[Number(b.dataset.si)];
         const reader = document.getElementById('sc-shell-reader');
         if (!entry || !reader) return;
         reader.replaceChildren();
@@ -7139,23 +7217,59 @@ if (_skillsBtn) {
         const cp = document.createElement('button');
         cp.className = 'rt-btn';
         cp.textContent = 'Copy Text';
-        cp.onclick = async () => { await copyToClipboard(entry.text || ''); cp.textContent = '✓ Copied'; setTimeout(() => { cp.textContent = 'Copy Text'; }, 1400); };
+        cp.onclick = async () => {
+          try {
+            await copyToClipboard(entry.text || '');
+            cp.textContent = '✓ Copied';
+          } catch (err) {
+            console.error('Copy Auto-Scribe text failed:', err);
+            cp.textContent = 'Copy failed';
+          }
+          setTimeout(() => { cp.textContent = 'Copy Text'; }, 1400);
+        };
         const del = document.createElement('button');
         del.className = 'rt-btn red';
         del.textContent = 'Delete';
         del.onclick = async () => {
           if (!confirm('Delete this Auto-Scribe entry?')) return;
-          await api('/api/scribe/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: entry.id }) });
-          loadShellScribe();
-          reader.innerHTML = '<p class="dim">Entry deleted.</p>';
+          try {
+            const r = await api('/api/scribe/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: entry.id }) });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            await loadShellScribe();
+            reader.innerHTML = '<p class="dim">Entry deleted.</p>';
+          } catch (err) {
+            console.error('Delete Auto-Scribe entry failed:', err);
+            del.textContent = 'Delete failed';
+            setTimeout(() => { del.textContent = 'Delete'; }, 1800);
+          }
         };
         bar.append(cp, del);
         const body = document.createElement('div');
         body.className = 'msg';
         body.textContent = entry.text || '';
         reader.append(h, bar, body);
-      };
-    });
+      });
+    }
+    const q = (document.getElementById('sc-shell-filter')?.value || '').trim().toLowerCase();
+    const filt = scribeShellItems.filter(e => !q || [e.title, e.text, e.site, e.url].some(v => String(v || '').toLowerCase().includes(q)));
+    _scribeListFiltered = filt;
+    if (!filt.length) {
+      if (_scribeListSig !== '__empty__') {
+        _scribeListSig = '__empty__';
+        listEl.innerHTML = '<p class="dim" style="font-size:12px;padding:8px;">No Auto-Scribe entries found.</p>';
+      }
+      return;
+    }
+    const sig = filt.map(e => `${e.id}:${e.status || ''}:${e.updated || ''}:${e.title || ''}`).join('|');
+    if (sig !== _scribeListSig) {
+      _scribeListSig = sig;
+      listEl.innerHTML = filt.map((e, i) => `
+      <button type="button" class="cv-row" data-si="${i}">
+        <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escH(e.title || (e.text || '').slice(0, 46) || e.id)}</span>
+        <span style="font-size:10px;color:${e.status === 'posted' ? '#34d399' : '#c084fc'};">${escH((e.site || 'web').toUpperCase())} · ${escH((e.status || 'draft').toUpperCase())} · ${escH((e.updated || '').slice(0, 10))}</span>
+      </button>
+    `).join('');
+    }
   }
 
   async function loadShellScribe() {
@@ -7491,19 +7605,40 @@ if (_skillsBtn) {
       box.style.display = 'none';
       btn.onclick = async () => {
         if (box.style.display === 'block') { box.style.display = 'none'; btn.textContent = 'View / Copy SKILL.md'; return; }
-        const detail = await (await api('/api/skills/' + encodeURIComponent(s.name))).json();
-        box.replaceChildren();
-        const cp = document.createElement('button');
-        cp.className = 'rt-btn green';
-        cp.style.marginBottom = '6px';
-        cp.textContent = 'Copy SKILL.md';
-        cp.onclick = async () => { await copyToClipboard(detail.content || ''); cp.textContent = '✓ Copied'; setTimeout(() => { cp.textContent = 'Copy SKILL.md'; }, 1400); };
-        const pre = document.createElement('pre');
-        pre.style.cssText = 'white-space:pre-wrap;font-size:11px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:300px;overflow:auto;';
-        pre.textContent = detail.content || '';
-        box.append(cp, pre);
-        box.style.display = 'block';
-        btn.textContent = 'Hide SKILL.md';
+        try {
+          const res = await api('/api/skills/' + encodeURIComponent(s.name));
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const detail = await res.json();
+          box.replaceChildren();
+          const cp = document.createElement('button');
+          cp.className = 'rt-btn green';
+          cp.style.marginBottom = '6px';
+          cp.textContent = 'Copy SKILL.md';
+          cp.onclick = async () => {
+            try {
+              await copyToClipboard(detail.content || '');
+              cp.textContent = '✓ Copied';
+            } catch (err) {
+              console.error('Copy SKILL.md failed:', err);
+              cp.textContent = 'Copy failed';
+            }
+            setTimeout(() => { cp.textContent = 'Copy SKILL.md'; }, 1400);
+          };
+          const pre = document.createElement('pre');
+          pre.style.cssText = 'white-space:pre-wrap;font-size:11px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:300px;overflow:auto;';
+          pre.textContent = detail.content || '';
+          box.append(cp, pre);
+          box.style.display = 'block';
+          btn.textContent = 'Hide SKILL.md';
+        } catch (err) {
+          console.error('Load SKILL.md failed:', err);
+          box.replaceChildren();
+          const errP = document.createElement('p');
+          errP.style.cssText = 'color:#fca5a5;font-size:12px;margin:4px 0 0;';
+          errP.textContent = 'Failed to load SKILL.md: ' + (err?.message || err);
+          box.append(errP);
+          box.style.display = 'block';
+        }
       };
       top.append(nm, btn);
       card.append(top);

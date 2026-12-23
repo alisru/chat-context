@@ -18,14 +18,14 @@ from pathlib import Path
 
 from .config import get_git_config, get_gdrive_config
 from .sync_setup_helper import resolve_tool
-from .db import CANVASES_DIR, ROOT
+from .db import CANVASES_DIR, DATA_ROOT, ROOT
 
 SYNC_DELAY = 180  # seconds of quiet after auto-edits before batch-pushing to Git/Drive
 MAX_WORKING_FILES = 10  # keep copies of the last 10 working canvases cached locally
 BATCH_FLUSH_COUNT = 5   # auto-flush if 5+ dirty working files accumulate
-GDOCS_STAGING_DIR = ROOT / "drawing_board" / "gdocs_staging"
-WORKING_CACHE_DIR = ROOT / "data" / "working_cache"
-SYNC_QUEUE_PATH = ROOT / "data" / "sync_queue.json"
+GDOCS_STAGING_DIR = DATA_ROOT / "drawing_board" / "gdocs_staging"
+WORKING_CACHE_DIR = DATA_ROOT / "data" / "working_cache"
+SYNC_QUEUE_PATH = DATA_ROOT / "data" / "sync_queue.json"
 _SYNC_STATE_LOCK = threading.Lock()
 
 _RCLONE_COMMON_FLAGS = [

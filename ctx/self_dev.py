@@ -349,7 +349,7 @@ def load_self_dev_config(root_dir: Path | None = None) -> dict[str, Any]:
     p = _config_path(root_dir)
     if p.is_file():
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 cfg.update(raw)
         except Exception:
@@ -360,7 +360,7 @@ def load_self_dev_config(root_dir: Path | None = None) -> dict[str, Any]:
         main_cfg_path = base / "config.json"
         if main_cfg_path.is_file():
             try:
-                main_raw = json.loads(main_cfg_path.read_text(encoding="utf-8"))
+                main_raw = json.loads(main_cfg_path.read_text(encoding="utf-8-sig"))
                 if isinstance(main_raw, dict) and isinstance(main_raw.get("writable_folders"), list):
                     seen: set[str] = set()
                     merged_w: list[str] = []
@@ -387,7 +387,7 @@ def save_self_dev_config(cfg: dict[str, Any], root_dir: Path | None = None) -> d
     p.parent.mkdir(parents=True, exist_ok=True)
     merged = load_self_dev_config(root_dir)
     merged.update(cfg)
-    p.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    _atomic_write_text(p, json.dumps(merged, indent=2))
     return merged
 
 
@@ -1647,7 +1647,7 @@ def write_server_state(
         "port": int(port) if port is not None else int(os.environ.get("CHAT_CONTEXT_PORT") or 8767),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
     }
-    state_path = repo / "data" / "server_state.json"
+    state_path = _resolve_server_state_path(repo)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(state_path, json.dumps(payload, indent=2, ensure_ascii=False))
     return payload
@@ -1662,13 +1662,19 @@ def _resolve_server_state_path(root_dir: Path | None = None) -> Path:
     return repo / "data" / "server_state.json"
 
 
-def _waiting_room_bypassed_for_tests() -> bool:
+def _waiting_room_bypassed_for_tests(root_dir: Path | None = None) -> bool:
     """Return True when running inside a unittest subprocess unless explicitly disabled."""
     raw = str(os.environ.get("CHAT_CONTEXT_SKIP_WAITING_ROOM") or "").strip().lower()
     if raw in ("1", "true", "yes", "on"):
         return True
     if raw in ("0", "false", "no", "off"):
         return False
+    if root_dir is not None:
+        try:
+            if Path(root_dir).resolve() != ROOT_DIR.resolve():
+                return False
+        except OSError:
+            pass
     if os.environ.get("CHAT_CONTEXT_UNITTEST") == "1":
         return True
     # Also detect pytest/unittest test runners if env wasn't explicitly set
@@ -1734,7 +1740,7 @@ def wait_for_server_ready(
     import urllib.request
 
     repo = Path(root_dir or ROOT_DIR).resolve()
-    if _waiting_room_bypassed_for_tests():
+    if _waiting_room_bypassed_for_tests(root_dir=root_dir):
         return {
             "ok": True,
             "state": "test_isolated",
@@ -2012,7 +2018,7 @@ def request_server_restart(reason: str = "", root_dir: Path | None = None) -> di
         prev_seq = 0
         if sig_path.is_file():
             try:
-                prev_seq = int(json.loads(sig_path.read_text(encoding="utf-8")).get("seq", 0))
+                prev_seq = int(json.loads(sig_path.read_text(encoding="utf-8-sig")).get("seq", 0))
             except Exception:
                 prev_seq = 0
 
@@ -2031,7 +2037,7 @@ def read_restart_signal(root_dir: Path | None = None) -> dict[str, Any] | None:
     if not sig_path.is_file():
         return None
     try:
-        data = json.loads(sig_path.read_text(encoding="utf-8"))
+        data = json.loads(sig_path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -2469,7 +2475,15 @@ def git_diff(path: str | Path | None = None, ref: str = "", max_chars: int = 320
     target_ref = (ref or "").strip()
     args = ["diff"]
     if target_ref:
-        if not _SAFE_REF_RE.match(target_ref) or ".." in target_ref or target_ref.startswith("-"):
+        sep = "..." if "..." in target_ref else (".." if ".." in target_ref else "")
+        if sep:
+            parts = target_ref.split(sep)
+            if len(parts) != 2 or not all(
+                p and not p.startswith("-") and ".." not in p and _SAFE_REF_RE.match(p)
+                for p in parts
+            ):
+                return {"ok": False, "error": f"Invalid git ref: {target_ref!r}"}
+        elif not _SAFE_REF_RE.match(target_ref) or target_ref.startswith("-"):
             return {"ok": False, "error": f"Invalid git ref: {target_ref!r}"}
         args.append(target_ref)
     r = _run_git(repo, args)
@@ -3006,7 +3020,16 @@ def setup_app_shortcuts(
         if not tgt_p.is_absolute():
             tgt_p = dest_dir / tgt_p
         tgt_p = tgt_p.resolve()
-        sc_ico = Path(str(sc.get("icon") or "")).resolve() if str(sc.get("icon") or "").strip() else ico
+        raw_ico = str(sc.get("icon") or "").strip()
+        if raw_ico:
+            sc_ico_p = Path(raw_ico)
+            if not sc_ico_p.is_absolute():
+                sc_ico_p = dest_dir / sc_ico_p
+            sc_ico = sc_ico_p.resolve()
+            if not sc_ico.is_file():
+                return {"ok": False, "error": f"shortcuts[{idx}] icon file not found: {sc_ico}"}
+        else:
+            sc_ico = ico
         planned.append({
             "name": lnk_name,
             "lnk_path": lnk_path,

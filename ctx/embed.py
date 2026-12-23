@@ -104,7 +104,32 @@ def _embed_via_worker(texts_list: list[str]) -> np.ndarray | None:
             assert proc.stdin is not None and proc.stdout is not None
             proc.stdin.write(json.dumps({"op": "embed", "texts": texts_list}) + "\n")
             proc.stdin.flush()
-            raw = proc.stdout.readline()
+            timeout_s = max(
+                5.0,
+                float(os.environ.get("CHAT_CONTEXT_EMBED_TIMEOUT_SECONDS", "60") or 60.0),
+            )
+            read_done = threading.Event()
+            read_box: list[str] = []
+            read_err: list[BaseException] = []
+
+            def _read_resp(stdout_obj=proc.stdout) -> None:
+                try:
+                    read_box.append(stdout_obj.readline())
+                except BaseException as exc:
+                    read_err.append(exc)
+                finally:
+                    read_done.set()
+
+            threading.Thread(
+                target=_read_resp,
+                name="embed-worker-read",
+                daemon=True,
+            ).start()
+            if not read_done.wait(timeout=timeout_s):
+                raise TimeoutError(f"embed_worker readline timed out after {timeout_s:.1f}s")
+            if read_err:
+                raise read_err[0]
+            raw = read_box[0] if read_box else ""
             if not raw:
                 raise RuntimeError("embed_worker closed stdout unexpectedly")
             resp = json.loads(raw)

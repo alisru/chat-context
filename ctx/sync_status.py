@@ -7,6 +7,8 @@ import sqlite3
 import time
 from typing import Any
 
+from .storage_codec import decompress_text
+
 
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -76,13 +78,13 @@ def _snippet_matches_recent(con: sqlite3.Connection, chat_id: str, snippet: str)
         (chat_id,),
     ).fetchall()
     total = con.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (chat_id,)).fetchone()[0]
-    latest_preview = str(rows[0][2])[:140] if rows else ""
+    latest_preview = decompress_text(rows[0][2])[:140] if rows else ""
     needle = _norm_text(snippet)
     if not needle:
         return (total > 0, int(total), latest_preview)
     probe = needle[:120]
     for _idx, _role, txt in rows:
-        hay = _norm_text(txt)
+        hay = _norm_text(decompress_text(txt))
         if not hay:
             continue
         if probe in hay or hay in probe or (len(probe) >= 24 and probe[:48] in hay):

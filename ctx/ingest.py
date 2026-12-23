@@ -464,10 +464,14 @@ def ingest_file(con, file_path: Path):
     """Ingest a single chatlog file (Gemini, ChatGPT, Claude, JSON)."""
     mtime = file_path.stat().st_mtime
     file_name = file_path.name
-    file_id = "file-" + hashlib.sha1(file_name.encode()).hexdigest()[:16]
+    try:
+        norm_path = str(file_path.resolve()).replace("\\", "/").lower()
+    except OSError:
+        norm_path = str(file_path).replace("\\", "/").lower()
+    file_id = "file-" + hashlib.sha1(norm_path.encode("utf-8", errors="replace")).hexdigest()[:16]
 
     # Fast skip check BEFORE opening and parsing file
-    row = con.execute("SELECT src_mtime FROM chats WHERE id=? OR src_path=?", (file_id, file_name)).fetchone()
+    row = con.execute("SELECT src_mtime FROM chats WHERE id=? OR src_path=?", (file_id, str(file_path.resolve()) if file_path.exists() else file_name)).fetchone()
     if row and row["src_mtime"] is not None and row["src_mtime"] >= mtime:
         return None, "unchanged"
 
@@ -674,16 +678,24 @@ def merge_messages(existing_msgs: list, incoming_msgs: list) -> list:
 
     # Case 3b: Fuzzy anchor alignment when a turn inside the visible DOM window mutated slightly
     # Also handles scrolled-up windows that end before the existing tail (match_len = min(span, len(in_keys))).
+    _sim_cache: dict[tuple[str, str, float], bool] = {}
+
     def _quick_similar(a: str, b: str, threshold: float) -> bool:
-        la, lb = len(a), len(b)
-        if la == 0 and lb == 0:
+        if a == b:
             return True
+        la, lb = len(a), len(b)
         if la == 0 or lb == 0:
             return False
         if (2.0 * min(la, lb) / (la + lb)) < threshold:
             return False
+        ckey = (a, b, threshold)
+        cached = _sim_cache.get(ckey)
+        if cached is not None:
+            return cached
         sm = difflib.SequenceMatcher(None, a, b)
-        return sm.real_quick_ratio() >= threshold and sm.quick_ratio() >= threshold and sm.ratio() >= threshold
+        res = sm.real_quick_ratio() >= threshold and sm.quick_ratio() >= threshold and sm.ratio() >= threshold
+        _sim_cache[ckey] = res
+        return res
 
     tail_start = max(0, len(ex_keys) - 40)
     best_3b = None  # (score_tuple, idx_ex, span, match_len)
@@ -1166,9 +1178,16 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                     safe_filename = safe_filename[:-len(c_ext)] or safe_filename
                 if safe_filename.lower() in used_filenames:
                     safe_filename = f"{safe_filename[:111]}-{c_id[-8:]}"
-                used_filenames.add(safe_filename.lower())
                 file_path = chat_canvas_dir / f"{safe_filename}{c_ext}"
                 meta_path = chat_canvas_dir / f"{safe_filename}.meta.json"
+                # Cross-sync collision guard: if file_path is already owned by a different canvas ID, suffix c_id
+                if file_path.exists():
+                    _owner = con.execute("SELECT id FROM canvases WHERE file_path=?", (str(file_path),)).fetchone()
+                    if _owner is not None and _owner["id"] != c_id:
+                        safe_filename = f"{safe_filename[:111]}-{c_id[-8:]}"
+                        file_path = chat_canvas_dir / f"{safe_filename}{c_ext}"
+                        meta_path = chat_canvas_dir / f"{safe_filename}.meta.json"
+                used_filenames.add(safe_filename.lower())
 
                 # Identify legacy .md file only if owned by this exact c_id (verified via DB or sidecar)
                 legacy_md_to_unlink: Path | None = None
@@ -1334,9 +1353,28 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
         elif started_tx:
             con.commit()
 
+        import os as _os
+        import tempfile as _tf
+
+        def _atomic_write_text(dest: Path, text: str) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = _tf.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    _os.fsync(fh.fileno())
+                _os.replace(tmp_name, dest)
+            except BaseException:
+                try:
+                    _os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
         for fp, content_str, mp, meta_obj, legacy_md_p in pending_canvas_writes:
-            fp.write_text(content_str, encoding="utf-8")
-            mp.write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+            _atomic_write_text(fp, content_str)
+            _atomic_write_text(mp, json.dumps(meta_obj, indent=2, ensure_ascii=False))
             if legacy_md_p is not None and legacy_md_p.exists() and legacy_md_p != fp:
                 try:
                     legacy_md_p.unlink()

@@ -187,16 +187,15 @@
   // --- Open AI Chat Tabs (list & click to switch) ---
   const openTabsListEl = document.getElementById('cc-open-tabs-list');
   const openTabsCountEl = document.getElementById('cc-open-tabs-count');
-  const AI_HOST_RE = /^https:\/\/(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com|(www\.)?perplexity\.ai|grok\.com|chat\.deepseek\.com|chat\.mistral\.ai|aistudio\.google\.com|copilot\.microsoft\.com|poe\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|(www\.)?kimi\.com|kimi\.ai|(www\.)?meta\.ai|huggingface\.co\/chat|duck\.ai)\//;
 
   function renderOpenTabsPopup() {
-    if (!openTabsListEl || !chrome.tabs?.query) return;
-    chrome.tabs.query({}, (allTabs) => {
-      if (chrome.runtime.lastError || !Array.isArray(allTabs)) {
+    if (!openTabsListEl || !chrome.runtime?.sendMessage) return;
+    chrome.runtime.sendMessage({ action: 'GET_OPEN_AI_TABS' }, (resp) => {
+      if (chrome.runtime.lastError || !resp || !resp.ok || !Array.isArray(resp.tabs)) {
         openTabsListEl.textContent = 'Could not read tabs.';
         return;
       }
-      const tabs = allTabs.filter((t) => t.id && t.url && AI_HOST_RE.test(t.url));
+      const tabs = resp.tabs;
       if (openTabsCountEl) openTabsCountEl.textContent = String(tabs.length);
       openTabsListEl.innerHTML = '';
       if (tabs.length === 0) {

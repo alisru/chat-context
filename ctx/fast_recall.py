@@ -556,10 +556,15 @@ class FastRecallService:
                 "skipped": bool(result.get("skipped", False)),
             }
 
+        # Drop low-signal noise hits before building snippet text and cards
+        strong_notes = [n for n in note_hits if float(n.get("score") or 0.0) >= 1.5]
+        strong_canvases = [c for c in canvas_hits if float(c.get("score") or 0.0) >= 2.2]
+        strong_chats = [h for h in hits if float(h.get("score") or 0.0) >= 2.2]
+
         lines: list[str] = ["[Prior Context — Chat Context]"]
 
         note_lines: list[str] = []
-        for note in note_hits:
+        for note in strong_notes:
             title = (note.get("title") or "Untitled Note").strip()
             tags = (note.get("tags") or "").strip()
             tag_suffix = f" [{tags}]" if tags else ""
@@ -574,7 +579,7 @@ class FastRecallService:
             lines.extend(note_lines)
 
         canvas_lines: list[str] = []
-        for canvas in canvas_hits[:top_k]:
+        for canvas in strong_canvases[:top_k]:
             title = (canvas.get("title") or "Untitled Canvas").strip()
             ctype = (canvas.get("canvas_type") or "").strip()
             type_suffix = f" ({ctype})" if ctype else ""
@@ -589,7 +594,7 @@ class FastRecallService:
 
         max_chat_lines = 2 if len(canvas_lines) >= 2 else top_k
         chat_lines: list[str] = []
-        for hit in hits:
+        for hit in strong_chats:
             if len(chat_lines) >= max_chat_lines:
                 break
             title = sanitize_title((hit.get("title") or "Untitled Chat").strip())
@@ -637,10 +642,6 @@ class FastRecallService:
         lines.append("[/Prior Context]")
         snippet_text = "\n".join(lines)
 
-        # Drop low-signal noise hits before building cards
-        strong_notes = [n for n in note_hits if float(n.get("score") or 0.0) >= 1.5]
-        strong_canvases = [c for c in canvas_hits if float(c.get("score") or 0.0) >= 2.2]
-        strong_chats = [h for h in hits if float(h.get("score") or 0.0) >= 2.2]
         cards, has_conflict = self._build_whisper_cards(
             draft_text=draft_text,
             note_hits=strong_notes,

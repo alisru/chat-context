@@ -6,11 +6,12 @@ import io
 import json
 import re
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .db import DATA_ROOT, ROOT, connect
+from .db import DATA_ROOT, ROOT, connect, resolve_canvas_content
 
 try:
     from .storage_codec import decompress_text
@@ -435,7 +436,7 @@ def fetch_full_chat(con, chat_id: str) -> Optional[Dict[str, Any]]:
         (chat_id,)
     ).fetchall():
         cvd = dict(r)
-        cvd["content"] = decompress_text(cvd.get("content"))
+        cvd["content"] = resolve_canvas_content(cvd.get("file_path"), decompress_text(cvd.get("content")))
         cvs.append(cvd)
     c["canvases"] = cvs
     return c
@@ -462,7 +463,7 @@ def fetch_all_chats(con, chat_ids: Optional[List[str]] = None) -> List[Dict[str,
                 placeholders = ",".join("?" for _ in batch)
                 rows.extend(
                     con.execute(
-                        f"""SELECT c.id, c.title, c.source, c.started, c.updated, c.url, c.topic_id,
+                        f"""SELECT c.id, c.title, c.source, c.started, c.updated, c.src_mtime, c.url, c.topic_id,
                                    t.name as topic_name
                             FROM chats c
                             LEFT JOIN topics t ON c.topic_id = t.id
@@ -470,7 +471,16 @@ def fetch_all_chats(con, chat_ids: Optional[List[str]] = None) -> List[Dict[str,
                         tuple(batch)
                     ).fetchall()
                 )
-            rows.sort(key=lambda r: (r["updated"] or r["started"] or ""), reverse=True)
+            def _row_sort_ts(r) -> str:
+                if r["updated"]:
+                    return str(r["updated"])
+                if r["src_mtime"] is not None:
+                    try:
+                        return datetime.datetime.fromtimestamp(float(r["src_mtime"]), tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                    except (TypeError, ValueError, OSError):
+                        pass
+                return str(r["started"] or "")
+            rows.sort(key=_row_sort_ts, reverse=True)
     else:
         rows = con.execute(
             """SELECT c.id, c.title, c.source, c.started, c.updated, c.url, c.topic_id,
@@ -507,7 +517,7 @@ def fetch_all_chats(con, chat_ids: Optional[List[str]] = None) -> List[Dict[str,
         ).fetchall():
             cvd = dict(cv)
             cid_cv = cvd.pop("chat_id")
-            cvd["content"] = decompress_text(cvd.get("content"))
+            cvd["content"] = resolve_canvas_content(cvd.get("file_path"), decompress_text(cvd.get("content")))
             if cid_cv in cvs_by_cid:
                 cvs_by_cid[cid_cv].append(cvd)
 
@@ -521,12 +531,19 @@ def fetch_all_chats(con, chat_ids: Optional[List[str]] = None) -> List[Dict[str,
 def export_chats_to_zip(
     chats: List[Dict[str, Any]],
     format_type: str = "markdown",
-    group_by_topic: bool = True
+    group_by_topic: bool = True,
+    out_path: Optional[Path] = None,
 ) -> bytes:
-    """Pack chats into an in-memory ZIP archive with topic subfolders and manifest."""
-    buf = io.BytesIO()
+    """Pack chats into a ZIP archive (streamed to out_path or SpooledTemporaryFile)."""
+    target_path = Path(out_path) if out_path is not None else None
+    if target_path is not None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        buf = target_path.open("wb")
+    else:
+        buf = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
     seen_paths = set()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    try:
+      with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         manifest_entries = []
         ext = "md" if format_type == "markdown" else ("html" if format_type == "html" else ("json" if format_type == "json" else "txt"))
 
@@ -561,7 +578,7 @@ def export_chats_to_zip(
                         cv_path = f"{cv_folder}/{c_title}_{uid_suffix}_{cv_counter}.{cv_ext}"
                         cv_counter += 1
                     seen_paths.add(cv_path.lower())
-                    zf.writestr(cv_path, decompress_text(cv.get("content")).encode("utf-8"))
+                    zf.writestr(cv_path, resolve_canvas_content(cv.get("file_path"), decompress_text(cv.get("content"))).encode("utf-8"))
 
             manifest_entries.append({
                 "id": c.get("id"),
@@ -593,7 +610,12 @@ Inspect `manifest.json` for a machine-readable directory of all chats in this ar
 """
         zf.writestr("README.md", readme_doc.encode("utf-8"))
 
-    return buf.getvalue()
+      if target_path is not None:
+          return b""
+      buf.seek(0)
+      return buf.read()
+    finally:
+        buf.close()
 
 
 def export_all_to_directory(dest_dir: Path, by_topic: bool = True) -> int:
@@ -884,14 +906,19 @@ def cli_main():
             if args.format == "zip" or out_path.suffix.lower() == ".zip":
                 target_zip = out_path if out_path.suffix.lower() == ".zip" else out_path / f"chat_context_export_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
                 target_zip.parent.mkdir(parents=True, exist_ok=True)
-                data = export_chats_to_zip(chats, format_type="markdown", group_by_topic=not args.flat)
-                target_zip.write_bytes(data)
+                export_chats_to_zip(chats, format_type="markdown", group_by_topic=not args.flat, out_path=target_zip)
                 print(f"Successfully exported {len(chats)} chats to ZIP: {target_zip.resolve()}")
 
             elif args.format == "json":
                 target_file = out_path if out_path.suffix.lower() == ".json" else out_path / "all_chats.json"
                 target_file.parent.mkdir(parents=True, exist_ok=True)
-                target_file.write_text(json.dumps(chats, ensure_ascii=False, indent=2), encoding="utf-8")
+                with target_file.open("w", encoding="utf-8") as fh:
+                    fh.write("[\n")
+                    for idx_c, c in enumerate(chats):
+                        if idx_c:
+                            fh.write(",\n")
+                        json.dump(c, fh, ensure_ascii=False, indent=2)
+                    fh.write("\n]\n")
                 print(f"Successfully exported {len(chats)} chats to JSON: {target_file.resolve()}")
 
             else:

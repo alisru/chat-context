@@ -392,10 +392,32 @@ class Expanding777Tree:
             self._item_vecs[iid] = v.copy()
             return "root"
 
-        # If re-inserting an existing item_id, return current leaf after updating vector
+        # If re-inserting an existing item_id, update vector and adjust ancestor centroids
         if iid in self.membership:
+            leaf_id = self.membership[iid]
+            old_v = self._item_vecs.get(iid)
             self._item_vecs[iid] = v.copy()
-            return self.membership[iid]
+            if old_v is not None:
+                delta = v - old_v
+                cur_id: Optional[str] = leaf_id
+                parents_to_refresh: list[str] = []
+                seen: set[str] = set()
+                while cur_id and cur_id not in seen:
+                    seen.add(cur_id)
+                    node = self.nodes.get(cur_id)
+                    if node is None:
+                        break
+                    if node.sum_vec is None:
+                        base = node.center if node.center is not None else np.zeros(self.dim, dtype=np.float32)
+                        node.sum_vec = (base * max(1, node.item_count)).astype(np.float32)
+                    node.sum_vec = node.sum_vec + delta
+                    node.center = _normalize_vec(node.sum_vec)
+                    if node.parent_id is not None:
+                        parents_to_refresh.append(node.parent_id)
+                    cur_id = node.parent_id
+                for pid in parents_to_refresh:
+                    self._refresh_parent_protos(pid)
+            return leaf_id
 
         # O(depth) routing down the tree
         cur = self.nodes["root"]

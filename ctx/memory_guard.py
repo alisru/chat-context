@@ -976,6 +976,15 @@ class MemoryLifecycleGuard:
                             except (TypeError, ValueError):
                                 continue
                             if derived_nid not in visited_notes:
+                                m_active = _fetchone_dict(
+                                    cur.execute(
+                                        "SELECT id FROM memory_notes WHERE id = ? "
+                                        "AND LOWER(COALESCE(status, 'active')) = 'active'",
+                                        (derived_nid,),
+                                    )
+                                )
+                                if not m_active:
+                                    continue
                                 visited_notes.add(derived_nid)
                                 lineage.append(
                                     {
@@ -999,7 +1008,7 @@ class MemoryLifecycleGuard:
                 locked_ids.add(int(lid))
 
         skipped_locked_ids: list[int] = []
-        if not dry_run and not force and locked_ids:
+        if not force and locked_ids:
             skipped_locked_ids = sorted(locked_ids)
             archived_ids = [nid for nid in all_ids if nid not in locked_ids]
         else:
@@ -1033,7 +1042,7 @@ class MemoryLifecycleGuard:
             "archived_note_ids": archived_ids,
             "locked_note_ids": sorted(locked_ids),
             "skipped_locked_ids": skipped_locked_ids,
-            "descendants_count": max(0, len(archived_ids) - 1),
+            "descendants_count": sum(1 for nid in archived_ids if nid != note_id),
             "affected_kg_node_ids": sorted(affected_kg_nodes),
             "lineage": lineage,
         }

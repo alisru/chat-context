@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
 import weakref
 from pathlib import Path
@@ -12,7 +13,6 @@ from .config import load_config
 from .db import DATA_ROOT, ROOT
 
 _LOADED_APPS: weakref.WeakSet[Any] = weakref.WeakSet()
-_LOADED_APP_IDS_FALLBACK: set[int] = set()
 _LOADED_PLUGINS: list[dict[str, Any]] = []
 _PLUGIN_TABS: list[dict[str, Any]] = []
 _TAXONOMY_PROVIDERS: dict[str, Any] = {}
@@ -32,7 +32,6 @@ def local_plugins_enabled() -> bool:
 def reset_plugin_cache() -> None:
     """Clear cached plugin registries (used by tests)."""
     _LOADED_APPS.clear()
-    _LOADED_APP_IDS_FALLBACK.clear()
     _LOADED_PLUGINS.clear()
     _PLUGIN_TABS.clear()
     _TAXONOMY_PROVIDERS.clear()
@@ -87,17 +86,16 @@ def load_local_plugins(app: Any, connect_fn: Any) -> list[dict[str, Any]]:
             return list(_LOADED_PLUGINS)
         _LOADED_APPS.add(app)
     except TypeError:
-        app_key = id(app)
-        if app_key in _LOADED_APP_IDS_FALLBACK:
-            return list(_LOADED_PLUGINS)
-        _LOADED_APP_IDS_FALLBACK.add(app_key)
+        # Avoid permanent id(app) retention for non-weakrefable objects (address reuse risk).
+        pass
 
     loaded_here: list[dict[str, Any]] = []
     seen_tabs = {str(t.get("id") or t.get("sub") or "") for t in _PLUGIN_TABS}
     seen_plugins = {str(p.get("id") or "") for p in _LOADED_PLUGINS}
     for pdir in _plugin_dirs():
         slug = pdir.name
-        mod_name = f"ctx_local_plugin_{slug}"
+        mod_slug = re.sub(r"[^A-Za-z0-9_]", "_", slug)
+        mod_name = f"ctx_local_plugin_{mod_slug}"
         try:
             mod = _load_module(mod_name, pdir / "plugin.py")
             if mod is None:
@@ -128,9 +126,17 @@ def load_local_plugins(app: Any, connect_fn: Any) -> list[dict[str, Any]]:
 
 
 def get_loaded_plugins_info() -> dict[str, Any]:
+    plugins_out: list[dict[str, Any]] = []
+    for p in _LOADED_PLUGINS:
+        entry: dict[str, Any] = {"id": p.get("id"), "name": p.get("name", p.get("id"))}
+        if p.get("version") is not None:
+            entry["version"] = p.get("version")
+        if p.get("description") is not None:
+            entry["description"] = p.get("description")
+        plugins_out.append(entry)
     return {
         "enabled": local_plugins_enabled(),
-        "plugins": [{"id": p.get("id"), "name": p.get("name", p.get("id"))} for p in _LOADED_PLUGINS],
+        "plugins": plugins_out,
         "tabs": list(_PLUGIN_TABS),
     }
 
@@ -159,7 +165,8 @@ def get_plugin_taxonomy(preset: str) -> tuple[dict[str, list[str]], dict[str, st
                 continue
         except OSError:
             continue
-        mod_name = f"ctx_local_plugin_{pdir.name}_taxonomy"
+        tax_slug = re.sub(r"[^A-Za-z0-9_]", "_", pdir.name)
+        mod_name = f"ctx_local_plugin_{tax_slug}_taxonomy"
         try:
             mod = _LOADED_TAXONOMY_MODS.get(mod_name)
             if mod is None:

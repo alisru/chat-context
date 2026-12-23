@@ -189,8 +189,6 @@ def _dedupe_turns(raw_turns: Sequence[tuple[int, str, str]]) -> tuple[list[tuple
             continue
         seen.add(sig)
         kept.append((idx, role, t))
-    if not kept and raw_turns:
-        kept = [(i, r, (t or "").strip()) for i, r, t in raw_turns if (t or "").strip()]
     return kept, {"exact_merged": exact_merged, "chrome_dropped": chrome_dropped}
 
 
@@ -212,20 +210,26 @@ def _pick_anchor_turn(turns: Sequence[tuple[int, str, str]]) -> tuple[int, str, 
     return turns[0]
 
 
+_INNER_DOT_RE = re.compile(r"(?<=\w)\.(?=\w)")
+
+
+def _protect_dots(text: str) -> tuple[str, str]:
+    sentinel = "\x00DOT\x00"
+    while sentinel in text:
+        sentinel += "_"
+    return _INNER_DOT_RE.sub(sentinel, text), sentinel
+
+
 def _split_clauses_dot_safe(text: str) -> list[str]:
-    prot = text
-    while DOT_PAIR_RE.search(prot):
-        prot = DOT_PAIR_RE.sub(r"\1<DOT>\2", prot)
+    prot, sentinel = _protect_dots(text)
     parts = CLAUSE_SPLIT_RE.split(prot)
-    return [p.replace("<DOT>", ".").strip() for p in parts if p.strip()]
+    return [p.replace(sentinel, ".").strip() for p in parts if p.strip()]
 
 
 def _split_sentences(text: str) -> list[str]:
-    prot = text
-    while DOT_PAIR_RE.search(prot):
-        prot = DOT_PAIR_RE.sub(r"\1<DOT>\2", prot)
+    prot, sentinel = _protect_dots(text)
     sents = re.split(r"(?<=[.!?])\s+|\n+", prot)
-    return [s.replace("<DOT>", ".").strip() for s in sents if len(s.strip()) >= 8]
+    return [s.replace(sentinel, ".").strip() for s in sents if len(s.strip()) >= 8]
 
 
 def _detect_flips_dot_safe(turns: Sequence[tuple[int, str, str]]) -> list[tuple[str, int, str, int, str]]:
@@ -364,12 +368,36 @@ def _collapse_near_dup_timeline_lines(lines: list[str]) -> list[str]:
     in_tl = False
     kept_short_ai: list[set[str]] = []
     stop_short = {"the", "and", "for", "still", "this", "that", "your", "you", "with", "not", "just", "from", "are", "but", "can"}
-    for ln in lines:
+    # Identify the last two timeline turn lines so untagged tail turns are protected
+    tl_turn_indices: list[int] = []
+    scan_in_tl = False
+    for i, ln in enumerate(lines):
+        if ln == "[TIMELINE]":
+            scan_in_tl = True
+            continue
+        if scan_in_tl:
+            if ln.startswith("[") and not ln.startswith("[#"):
+                scan_in_tl = False
+                continue
+            if re.match(r"^#\d+[UA]:\s+", ln):
+                tl_turn_indices.append(i)
+    protected_tail = set(tl_turn_indices[-2:])
+    for i, ln in enumerate(lines):
         if ln == "[TIMELINE]":
             in_tl = True
             out.append(ln)
             continue
-        if in_tl and re.match(r"^#\d+A:\s+", ln) and "[LATEST]" not in ln and "[STOPPED/DISABLED]" not in ln:
+        if in_tl and ln.startswith("[") and not ln.startswith("[#"):
+            in_tl = False
+            out.append(ln)
+            continue
+        if (
+            in_tl
+            and i not in protected_tail
+            and re.match(r"^#\d+A:\s+", ln)
+            and "[LATEST]" not in ln
+            and "[STOPPED/DISABLED]" not in ln
+        ):
             body = re.sub(r"^#\d+A:\s+", "", ln)
             if len(body) <= 150 and not re.search(r"\b[0-9a-f]{7}\b", body):
                 toks = {t for t in re.findall(r"[a-z0-9_]{3,}", body.lower()) if t not in stop_short}
@@ -407,17 +435,18 @@ def build_v57_packet(
             "chrome_dropped": 0, "turns_raw": 0, "turns_clean": 0, "flips": 0,
         }
 
-    raw_full_txt = "\n".join(f"#{i} {r}: {t}" for i, r, t in raw_turns)
-    raw_full_tok = len(raw_full_txt) // 4
+    raw_full_len = sum(1 + len(str(i)) + 1 + len(r) + 2 + len(t) for i, r, t in raw_turns) + max(0, len(raw_turns) - 1)
+    raw_full_tok = raw_full_len // 4
 
     cleaned_turns, log_dropped = _strip_log_anchor_noise(raw_turns)
     turns, dedup_stats = _dedupe_turns(cleaned_turns)
     dedup_stats["chrome_dropped"] += log_dropped
 
-    clean_full_txt = "\n".join(f"#{i} {r}: {t}" for i, r, t in turns)
-    clean_full_tok = len(clean_full_txt) // 4
+    clean_full_len = sum(1 + len(str(i)) + 1 + len(r) + 2 + len(t) for i, r, t in turns) + max(0, len(turns) - 1)
+    clean_full_tok = clean_full_len // 4
 
     if clean_full_tok <= PASS_THROUGH_TOKEN_LIMIT:
+        clean_full_txt = "\n".join(f"#{i} {r}: {t}" for i, r, t in turns)
         ms = (time.perf_counter() - t0) * 1000.0
         return clean_full_txt, "PASS_THROUGH", {
             "raw_full_tok": raw_full_tok, "full_tok": clean_full_tok,
@@ -537,9 +566,9 @@ def build_v57_packet(
     remaining = [c for c in scored_turns if c["idx"] not in used_ids]
     max_raw = max((c["score"] for c in scored_turns), default=1.0) or 1.0
     while len(selected) < max_tl_turns and remaining:
-        best_c = None
+        best_pos = -1
         best_mmr = -1e9
-        for c in remaining:
+        for pos, c in enumerate(remaining):
             norm_rel = c["score"] / max_raw
             max_sim = 0.0
             for s in selected:
@@ -551,12 +580,15 @@ def build_v57_packet(
             mmr = 0.72 * norm_rel - 0.28 * max_sim
             if mmr > best_mmr:
                 best_mmr = mmr
-                best_c = c
-        if not best_c:
+                best_pos = pos
+        if best_pos < 0:
             break
+        best_c = remaining[best_pos]
+        last_item = remaining.pop()
+        if best_pos < len(remaining):
+            remaining[best_pos] = last_item
         selected.append(best_c)
         used_ids.add(best_c["idx"])
-        remaining.remove(best_c)
 
     selected.sort(key=lambda x: x["idx"])
 

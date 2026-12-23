@@ -14,8 +14,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any, Iterable, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 __all__ = [
     "TunnelManager",
@@ -133,6 +134,7 @@ class TunnelManager:
                 "No account or API key required; URL rotates on each restart.",
                 "Watch stderr for the assigned https://<random>.trycloudflare.com URL.",
                 f"Append {mcp_endpoint_suffix} to the public URL for MCP clients.",
+                "Prefer `Authorization: Bearer <token>` header auth over query-string tokens where supported.",
             ]
         elif normalized == "tailscale_funnel":
             command = ["tailscale", "funnel", str(port)]
@@ -187,8 +189,21 @@ class TunnelManager:
 
     @classmethod
     def build_mcp_url(cls, public_url: str, token: str = "") -> str:
-        """Combine a parsed public tunnel URL with the compact MCP endpoint suffix."""
+        """Combine a parsed public tunnel HTTPS URL with the compact MCP endpoint suffix.
+
+        Note: Prefer passing bearer tokens via ``Authorization: Bearer <token>``
+        headers where supported so tokens are not exposed in proxy/access logs.
+        """
         base = public_url.strip().rstrip("/")
+        parsed = urlparse(base)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(
+                f"Invalid public_url {public_url!r}: expected an https:// URL with a host."
+            )
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                f"Invalid public_url {public_url!r}: must not contain query or fragment components."
+            )
         encoded_token = quote(token, safe="") if token else ""
         suffix = f"/mcp?mode=compact&token={encoded_token}" if encoded_token else "/mcp?mode=compact"
         return f"{base}{suffix}"
@@ -239,9 +254,10 @@ class SecretScanHook(MemoryHook):
             "private_key",
             re.compile(
                 r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"
-                r"(?:[\s\S]*?-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----|[\s\S]*)"
+                r"(?:[\s\S]*?-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----|(?:[^\r\n]*\r?\n){0,64}[^\r\n]*)"
             ),
         ),
+        ("chat_context_share_key", re.compile(r"\bctx_ro_[A-Za-z0-9_-]{20,}\b")),
         ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
         ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
         ("api_secret_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
@@ -295,7 +311,7 @@ class SecretScanHook(MemoryHook):
                     findings.append((field_path, label))
                     if self.mode == "redact":
                         replacement = self.redaction_template.format(label=label)
-                        updated = pattern.sub(replacement, updated)
+                        updated = pattern.sub(lambda _m, r=replacement: r, updated)
             return updated
 
         if _depth >= _max_depth:
@@ -311,6 +327,32 @@ class SecretScanHook(MemoryHook):
                     self._scan_value(item, f"{field_path}[{idx}]", findings, _seen, _depth + 1, _max_depth)
                     for idx, item in enumerate(value)
                 ]
+            finally:
+                _seen.discard(obj_id)
+
+        if isinstance(value, tuple):
+            obj_id = id(value)
+            if obj_id in _seen:
+                return value
+            _seen.add(obj_id)
+            try:
+                return tuple(
+                    self._scan_value(item, f"{field_path}[{idx}]", findings, _seen, _depth + 1, _max_depth)
+                    for idx, item in enumerate(value)
+                )
+            finally:
+                _seen.discard(obj_id)
+
+        if isinstance(value, set):
+            obj_id = id(value)
+            if obj_id in _seen:
+                return value
+            _seen.add(obj_id)
+            try:
+                return {
+                    self._scan_value(item, f"{field_path}[{idx}]", findings, _seen, _depth + 1, _max_depth)
+                    for idx, item in enumerate(value)
+                }
             finally:
                 _seen.discard(obj_id)
 
@@ -337,16 +379,18 @@ class SecretScanHook(MemoryHook):
         if not self.enabled or not isinstance(record, dict):
             return HookResult(allowed=True, record=record)
 
-        working = copy.deepcopy(record)
         findings: list[tuple[str, str]] = []
+        scanned_updates: dict[str, Any] = {}
 
-        for key, val in list(working.items()):
+        for key, val in record.items():
             if self.fields_to_scan is not None and key not in self.fields_to_scan:
                 continue
-            working[key] = self._scan_value(val, str(key), findings)
+            new_val = self._scan_value(val, str(key), findings)
+            if self.mode == "redact":
+                scanned_updates[key] = new_val
 
         if not findings:
-            return HookResult(allowed=True, record=working)
+            return HookResult(allowed=True, record=record)
 
         unique_findings = list(dict.fromkeys(findings))
         summary = ", ".join(f"{label} in '{path}'" for path, label in unique_findings)
@@ -362,6 +406,9 @@ class SecretScanHook(MemoryHook):
             )
 
         if self.mode == "redact":
+            working = copy.deepcopy(record)
+            for key, new_val in scanned_updates.items():
+                working[key] = new_val
             warning = f"Redacted potential secret(s): {summary}."
             return HookResult(
                 allowed=True,
@@ -462,6 +509,20 @@ class SchemaValidatorHook(MemoryHook):
         return HookResult(allowed=True, record=record)
 
 
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_repo_lock(resolved_repo: Path) -> threading.Lock:
+    key = str(resolved_repo)
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
+
+
 class GitAutoCommitHook(MemoryHook):
     """Opt-in post-write hook that commits updated memory files in a Git repo."""
 
@@ -475,19 +536,23 @@ class GitAutoCommitHook(MemoryHook):
         dry_run: bool = True,
         commit_prefix: str = "ctx(memory):",
         timeout_seconds: float = 15.0,
+        allow_context_repo_override: bool = False,
     ) -> None:
         super().__init__(enabled=enabled)
         self.repo_dir: Path | None = Path(repo_dir) if repo_dir is not None else None
         self.dry_run = dry_run
         self.commit_prefix = commit_prefix.strip()
         self.timeout_seconds = timeout_seconds
+        self.allow_context_repo_override = allow_context_repo_override
 
     @staticmethod
     def _resolve_target_dir(
         default_dir: Path | None,
         context: dict[str, Any] | None,
+        *,
+        allow_override: bool = False,
     ) -> Path | None:
-        if context:
+        if allow_override and context:
             ctx_dir = context.get("repo_dir") or context.get("target_dir")
             if ctx_dir is not None:
                 return Path(ctx_dir)
@@ -539,7 +604,11 @@ class GitAutoCommitHook(MemoryHook):
                 metadata={"committed": False, "reason": "disabled"},
             )
 
-        target_dir = self._resolve_target_dir(self.repo_dir, context)
+        target_dir = self._resolve_target_dir(
+            self.repo_dir,
+            context,
+            allow_override=self.allow_context_repo_override,
+        )
         if target_dir is None:
             warning = "GitAutoCommitHook skipped: no target directory configured."
             return HookResult(
@@ -567,9 +636,27 @@ class GitAutoCommitHook(MemoryHook):
                 warnings=[warning],
                 metadata={"committed": False, "reason": "no_target_files"},
             )
+
+        resolved_repo = target_dir.resolve()
+        validated_paths: list[str] = []
+        for raw_p in paths_to_add:
+            p = Path(raw_p)
+            candidate = (resolved_repo / p).resolve() if not p.is_absolute() else p.resolve()
+            try:
+                rel = candidate.relative_to(resolved_repo)
+            except ValueError:
+                warning = f"GitAutoCommitHook skipped: target file '{raw_p}' escapes repo '{resolved_repo}'."
+                return HookResult(
+                    allowed=True,
+                    record=record,
+                    warnings=[warning],
+                    metadata={"committed": False, "reason": "path_outside_repo"},
+                )
+            validated_paths.append(str(rel))
+
         commit_message = self._build_commit_message(record)
-        add_cmd = ["git", "-C", str(target_dir), "add", "--", *paths_to_add]
-        commit_cmd = ["git", "-C", str(target_dir), "commit", "--only", "-m", commit_message, "--", *paths_to_add]
+        add_cmd = ["git", "-C", str(resolved_repo), "add", "--", *validated_paths]
+        commit_cmd = ["git", "-C", str(resolved_repo), "commit", "--only", "-m", commit_message, "--", *validated_paths]
 
         if self.dry_run:
             return HookResult(
@@ -582,64 +669,66 @@ class GitAutoCommitHook(MemoryHook):
                 },
             )
 
+        repo_lock = _get_repo_lock(resolved_repo)
         try:
-            add_proc = subprocess.run(
-                add_cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
-            if add_proc.returncode != 0:
-                err = (add_proc.stderr or add_proc.stdout).strip()
-                warning = f"GitAutoCommitHook `git add` failed: {err}"
+            with repo_lock:
+                add_proc = subprocess.run(
+                    add_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
+                if add_proc.returncode != 0:
+                    err = (add_proc.stderr or add_proc.stdout).strip()
+                    warning = f"GitAutoCommitHook `git add` failed: {err}"
+                    return HookResult(
+                        allowed=True,
+                        record=record,
+                        warnings=[warning],
+                        metadata={"committed": False, "reason": "git_add_failed", "stderr": err},
+                    )
+
+                diff_proc = subprocess.run(
+                    ["git", "-C", str(resolved_repo), "diff", "--cached", "--quiet", "--", *validated_paths],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
+                if diff_proc.returncode == 0:
+                    return HookResult(
+                        allowed=True,
+                        record=record,
+                        metadata={"committed": False, "reason": "nothing_to_commit"},
+                    )
+
+                commit_proc = subprocess.run(
+                    commit_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
+                if commit_proc.returncode != 0:
+                    err = (commit_proc.stderr or commit_proc.stdout).strip()
+                    warning = f"GitAutoCommitHook `git commit` failed: {err}"
+                    return HookResult(
+                        allowed=True,
+                        record=record,
+                        warnings=[warning],
+                        metadata={"committed": False, "reason": "git_commit_failed", "stderr": err},
+                    )
+
                 return HookResult(
                     allowed=True,
                     record=record,
-                    warnings=[warning],
-                    metadata={"committed": False, "reason": "git_add_failed", "stderr": err},
+                    metadata={
+                        "committed": True,
+                        "message": commit_message,
+                        "stdout": commit_proc.stdout.strip(),
+                    },
                 )
-
-            diff_proc = subprocess.run(
-                ["git", "-C", str(target_dir), "diff", "--cached", "--quiet"],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
-            if diff_proc.returncode == 0:
-                return HookResult(
-                    allowed=True,
-                    record=record,
-                    metadata={"committed": False, "reason": "nothing_to_commit"},
-                )
-
-            commit_proc = subprocess.run(
-                commit_cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
-            if commit_proc.returncode != 0:
-                err = (commit_proc.stderr or commit_proc.stdout).strip()
-                warning = f"GitAutoCommitHook `git commit` failed: {err}"
-                return HookResult(
-                    allowed=True,
-                    record=record,
-                    warnings=[warning],
-                    metadata={"committed": False, "reason": "git_commit_failed", "stderr": err},
-                )
-
-            return HookResult(
-                allowed=True,
-                record=record,
-                metadata={
-                    "committed": True,
-                    "message": commit_message,
-                    "stdout": commit_proc.stdout.strip(),
-                },
-            )
         except subprocess.TimeoutExpired:
             warning = f"GitAutoCommitHook timed out after {self.timeout_seconds}s."
             return HookResult(

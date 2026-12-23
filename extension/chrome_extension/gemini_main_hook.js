@@ -362,6 +362,10 @@
         const filename = this.download || trap.filenameHint || 'artifact.txt';
         const href = this.href || '';
         const blob = blobRegistry.get(href);
+        if (!blob && !href.startsWith('blob:')) {
+          trap.resolve(null);
+          return origAnchorClick.call(this);
+        }
         const reader = blob
           ? blob.text()
           : origFetch(href, { credentials: 'include' }).then((r) => r.text());

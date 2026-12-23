@@ -121,7 +121,7 @@ _CANVAS_TAG_RE = re.compile(r"\[\[CANVAS:\s*[^\]]+\]\]")
 _MD_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file:///[^)]+\)")
 _BARE_FILE_URI_RE = re.compile(r"file:///\S+")
 _ROLE_BRACKET_RE = re.compile(r"\[(?:user|assistant)\]\s*", re.IGNORECASE)
-_DUP_PROMPT_RE = re.compile(r"\b(.{10,90}?)\s+\1\b", re.IGNORECASE)
+_DUP_PROMPT_RE = re.compile(r"\b([^\n]{10,90}?)\s+\1\b", re.IGNORECASE)
 
 
 _HTML_HEAD_BLOCK_RE = re.compile(
@@ -155,7 +155,8 @@ def clean_display_snippet(text: str) -> str:
     s = _INLINE_SPEAKER_RE.sub(" ", s)
     s = _YOU_SAID_RE.sub(" ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    s = _DUP_PROMPT_RE.sub(r"\1", s)
+    if len(s) <= 4000:
+        s = _DUP_PROMPT_RE.sub(r"\1", s)
     return re.sub(r"\s+", " ", s).strip()
 
 

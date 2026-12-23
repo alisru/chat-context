@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -206,16 +206,19 @@ def _save_sessions_unlocked(sessions: dict[str, float]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(sessions, fh)
             fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, p)
         try:
             os.chmod(p, 0o600)
         except OSError:
             pass
-    except Exception:
+    except Exception as exc:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
+        logger.error("Failed to persist sessions to %s: %s", p, exc)
+        raise
 
 
 def _create_session_token() -> str:
@@ -351,6 +354,7 @@ async def _remote_auth_guard(request, call_next):
     # Enforce optional pinned Chrome extension ID allowlist if configured
     origin_hdr = (request.headers.get("origin") or "").strip()
     origin_low = origin_hdr.lower()
+    allowed_ext_ids: list[str] = []
     if origin_low.startswith("chrome-extension://"):
         allowed_ext_ids = _get_allowed_extension_ids()
         if allowed_ext_ids:
@@ -368,7 +372,16 @@ async def _remote_auth_guard(request, call_next):
     ):
         is_ext_origin = origin_low.startswith("chrome-extension://")
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if not is_ext_origin:
+        if is_ext_origin and not allowed_ext_ids:
+            if not getattr(app.state, "_warned_unpinned_ext_origin", False):
+                app.state._warned_unpinned_ext_origin = True
+                logger.warning(
+                    "Unpinned chrome-extension:// origin allowed on state-changing request; "
+                    "configure allowed_extension_ids in config.json to restrict extension access."
+                )
+            if sec_fetch == "cross-site":
+                return Response(status_code=403, content="Forbidden: cross-site request blocked for unpinned extension origin")
+        elif not is_ext_origin:
             if origin_low == "null":
                 return Response(status_code=403, content="Forbidden: opaque-origin request blocked on state-changing request")
             if sec_fetch == "cross-site":
@@ -448,7 +461,17 @@ async def auth_unlock(request: Request):
         if len(recent) >= _UNLOCK_MAX_FAILS or total_recent >= _UNLOCK_GLOBAL_MAX_FAILS:
             raise HTTPException(status_code=429, detail="Too many failed unlock attempts. Try again in a minute.")
 
+    _max_unlock_bytes = 16 * 1024
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > _max_unlock_bytes:
+                raise HTTPException(status_code=413, detail="Request body too large")
+        except ValueError:
+            pass
     raw_body = await request.body()
+    if len(raw_body) > _max_unlock_bytes:
+        raise HTTPException(status_code=413, detail="Request body too large")
     ctype = (request.headers.get("content-type") or "").lower()
     tok = ""
     if "application/json" in ctype:
@@ -467,7 +490,10 @@ async def auth_unlock(request: Request):
         raise HTTPException(status_code=401, detail="Invalid API token")
     with _UNLOCK_FAIL_LOCK:
         _UNLOCK_FAILS.pop(rkey, None)
-    sess_tok = _create_session_token()
+    try:
+        sess_tok = _create_session_token()
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to persist session: {exc}")
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(
         key="ctx_session",
@@ -1332,12 +1358,12 @@ def api_share_keys_picker_options(workspace: str = "default", q: str = "", limit
     ws = (workspace or "default").strip() or "default"
     q_clean = (q or "").strip()
     lim = max(1, min(int(limit or 200), 500))
-    like = f"%{q_clean}%"
+    like = f"%{_escape_like(q_clean)}%"
 
     cv_clauses = ["COALESCE(workspace, 'default') = ?"]
     cv_params: list = [ws]
     if q_clean:
-        cv_clauses.append("(title LIKE ? OR id LIKE ?)")
+        cv_clauses.append("(title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')")
         cv_params.extend([like, like])
     canvases = [
         dict(r)
@@ -1350,7 +1376,7 @@ def api_share_keys_picker_options(workspace: str = "default", q: str = "", limit
     ch_clauses = ["COALESCE(workspace, 'default') = ?"]
     ch_params: list = [ws]
     if q_clean:
-        ch_clauses.append("(title LIKE ? OR id LIKE ?)")
+        ch_clauses.append("(title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')")
         ch_params.extend([like, like])
     chats = [
         dict(r)
@@ -1363,7 +1389,7 @@ def api_share_keys_picker_options(workspace: str = "default", q: str = "", limit
     mem_clauses = ["COALESCE(workspace, 'default') = ?", "COALESCE(status, 'active') = 'active'"]
     mem_params: list = [ws]
     if q_clean:
-        mem_clauses.append("(title LIKE ? OR content LIKE ? OR category LIKE ?)")
+        mem_clauses.append("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')")
         mem_params.extend([like, like, like])
     memory = [
         dict(r)
@@ -1497,8 +1523,8 @@ def api_public_chats(request: Request, q: str = "", limit: int = 30, con=Depends
         clauses.append(f"topic_id IN ({ph})")
         params.extend(topic_ids)
     if q.strip():
-        clauses.append("title LIKE ?")
-        params.append(f"%{q.strip()}%")
+        clauses.append("title LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(q.strip())}%")
     rows = con.execute(
         f"SELECT id, title, source, updated, n_msgs, topic_id FROM chats WHERE {' AND '.join(clauses)} ORDER BY updated DESC LIMIT ?",
         tuple(params) + (limit,),
@@ -2355,6 +2381,82 @@ def api_sync_chats_gdrive():
     return res
 
 
+def _delete_chat_cascade(con, chat_id: str) -> None:
+    """Delete a chat's physical canvas files, dependent canvas/media/FTS records, secondary chat_id rows, and chats row."""
+    safe_roots = (CANVASES_DIR.resolve(), ROOT.resolve())
+    existing_tables = {
+        r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+    # 1. Delete canvas files (only within allowed roots)
+    canvas_rows = con.execute("SELECT id, file_path FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()
+    canvas_ids = [r[0] for r in canvas_rows]
+    for cr in canvas_rows:
+        fp = cr[1]
+        if fp:
+            try:
+                p = Path(fp).resolve()
+                if not any(p.is_relative_to(base) for base in safe_roots):
+                    continue
+                if p.is_file():
+                    p.unlink()
+                meta_p = p.with_name(p.stem + ".meta.json")
+                if meta_p.is_file():
+                    meta_p.unlink()
+            except OSError as exc:
+                logger.warning("Failed to unlink canvas file %s during chat removal: %s", fp, exc)
+
+    # 2. Canvas dependent records (chunked for SQLite parameter limit)
+    if canvas_ids:
+        for batch in _chunked(canvas_ids, 900):
+            ph = ",".join("?" for _ in batch)
+            if "canvas_versions" in existing_tables:
+                con.execute(f"DELETE FROM canvas_versions WHERE canvas_id IN ({ph})", tuple(batch))
+            if "canvas_patch_events" in existing_tables:
+                con.execute(f"DELETE FROM canvas_patch_events WHERE canvas_id IN ({ph})", tuple(batch))
+
+    # 3. Media assets (also removes stored files)
+    if "media_assets" in existing_tables:
+        try:
+            from .media_store import delete_media_asset
+            media_ids = [r[0] for r in con.execute("SELECT id FROM media_assets WHERE chat_id=?", (chat_id,)).fetchall()]
+            for mid in media_ids:
+                delete_media_asset(con, mid)
+        except Exception as exc:
+            logger.warning("Failed to delete media_assets during chat removal for %s: %s", chat_id, exc)
+
+    # 4. FTS index entries for chunks
+    if "chunks_fts" in existing_tables:
+        try:
+            chunk_rows = con.execute("SELECT id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
+            if chunk_rows:
+                cids_del = [int(r[0]) for r in chunk_rows]
+                for batch in _chunked(cids_del, 900):
+                    texts_del = reconstruct_chunks(con, batch)
+                    con.executemany(
+                        "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
+                        [(cid_d, texts_del.get(cid_d, ""), chat_id) for cid_d in batch],
+                    )
+        except Exception as exc:
+            logger.warning("Failed to prune chunks_fts during chat removal for %s: %s", chat_id, exc)
+
+    # 5. Any table with a chat_id column — skip FTS5 virtual/shadow tables & quote identifiers
+    _skip_tables = {"chats", "chunks_fts", "censored_chats", "sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"}
+    for table in sorted(existing_tables):
+        if table in _skip_tables or "_fts" in table.lower() or table.startswith("sqlite_"):
+            continue
+        q_table = '"' + table.replace('"', '""') + '"'
+        try:
+            cols = {r[1] for r in con.execute(f"PRAGMA table_info({q_table})").fetchall()}
+            if "chat_id" in cols:
+                con.execute(f"DELETE FROM {q_table} WHERE chat_id=?", (chat_id,))
+        except sqlite3.OperationalError as exc:
+            logger.warning("Skipping table %s during chat removal(%s): %s", table, chat_id, exc)
+
+    # 6. The chat row itself
+    con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+
+
 @app.post("/api/chat/censor")
 def censor_chat(body: dict = Body(...), con=Depends(get_con)):
     """Censors a chat: deletes it completely from database & canvases, and blacklists it from future ingestion."""
@@ -2382,62 +2484,11 @@ def censor_chat(body: dict = Body(...), con=Depends(get_con)):
     if not chat_id and not url:
         raise HTTPException(400, detail="Must provide chat_id or url to censor")
 
-    # 1. Fetch canvas file paths to delete physical markdown files (only within app/canvases root)
+    # 1. Cascade-delete physical canvas files, canvas/media/FTS dependents, secondary chat_id rows, and chat row
     if chat_id:
-        safe_roots = (CANVASES_DIR.resolve(), ROOT.resolve())
-        canvas_rows = con.execute("SELECT file_path FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()
-        for cr in canvas_rows:
-            fp = cr["file_path"]
-            if fp:
-                try:
-                    p = Path(fp).resolve()
-                    if not any(p.is_relative_to(base) for base in safe_roots):
-                        continue
-                    if p.is_file():
-                        p.unlink()
-                    meta_p = p.with_name(p.stem + ".meta.json")
-                    if meta_p.is_file():
-                        meta_p.unlink()
-                except OSError as exc:
-                    logger.warning("Failed to unlink canvas file %s during censor: %s", fp, exc)
+        _delete_chat_cascade(con, chat_id)
 
-        # 2. Delete all records from database tables (including dependent versions/patch events/media)
-        canvas_ids = [r[0] for r in con.execute("SELECT id FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()]
-        existing_tables = {
-            r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if canvas_ids:
-            ph = ",".join("?" for _ in canvas_ids)
-            if "canvas_versions" in existing_tables:
-                con.execute(f"DELETE FROM canvas_versions WHERE canvas_id IN ({ph})", tuple(canvas_ids))
-            if "canvas_patch_events" in existing_tables:
-                con.execute(f"DELETE FROM canvas_patch_events WHERE canvas_id IN ({ph})", tuple(canvas_ids))
-        if "media_assets" in existing_tables:
-            try:
-                from .media_store import delete_media_asset
-                media_ids = [r[0] for r in con.execute("SELECT id FROM media_assets WHERE chat_id=?", (chat_id,)).fetchall()]
-                for mid in media_ids:
-                    delete_media_asset(con, mid)
-            except Exception as exc:
-                logger.warning("Failed to delete media_assets during censor for %s: %s", chat_id, exc)
-        con.execute("DELETE FROM canvases WHERE chat_id=?", (chat_id,))
-        con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
-        if "chunks_fts" in existing_tables:
-            try:
-                chunk_rows = con.execute("SELECT id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
-                if chunk_rows:
-                    cids_del = [int(r[0]) for r in chunk_rows]
-                    texts_del = reconstruct_chunks(con, cids_del)
-                    con.executemany(
-                        "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
-                        [(cid_d, texts_del.get(cid_d, ""), chat_id) for cid_d in cids_del],
-                    )
-            except Exception as exc:
-                logger.warning("Failed to prune chunks_fts during censor for %s: %s", chat_id, exc)
-        con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
-        con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
-
-    # 3. Add to censored_chats blacklist
+    # 2. Add to censored_chats blacklist
     resolved_id = chat_id or f"censored-{hashlib.sha1(url.encode()).hexdigest()[:16]}"
     con.execute(
         """INSERT INTO censored_chats(chat_id, url, created_at)
@@ -2458,77 +2509,7 @@ def delete_chat(chat_id: str, con=Depends(get_con)):
     if not row:
         raise HTTPException(status_code=404, detail="Chat not found")
 
-    safe_roots = (CANVASES_DIR.resolve(), ROOT.resolve())
-    existing_tables = {
-        r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    }
-
-    # 1. Delete canvas files (only within allowed roots)
-    canvas_rows = con.execute("SELECT id, file_path FROM canvases WHERE chat_id=?", (chat_id,)).fetchall()
-    canvas_ids = [r["id"] for r in canvas_rows]
-    for cr in canvas_rows:
-        fp = cr["file_path"]
-        if fp:
-            try:
-                p = Path(fp).resolve()
-                if not any(p.is_relative_to(base) for base in safe_roots):
-                    continue
-                if p.is_file():
-                    p.unlink()
-                meta_p = p.with_name(p.stem + ".meta.json")
-                if meta_p.is_file():
-                    meta_p.unlink()
-            except OSError as exc:
-                logger.warning("Failed to unlink canvas file %s during delete: %s", fp, exc)
-
-    # 2. Canvas dependent records
-    if canvas_ids:
-        ph = ",".join("?" for _ in canvas_ids)
-        if "canvas_versions" in existing_tables:
-            con.execute(f"DELETE FROM canvas_versions WHERE canvas_id IN ({ph})", tuple(canvas_ids))
-        if "canvas_patch_events" in existing_tables:
-            con.execute(f"DELETE FROM canvas_patch_events WHERE canvas_id IN ({ph})", tuple(canvas_ids))
-
-    # 3. Media assets (also removes stored files)
-    if "media_assets" in existing_tables:
-        try:
-            from .media_store import delete_media_asset
-            media_ids = [r[0] for r in con.execute("SELECT id FROM media_assets WHERE chat_id=?", (chat_id,)).fetchall()]
-            for mid in media_ids:
-                delete_media_asset(con, mid)
-        except Exception as exc:
-            logger.warning("Failed to delete media_assets during delete for %s: %s", chat_id, exc)
-
-    # 4. FTS index entries for chunks
-    if "chunks_fts" in existing_tables:
-        try:
-            chunk_rows = con.execute("SELECT id FROM chunks WHERE chat_id=?", (chat_id,)).fetchall()
-            if chunk_rows:
-                cids_del = [int(r[0]) for r in chunk_rows]
-                texts_del = reconstruct_chunks(con, cids_del)
-                con.executemany(
-                    "INSERT INTO chunks_fts(chunks_fts, rowid, text, chat_id) VALUES('delete', ?, ?, ?)",
-                    [(cid_d, texts_del.get(cid_d, ""), chat_id) for cid_d in cids_del],
-                )
-        except Exception as exc:
-            logger.warning("Failed to prune chunks_fts during delete for %s: %s", chat_id, exc)
-
-    # 5. Any table with a chat_id column (messages, chunks, drafts, scribe_entries,
-    #    topic membership, geo edges, etc.) — skip FTS5 virtual/shadow tables & quote identifiers
-    _skip_tables = {"chats", "chunks_fts", "sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"}
-    for table in sorted(existing_tables):
-        if table in _skip_tables or "_fts" in table.lower() or table.startswith("sqlite_"):
-            continue
-        q_table = '"' + table.replace('"', '""') + '"'
-        try:
-            cols = {r[1] for r in con.execute(f"PRAGMA table_info({q_table})").fetchall()}
-            if "chat_id" in cols:
-                con.execute(f"DELETE FROM {q_table} WHERE chat_id=?", (chat_id,))
-        except sqlite3.OperationalError as exc:
-            logger.warning("Skipping table %s during delete_chat(%s): %s", table, chat_id, exc)
-
-    # 6. The chat row itself
-    con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+    _delete_chat_cascade(con, chat_id)
     con.commit()
     _bump_rev()
     return {"ok": True, "chat_id": chat_id, "deleted": True}
@@ -2829,7 +2810,7 @@ def api_remediate_canvases(con=Depends(get_con)):
 @app.post("/api/canvases/hydrate-gdrive")
 def api_hydrate_gdrive_canvases(payload: dict = Body(default={}), con=Depends(get_con)):
     from .arm_organize import hydrate_gdrive_stubs
-    limit = int((payload or {}).get("limit") or 50)
+    limit = _parse_int((payload or {}).get("limit"), 50, min_val=1, max_val=500, name="limit")
     canvas_id = str((payload or {}).get("canvas_id") or "").strip()
     res = hydrate_gdrive_stubs(con, ROOT, limit=limit, canvas_id=canvas_id)
     if res.get("hydrated"):
@@ -2916,7 +2897,10 @@ def canvas_detail(canvas_id: str, con=Depends(get_con)):
     ).fetchone()
     if not row:
         raise HTTPException(404)
-    return dict(row)
+    from .db import resolve_canvas_content
+    out = dict(row)
+    out["content"] = resolve_canvas_content(out.get("file_path"), out.get("content"))
+    return out
 
 
 @app.get("/api/canvas/{canvas_id}/export")
@@ -2974,8 +2958,8 @@ def api_canvas_patch_node(canvas_id: str, body: dict = Body(default={}), con=Dep
         new_content=str(b.get("new_content") or ""),
         mode=str(b.get("mode") or "replace"),
         expected_hash=str(b.get("expected_hash") or ""),
-        start_line=int(b.get("start_line") or 0),
-        end_line=int(b.get("end_line") or 0),
+        start_line=_parse_int(b.get("start_line"), 0, min_val=0, name="start_line"),
+        end_line=_parse_int(b.get("end_line"), 0, min_val=0, name="end_line"),
         push_live=bool(b.get("push_live", True)),
     )
     if res.get("error"):
@@ -2995,7 +2979,23 @@ def api_canvas_patches_pending(since_seq: int = 0, limit: int = 20, con=Depends(
 async def api_dom_snapshot_save(request: Request):
     """Save a stripped DOM snapshot from the Chrome extension into data/exports/dom_samples/."""
     from .dom_snapshot import save_dom_snapshot
-    body = await request.json()
+    _max_snap_bytes = 5 * 1024 * 1024
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > _max_snap_bytes:
+                raise HTTPException(413, "DOM snapshot payload too large")
+        except ValueError:
+            pass
+    raw_bytes = await request.body()
+    if len(raw_bytes) > _max_snap_bytes:
+        raise HTTPException(413, "DOM snapshot payload too large")
+    try:
+        body = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(400, "Invalid JSON payload")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object payload")
     return save_dom_snapshot(
         html=str(body.get("html") or ""),
         url=str(body.get("url") or ""),
@@ -3028,12 +3028,34 @@ async def api_dom_snapshot_pending(wait_s: float = 0.0):
 async def api_dom_snapshot_request(request: Request):
     """Request a live DOM snapshot from an open Chrome tab via the extension."""
     from .dom_snapshot import request_live_dom_snapshot
-    body = await request.json() if await request.body() else {}
+    raw_bytes = await request.body()
+    if raw_bytes:
+        try:
+            body = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            raise HTTPException(400, "Invalid JSON payload")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Expected JSON object payload")
+    else:
+        body = {}
+    raw_timeout = body.get("timeout_s")
+    if raw_timeout is None or raw_timeout == "":
+        timeout_s = 6.0
+    elif isinstance(raw_timeout, bool):
+        raise HTTPException(400, "Invalid timeout_s")
+    else:
+        try:
+            timeout_s = float(raw_timeout)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Invalid timeout_s")
+        if not math.isfinite(timeout_s):
+            raise HTTPException(400, "Invalid timeout_s")
+    timeout_s = max(0.5, min(30.0, timeout_s))
     return await asyncio.to_thread(
         request_live_dom_snapshot,
         host_filter=str(body.get("host_filter") or body.get("host") or body.get("url") or ""),
         selector=str(body.get("selector") or ""),
-        timeout_s=float(body.get("timeout_s") or 6.0),
+        timeout_s=timeout_s,
     )
 
 
@@ -3984,12 +4006,14 @@ def api_upload_media(body: dict = Body(default={}), con=Depends(get_con)):
         raise HTTPException(400, "data_b64 is required")
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
-    raw_b64 = "".join(raw_b64.split())
     try:
         max_mb = max(1, min(100, int(load_storage_settings().get("max_image_mb", 15))))
     except (TypeError, ValueError):
         max_mb = 15
     max_b64_len = (max_mb * 1024 * 1024 * 4 // 3) + 1024
+    if len(raw_b64) > max_b64_len * 2:
+        raise HTTPException(413, f"Image payload exceeds max_image_mb limit ({max_mb} MB)")
+    raw_b64 = "".join(raw_b64.split())
     if len(raw_b64) > max_b64_len:
         raise HTTPException(413, f"Image payload exceeds max_image_mb limit ({max_mb} MB)")
     try:
@@ -4056,7 +4080,7 @@ def api_convert_media(body: dict = Body(default={}), con=Depends(get_con)):
         con,
         media_id=str(body.get("media_id") or "all"),
         target_format=str(body.get("target_format") or "webp"),
-        quality=int(body.get("quality") or 85),
+        quality=_parse_int(body.get("quality"), 85, min_val=1, max_val=100, name="quality"),
     )
     if not res.get("ok"):
         raise HTTPException(400, res.get("error") or "Conversion failed")
@@ -4141,7 +4165,11 @@ def app_harness_raw(canvas_id: str, request: Request, flash_line: int = 0, flash
     atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
     if atype == "html" and (flash_line > 0 or (flash_text or "").strip()):
         total_lines = max(1, body.count("\n") + 1)
-        fl_json = json.dumps({"line": int(flash_line or 0), "total": total_lines, "text": (flash_text or "").strip()[:120]})
+        fl_json = (
+            json.dumps({"line": int(flash_line or 0), "total": total_lines, "text": (flash_text or "").strip()[:120]})
+            .replace("</", "<\\/")
+            .replace("<!--", "<\\!--")
+        )
         inject = (
             "<style>@keyframes _ccFlash{0%{outline:2px solid #38bdf8;background-color:rgba(56,189,248,0.28);}"
             "100%{outline:2px solid transparent;background-color:transparent;}}"
@@ -4484,8 +4512,12 @@ def api_app_harness_open_folder(canvas_id: str, request: Request, con=Depends(ge
     ):
         base_dir = root_dir / sub
         if base_dir.is_dir():
-            for match in base_dir.glob(f"{canvas_id}*"):
-                candidates.append((match, kind))
+            import glob as _glob
+            _esc_cid = _glob.escape(canvas_id)
+            _exact_cands = [base_dir / canvas_id, *base_dir.glob(f"{_esc_cid}.*")]
+            for match in _exact_cands:
+                if match.exists() and (match.name == canvas_id or match.stem == canvas_id):
+                    candidates.append((match, kind))
 
     target: Optional[Path] = None
     source_kind = "original"
@@ -4609,7 +4641,6 @@ def _attach_chat_annotations(con, items: list[dict]) -> list[dict]:
     cids = list({str(it.get("chat_id") or it.get("id") or "") for it in items if (it.get("chat_id") or it.get("id"))})
     if not cids:
         return items
-    placeholders = ",".join("?" for _ in cids)
     def _derive_web_url(source: str, cid: str, raw_url: str) -> str:
         u = str(raw_url or "").strip()
         if u.startswith(("http://", "https://")):
@@ -5349,7 +5380,8 @@ def _get_pdx_index(con):
     v7_meta = v7_dir / "adapter_meta.json"
     if v7_meta.exists():
         try:
-            v7_mtime = v7_meta.stat().st_mtime
+            _v7_st = v7_meta.stat()
+            v7_mtime = (_v7_st.st_mtime_ns, _v7_st.st_size)
             current_rev = _get_rev()
             _rev, cached_mtime, cached_idx = _pdx_index_cache
             if cached_mtime == v7_mtime and cached_idx is not None:
@@ -8101,19 +8133,97 @@ async def api_import_upload(
                 return True
 
             if "multipart/form-data" in content_type.lower():
+                m_bound = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, flags=re.IGNORECASE)
+                boundary = (m_bound.group(1) or m_bound.group(2) or "").strip() if m_bound else ""
+                if not boundary:
+                    raise HTTPException(400, "Missing multipart boundary")
+                delim = b"--" + boundary.encode("latin-1", errors="ignore")
+                crlf_delim = b"\r\n" + delim
+                _chunk_sz = 65536
+                _max_hdr_bytes = 16384
+
+                def _extract_filename(hdr_bytes: bytes) -> str:
+                    hdr_text = hdr_bytes.decode("utf-8", errors="replace")
+                    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", hdr_text)
+                    if m_ext:
+                        return urllib.parse.unquote(m_ext.group(1).strip())
+                    m_fn = re.search(r'filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))', hdr_text, flags=re.IGNORECASE)
+                    if m_fn:
+                        return (m_fn.group(1) if m_fn.group(1) is not None else m_fn.group(2) or "").strip()
+                    return ""
+
                 with spool_path.open("rb") as sp:
-                    msg = BytesParser(policy=email_default_policy).parse(sp)
-                if msg.is_multipart():
-                    for part in msg.iter_parts():
-                        fname = part.get_filename()
-                        if not fname:
-                            continue
-                        payload = part.get_payload(decode=True)
-                        if payload is None:
-                            text_payload = part.get_payload()
-                            payload = text_payload.encode("utf-8") if isinstance(text_payload, str) else b""
-                        if _save_part(str(fname), payload):
-                            saved += 1
+                    buf = b""
+                    eof = False
+
+                    def _fill(need_len: int) -> None:
+                        nonlocal buf, eof
+                        while not eof and len(buf) < need_len:
+                            c = sp.read(_chunk_sz)
+                            if not c:
+                                eof = True
+                                break
+                            buf += c
+
+                    # Skip synthetic header + preamble up to first boundary
+                    _fill(len(delim) + 4)
+                    idx = buf.find(delim)
+                    while idx < 0 and not eof:
+                        buf = buf[-(len(delim) + 2):]
+                        _fill(_chunk_sz)
+                        idx = buf.find(delim)
+                    if idx >= 0:
+                        buf = buf[idx + len(delim):]
+                        while True:
+                            _fill(4)
+                            if buf.startswith(b"--"):
+                                break
+                            if buf.startswith(b"\r\n"):
+                                buf = buf[2:]
+                            elif buf.startswith(b"\n"):
+                                buf = buf[1:]
+                            # Read part headers up to \r\n\r\n
+                            hdr_end = buf.find(b"\r\n\r\n")
+                            while hdr_end < 0 and not eof and len(buf) <= _max_hdr_bytes:
+                                _fill(len(buf) + _chunk_sz)
+                                hdr_end = buf.find(b"\r\n\r\n")
+                            if hdr_end < 0:
+                                break
+                            hdr_bytes = buf[:hdr_end]
+                            buf = buf[hdr_end + 4:]
+                            fname = _extract_filename(hdr_bytes)
+                            dest = _resolve_dest(fname) if fname else None
+                            out_fh = None
+                            try:
+                                if dest is not None:
+                                    dest.parent.mkdir(parents=True, exist_ok=True)
+                                    out_fh = dest.open("wb")
+                                hold = len(crlf_delim) + 4
+                                while True:
+                                    bpos = buf.find(crlf_delim)
+                                    if bpos >= 0:
+                                        if out_fh is not None and bpos > 0:
+                                            out_fh.write(buf[:bpos])
+                                        buf = buf[bpos + len(crlf_delim):]
+                                        break
+                                    if eof:
+                                        if out_fh is not None and buf:
+                                            out_fh.write(buf)
+                                        buf = b""
+                                        break
+                                    if len(buf) > hold:
+                                        flush_n = len(buf) - hold
+                                        if out_fh is not None:
+                                            out_fh.write(buf[:flush_n])
+                                        buf = buf[flush_n:]
+                                    _fill(len(buf) + _chunk_sz)
+                                if out_fh is not None:
+                                    out_fh.close()
+                                    out_fh = None
+                                    saved += 1
+                            finally:
+                                if out_fh is not None:
+                                    out_fh.close()
             else:
                 dest = _resolve_dest(str(fallback_fname))
                 if dest is not None:
@@ -8371,7 +8481,7 @@ def api_get_active_tab():
 _OPEN_TABS_LOCK = threading.Lock()
 _OPEN_TABS_EVENT = threading.Event()
 _OPEN_TABS_STATE: dict[str, Any] = {"tabs": [], "updated_at": 0.0}
-_OPEN_TABS_CMD_QUEUE: list[dict[str, Any]] = []
+_OPEN_TABS_CMD_QUEUE: deque[dict[str, Any]] = deque(maxlen=64)
 
 
 def _enrich_open_tabs_with_db(con, tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -9113,8 +9223,9 @@ def api_triage_clear(item_key: str):
         try:
             con.execute("DELETE FROM triage_state WHERE item_key = ?", (item_key,))
             con.commit()
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
         return {"ok": True, "item_key": item_key, "state": "active"}
     finally:
         con.close()
@@ -9284,10 +9395,11 @@ def api_seismograph_day(date: str, workspace: str | None = None):
         d = (date or "").strip()[:10]
         if not d:
             return {"date": "", "chats": [], "count": 0}
-        params: list = [f"{d}%", f"{d}%"]
+        esc_d = _escape_like(d)
+        params: list = [f"{esc_d}%", f"{esc_d}%"]
         ws_sql = ""
         if workspace:
-            ws_sql = " AND c.workspace = ?"
+            ws_sql = " AND COALESCE(c.workspace, 'default') = ?"
             params.append(workspace)
         rows = con.execute(
             f"""
@@ -9295,7 +9407,7 @@ def api_seismograph_day(date: str, workspace: str | None = None):
                    (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
             FROM chats c
             LEFT JOIN topics t ON t.id = c.topic_id
-            WHERE (COALESCE(c.started, '') LIKE ? OR COALESCE(c.updated, '') LIKE ?){ws_sql}
+            WHERE (COALESCE(c.started, '') LIKE ? ESCAPE '\\' OR COALESCE(c.updated, '') LIKE ? ESCAPE '\\'){ws_sql}
             ORDER BY c.n_msgs DESC, COALESCE(c.updated, '') DESC
             LIMIT 60
             """,
@@ -9354,23 +9466,28 @@ def api_seismograph_topic(
         if not matched_ids:
             return {"topic": target, "count": 0, "total_count": 0, "window_count": 0, "days": int(days) if (days is not None and int(days) > 0) else None, "window_only": bool(window_only), "truncated": False, "chats": []}
 
-        placeholders = ",".join("?" for _ in matched_ids)
-        params: list = list(matched_ids)
-        ws_sql = ""
-        if workspace:
-            ws_sql = " AND c.workspace = ?"
-            params.append(workspace)
-        rows = con.execute(
-            f"""
-            SELECT c.id, c.title, c.source, c.updated, c.started, c.n_msgs, c.url, t.name,
-                   (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
-            FROM chats c
-            LEFT JOIN topics t ON t.id = c.topic_id
-            WHERE c.topic_id IN ({placeholders}){ws_sql}
-            ORDER BY COALESCE(c.updated, c.started, '') DESC, c.n_msgs DESC
-            """,
-            params,
-        ).fetchall()
+        rows = []
+        ws_sql = " AND COALESCE(c.workspace, 'default') = ?" if workspace else ""
+        for batch in _chunked(matched_ids, 900):
+            placeholders = ",".join("?" for _ in batch)
+            params: list = list(batch)
+            if workspace:
+                params.append(workspace)
+            rows.extend(
+                con.execute(
+                    f"""
+                    SELECT c.id, c.title, c.source, c.updated, c.started, c.n_msgs, c.url, t.name,
+                           (SELECT COUNT(*) FROM canvases cv WHERE cv.chat_id = c.id) AS canvas_count
+                    FROM chats c
+                    LEFT JOIN topics t ON t.id = c.topic_id
+                    WHERE c.topic_id IN ({placeholders}){ws_sql}
+                    ORDER BY COALESCE(c.updated, c.started, '') DESC, c.n_msgs DESC
+                    """,
+                    params,
+                ).fetchall()
+            )
+        if len(matched_ids) > 900:
+            rows.sort(key=lambda r: (str(r[3] or r[4] or ""), int(r[5] or 0)), reverse=True)
 
         days_clean = max(1, min(int(days), 3650)) if (days is not None and int(days) > 0) else None
         cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days_clean - 1)) if days_clean else None
@@ -9487,12 +9604,22 @@ def api_harvest_skills(payload: dict = Body(default={})):
 
 # --- v2.3.0 Storage, Topic Tree & Geo Graph Endpoints ---
 
+_STORAGE_STATS_LOCK = threading.Lock()
+_STORAGE_STATS_CACHE: dict[tuple[str, int, int], tuple[float, dict]] = {}
+
+
 def compute_storage_stats(con, db_path: Path | None = None) -> dict:
     """Compute exact SQLite storage metrics, table counts, embedding format breakdown, and estimated savings."""
     target_db = Path(db_path) if db_path is not None else DB_PATH
     db_bytes = target_db.stat().st_size if target_db.exists() else 0
     wal_path = Path(str(target_db) + "-wal")
     wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    cache_key = (str(target_db), db_bytes, wal_bytes)
+    now_mono = time.monotonic()
+    with _STORAGE_STATS_LOCK:
+        cached = _STORAGE_STATS_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < 5.0:
+            return dict(cached[1])
     pdx_path = target_db.parent / "chunks.pdx"
     pdx_bytes = pdx_path.stat().st_size if pdx_path.exists() else 0
 
@@ -9558,7 +9685,7 @@ def compute_storage_stats(con, db_path: Path | None = None) -> dict:
     emb_savings_bytes = f32_total * (1536 - 388) + f16_total * (768 - 388)
     estimated_savings_bytes = freelist_bytes + emb_savings_bytes
 
-    return {
+    res = {
         "ok": True,
         "db_path": str(target_db),
         "db_bytes": db_bytes,
@@ -9581,6 +9708,11 @@ def compute_storage_stats(con, db_path: Path | None = None) -> dict:
         "estimated_savings_bytes": estimated_savings_bytes,
         "estimated_savings_mb": round(estimated_savings_bytes / (1024 * 1024), 2),
     }
+    with _STORAGE_STATS_LOCK:
+        if len(_STORAGE_STATS_CACHE) > 8:
+            _STORAGE_STATS_CACHE.clear()
+        _STORAGE_STATS_CACHE[cache_key] = (now_mono, res)
+    return dict(res)
 
 
 @app.get("/api/storage/db-stats")
@@ -9680,10 +9812,15 @@ def api_geo_rebuild(payload: dict = Body(default={})):
 
     if workspace:
         from .db import get_workspace_db_path
-        ws_db = get_workspace_db_path(str(workspace))
+        ws_str = str(workspace).strip()
+        if "create_dirs" in inspect.signature(get_workspace_db_path).parameters:
+            ws_db = get_workspace_db_path(ws_str, create_dirs=False)
+        else:
+            safe_ws = re.sub(r"[^a-zA-Z0-9_-]", "_", ws_str).strip("_").lower()
+            ws_db = DB_PATH if (not safe_ws or safe_ws == "default") else (DB_PATH.parent / "workspaces" / safe_ws / "chats.sqlite")
         if not ws_db.exists():
             raise HTTPException(status_code=404, detail=f"Workspace database not found: {workspace}")
-        con = connect(workspace=str(workspace))
+        con = connect(workspace=ws_str)
     else:
         con = connect()
     try:
@@ -9774,28 +9911,36 @@ if __name__ == "__main__":
             def __init__(self, orig, fp):
                 self._orig = orig
                 self._fp = fp
+                self._lock = threading.Lock()
             def write(self, data):
-                try:
-                    if self._orig:
-                        self._orig.write(data)
-                except Exception:
-                    pass
-                try:
-                    _safe_data = re.sub(r"([?&]token=)[^&\s\"']+", r"\1***", str(data)) if isinstance(data, str) else data
-                    self._fp.write(_safe_data)
-                except Exception:
-                    pass
+                with self._lock:
+                    try:
+                        if self._orig:
+                            self._orig.write(data)
+                    except Exception:
+                        pass
+                    try:
+                        if isinstance(data, str):
+                            _safe_data = re.sub(r"([?&]token=)[^&\s\"']+", r"\1***", data)
+                            _safe_data = re.sub(r"\b(Bearer\s+)\S+", r"\1***", _safe_data, flags=re.IGNORECASE)
+                            _safe_data = re.sub(r"\b(ctx_ro_|ctx_sess_)[A-Za-z0-9_-]+", r"\1***", _safe_data)
+                        else:
+                            _safe_data = data
+                        self._fp.write(_safe_data)
+                    except Exception:
+                        pass
                 return len(data)
             def flush(self):
-                try:
-                    if self._orig:
-                        self._orig.flush()
-                except Exception:
-                    pass
-                try:
-                    self._fp.flush()
-                except Exception:
-                    pass
+                with self._lock:
+                    try:
+                        if self._orig:
+                            self._orig.flush()
+                    except Exception:
+                        pass
+                    try:
+                        self._fp.flush()
+                    except Exception:
+                        pass
             def isatty(self):
                 return False
 

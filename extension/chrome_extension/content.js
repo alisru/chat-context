@@ -5513,6 +5513,7 @@
     // Hydrate previously learned Learn-Once RPC templates from chrome.storage.local
     try {
       chrome.storage?.local?.get([CC_TPL_STORAGE_KEY], (res) => {
+        if (chrome.runtime?.lastError) return;
         const list = res && Array.isArray(res[CC_TPL_STORAGE_KEY]) ? res[CC_TPL_STORAGE_KEY] : [];
         if (list.length > 0) postToGeminiMain('CC_HYDRATE_TPLS', list);
       });
@@ -5544,6 +5545,7 @@
       if (type === 'CC_MAIN_READY') {
         try {
           chrome.storage?.local?.get([CC_TPL_STORAGE_KEY], (res) => {
+            if (chrome.runtime?.lastError) return;
             const list = res && Array.isArray(res[CC_TPL_STORAGE_KEY]) ? res[CC_TPL_STORAGE_KEY] : [];
             if (list.length > 0) postToGeminiMain('CC_HYDRATE_TPLS', list);
             requestGeminiMonacoAndReplay();
@@ -5579,10 +5581,14 @@
         enqueueTplWrite(() => new Promise((resolve) => {
           try {
             chrome.storage?.local?.get([CC_TPL_STORAGE_KEY], (res) => {
+              if (chrome.runtime?.lastError) { resolve(); return; }
               const prev = (res && Array.isArray(res[CC_TPL_STORAGE_KEY])) ? res[CC_TPL_STORAGE_KEY] : [];
               const next = prev.filter((t) => !(t && t.build === cleanTpl.build && t.kind === cleanTpl.kind));
               next.push(cleanTpl);
-              chrome.storage.local.set({ [CC_TPL_STORAGE_KEY]: next.slice(-12) }, () => resolve());
+              chrome.storage.local.set({ [CC_TPL_STORAGE_KEY]: next.slice(-12) }, () => {
+                void chrome.runtime?.lastError;
+                resolve();
+              });
             });
           } catch (_) {
             resolve();
@@ -7092,7 +7098,24 @@
     if (msg && msg.action === 'CAPTURE_DOM_SNAPSHOT') {
       try {
         const sel = String(msg.selector || '').trim();
-        const root = (sel && document.querySelector(sel)) || document.querySelector('main') || document.body;
+        let selRoot = null;
+        if (sel) {
+          try {
+            selRoot = document.querySelector(sel);
+          } catch (selErr) {
+            sendResponse({
+              ok: false,
+              error: 'invalid_selector',
+              detail: String(selErr?.message || selErr),
+              url: window.location.href,
+              host: window.location.hostname,
+              title: document.title || '',
+              selector: sel,
+            });
+            return true;
+          }
+        }
+        const root = selRoot || document.querySelector('main') || document.body;
         const clone = root ? root.cloneNode(true) : null;
         if (clone) {
           clone.querySelectorAll('script, style, svg, path, img, video, canvas, noscript, #chat-context-drawer').forEach(n => n.remove());

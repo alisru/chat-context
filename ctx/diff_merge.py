@@ -67,12 +67,14 @@ def three_way_merge(
       structured conflict objects containing base, ours, and theirs text so an
       AI or human can read every side and resolve them accurately.
     """
+    _eol = "\r\n" if ("\r\n" in (base_text or "") or "\r\n" in (ours_text or "")) else "\n"
     base = (base_text or "").replace("\r\n", "\n").splitlines()
     ours = (ours_text or "").replace("\r\n", "\n").splitlines()
     theirs = (theirs_text or "").replace("\r\n", "\n").splitlines()
 
     def _changes_by_base(target: list[str]) -> list[tuple[int, int, list[str]]]:
-        sm = difflib.SequenceMatcher(a=base, b=target, autojunk=False)
+        use_autojunk = (len(base) + len(target)) > 5000
+        sm = difflib.SequenceMatcher(a=base, b=target, autojunk=use_autojunk)
         out: list[tuple[int, int, list[str]]] = []
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag != "equal":
@@ -201,7 +203,7 @@ def three_way_merge(
         "has_conflicts": bool(conflicts),
         "conflict_count": len(conflicts),
         "auto_merged_hunks": auto_merged_hunks,
-        "merged_content": "\n".join(merged),
+        "merged_content": _eol.join(merged),
         "conflicts": conflicts,
         "resolution_hint": (
             "Review each conflict's base/ours/theirs text, produce the resolved merged content, "

@@ -85,8 +85,9 @@ async function reportOpenChatTabs(force = false) {
 }
 
 async function ensureOpenTabsSynced() {
+  if (await _isServerOffline()) return;
   const now = Date.now();
-  if (now < _canvasPatchOfflineUntil || (now - _lastOpenTabsCheckAt) < OPEN_TABS_EMPTY_CHECK_MS) return;
+  if ((now - _lastOpenTabsCheckAt) < OPEN_TABS_EMPTY_CHECK_MS) return;
   _lastOpenTabsCheckAt = now;
   try {
     const r = await apiFetch('/api/open-tabs', { skipPortProbe: true }, 3000);
@@ -241,12 +242,17 @@ let activeBaseUrlVerifiedAt = 0;
 let _baseUrlInFlight = null;
 let _baseUrlInFlightForce = false;
 
+let _lastStatusProbe = null;
+
 async function checkPort(port) {
   try {
     const res = await fetchWithTimeout('http://127.0.0.1:' + port + '/api/status', {}, 1500);
     if (res.ok) {
       const data = await res.json();
-      if (data && ('rev' in data || 'state' in data)) return true;
+      if (data && ('rev' in data || 'state' in data)) {
+        _lastStatusProbe = { url: 'http://127.0.0.1:' + port, data, ts: Date.now() };
+        return true;
+      }
     }
   } catch (e) {}
   return false;
@@ -523,12 +529,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'GET_SERVER_STATUS') {
     getBaseUrl(true)
       .then(async (url) => {
+        const targetUrl = activeBaseUrl || url;
+        if (_lastStatusProbe && _lastStatusProbe.url === targetUrl && (Date.now() - _lastStatusProbe.ts) < 3000) {
+          sendResponse({ ok: true, online: true, url: targetUrl, data: _lastStatusProbe.data });
+          return;
+        }
         const res = await apiFetch('/api/status', {}, 1800);
-        if (!res.ok) return sendResponse({ ok: false, online: false, url: activeBaseUrl || url });
+        if (!res.ok) return sendResponse({ ok: false, online: false, url: targetUrl });
         const data = await res.json().catch(() => ({}));
-        sendResponse({ ok: true, online: true, url: activeBaseUrl || url, data });
+        sendResponse({ ok: true, online: true, url: targetUrl, data });
       })
       .catch(() => sendResponse({ ok: false, online: false, url: activeBaseUrl }));
+    return true;
+  }
+
+  if (request.action === 'GET_OPEN_AI_TABS') {
+    chrome.tabs.query({}, (allTabs) => {
+      if (chrome.runtime.lastError || !Array.isArray(allTabs)) {
+        sendResponse({ ok: false, tabs: [], error: chrome.runtime.lastError?.message || 'Could not read tabs.' });
+        return;
+      }
+      const tabs = allTabs
+        .filter((t) => t.id && t.url && AI_TAB_URL_RE.test(t.url))
+        .map((t) => ({ id: t.id, windowId: t.windowId, title: t.title || '', url: t.url, active: !!t.active }));
+      sendResponse({ ok: true, tabs });
+    });
     return true;
   }
 
@@ -1198,7 +1223,7 @@ async function _captureTabDomWithFallback(tabId, selector = '') {
       action: 'CAPTURE_DOM_SNAPSHOT',
       selector: selector || '',
     });
-    if (snap && snap.ok && snap.html) return snap;
+    if (snap && ((snap.ok && snap.html) || snap.error === 'invalid_selector')) return snap;
   } catch (_) {}
 
   // Fallback via chrome.scripting.executeScript — works even on unrefreshed tabs
@@ -1393,11 +1418,30 @@ function _isBlockedMediaUrl(rawUrl) {
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) && _isPrivateIpv4(host)) return true;
   // Block loopback, link-local, ULA, unspecified, and IPv4-mapped private IPv6 literals
-  if (host === '::' || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+  if (
+    host === '::' ||
+    host === '::1' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe8') ||
+    host.startsWith('fe9') ||
+    host.startsWith('fea') ||
+    host.startsWith('feb') ||
+    host.startsWith('::ffff:0:') ||
+    /^0{1,4}(?::0{1,4}){5}:ffff:/i.test(host) ||
+    /^0{1,4}(?::0{1,4}){6}:0{0,3}[01]$/i.test(host)
+  ) {
     return true;
   }
-  const v4Mapped = host.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
-  if (v4Mapped && _isPrivateIpv4(v4Mapped[1])) return true;
+  const v4MappedDot = host.match(/^(?:0{1,4}(?::0{1,4}){4}:|::)ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (v4MappedDot && _isPrivateIpv4(v4MappedDot[1])) return true;
+  const v4MappedHex = host.match(/^(?:0{1,4}(?::0{1,4}){4}:|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (v4MappedHex) {
+    const hi = parseInt(v4MappedHex[1], 16);
+    const lo = parseInt(v4MappedHex[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    if (_isPrivateIpv4(ipv4)) return true;
+  }
   return false;
 }
 
@@ -1456,12 +1500,21 @@ async function _fetchAndUploadMedia(payload) {
   let resp = null;
   try {
     resp = await fetchWithTimeout(src, { credentials: allowCreds ? 'include' : 'omit' }, 20000);
+    if (resp && resp.url && _isBlockedMediaUrl(resp.url)) {
+      return { ok: false, error: 'Blocked redirect target URL for background fetch' };
+    }
     if (!resp.ok && allowCreds) {
       resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+      if (resp && resp.url && _isBlockedMediaUrl(resp.url)) {
+        return { ok: false, error: 'Blocked redirect target URL for background fetch' };
+      }
     }
   } catch (_) {
     if (allowCreds) {
       resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+      if (resp && resp.url && _isBlockedMediaUrl(resp.url)) {
+        return { ok: false, error: 'Blocked redirect target URL for background fetch' };
+      }
     }
   }
   if (!resp || !resp.ok) {

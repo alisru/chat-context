@@ -243,7 +243,12 @@ def light_stem(word: str) -> str:
     ):
         if w.endswith(suffix) and len(w) - len(suffix) >= min_stem:
             base = w[: -len(suffix)] + repl
-            if suffix == "ing" and len(base) >= 4 and base[-1] == base[-2]:
+            if (
+                suffix == "ing"
+                and len(base) >= 4
+                and base[-1] == base[-2]
+                and base[-1] not in ("l", "s", "z", "d", "f")
+            ):
                 base = base[:-1]
             return base
     return w
@@ -1268,6 +1273,12 @@ class ProductionSearchEngine:
         # Ensure extra_title_cids have at least their first chunk loaded if available
         missing_cids = [cid for cid in extra_title_cids if cid not in cand_chat_chunks]
         if missing_cids:
+            missing_cids.sort(
+                key=lambda cid: (
+                    -sum(1 for t in sub_raw_set if t in titles_lower.get(cid, "")),
+                    cid,
+                )
+            )
             ph = ",".join("?" for _ in missing_cids[:60])
             try:
                 fetched_m = con.execute(

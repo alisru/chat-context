@@ -668,15 +668,15 @@ def apply_v230_schema(con: sqlite3.Connection) -> None:
 
 
 def _slug_workspace(ws: str | None) -> str:
-    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (ws or "default").strip()).strip("_").lower()
-    return s or "default"
+    from .workspace_router import WorkspaceRouter
+    return WorkspaceRouter.slugify(ws or "default")
 
 
-def get_workspace_db_path(workspace: str | None = None) -> Path:
-    slug = _slug_workspace(workspace)
-    if slug == "default":
-        return DB_PATH
-    return WORKSPACES_DIR / slug / "chats.sqlite"
+def get_workspace_db_path(workspace: str | None = None, *, create_dirs: bool = True) -> Path:
+    from .workspace_router import WorkspaceRouter
+    router = WorkspaceRouter(ROOT, DB_PATH)
+    router.workspaces_dir = WORKSPACES_DIR
+    return router.get_db_path(workspace, create_dirs=create_dirs)
 
 
 def list_workspace_dbs() -> list[dict]:
@@ -1026,9 +1026,19 @@ def _is_safe_canvas_disk_path(p: Path) -> bool:
     return False
 
 
+import threading as _cache_threading
+
 _CANVAS_FILE_CACHE: dict[str, tuple[int, int, str]] = {}
+_CANVAS_FILE_CACHE_LOCK = _cache_threading.Lock()
 _CANVAS_FILE_CACHE_MAX = 8
 _CANVAS_FILE_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _parse_mmap_mb() -> int:
+    try:
+        return max(0, int(os.environ.get("CHAT_CONTEXT_MMAP_MB", "0") or 0))
+    except (ValueError, TypeError):
+        return 0
 
 
 def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
@@ -1040,14 +1050,16 @@ def resolve_canvas_content(file_path: str | None, stored_content: Any) -> str:
             if p.is_file() and _is_safe_canvas_disk_path(p):
                 st = p.stat()
                 key = str(p.resolve())
-                cached = _CANVAS_FILE_CACHE.get(key)
+                with _CANVAS_FILE_CACHE_LOCK:
+                    cached = _CANVAS_FILE_CACHE.get(key)
                 if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                     return cached[2]
                 txt = p.read_text(encoding="utf-8", errors="replace")
                 if st.st_size <= _CANVAS_FILE_CACHE_MAX_BYTES:
-                    if len(_CANVAS_FILE_CACHE) >= _CANVAS_FILE_CACHE_MAX:
-                        _CANVAS_FILE_CACHE.pop(next(iter(_CANVAS_FILE_CACHE)), None)
-                    _CANVAS_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, txt)
+                    with _CANVAS_FILE_CACHE_LOCK:
+                        if len(_CANVAS_FILE_CACHE) >= _CANVAS_FILE_CACHE_MAX:
+                            _CANVAS_FILE_CACHE.pop(next(iter(_CANVAS_FILE_CACHE)), None)
+                        _CANVAS_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, txt)
                 return txt
         except OSError:
             pass
@@ -1081,8 +1093,8 @@ def connect(db_path: Path | None = None, workspace: str | None = None):
         con.execute("PRAGMA temp_store = MEMORY")
         con.execute("PRAGMA cache_size = -16384")
         con.execute("PRAGMA journal_size_limit = 67108864")
-        _mmap_mb = int(os.environ.get("CHAT_CONTEXT_MMAP_MB", "0") or 0)
-        con.execute(f"PRAGMA mmap_size = {max(0, _mmap_mb) * 1024 * 1024}")
+        _mmap_mb = _parse_mmap_mb()
+        con.execute(f"PRAGMA mmap_size = {_mmap_mb * 1024 * 1024}")
         if db_path is None and (not workspace or workspace == "default") and is_separate_canvases_db():
             cv_db = get_canvases_db_path()
             if cv_db.resolve() != target_db.resolve():
@@ -1109,8 +1121,8 @@ def connect_canvases(init: bool = False):
         con.execute("PRAGMA synchronous = NORMAL")
         con.execute("PRAGMA cache_size = -16384")
         con.execute("PRAGMA journal_size_limit = 67108864")
-        _mmap_mb = int(os.environ.get("CHAT_CONTEXT_MMAP_MB", "0") or 0)
-        con.execute(f"PRAGMA mmap_size = {max(0, _mmap_mb) * 1024 * 1024}")
+        _mmap_mb = _parse_mmap_mb()
+        con.execute(f"PRAGMA mmap_size = {_mmap_mb * 1024 * 1024}")
         return con
     except Exception:
         con.close()
@@ -1301,68 +1313,69 @@ def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict
     before_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
 
     if enable:
-        init_canvases_db(cv_db)
-        src = sqlite3.connect(DB_PATH, timeout=60)
-        src.row_factory = DecompressingRow
-        dst = sqlite3.connect(cv_db, timeout=60)
-        migrated = 0
-        trimmed = 0
-        try:
-            has_canvases = src.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
-            ).fetchone()
-            if has_canvases:
-                cur = src.execute("SELECT * FROM canvases")
-                while True:
-                    batch = cur.fetchmany(200)
-                    if not batch:
-                        break
-                    for row in batch:
-                        d = dict(row)
-                        fp = str(d.get("file_path") or "").strip()
-                        raw_c = decompress_text(d.get("content") or "")
-                        store_c = make_canvas_db_content(fp, raw_c) if trim_pointers else raw_c
-                        if trim_pointers and len(store_c) < len(raw_c):
-                            trimmed += 1
-                        dst.execute(
-                            """INSERT OR REPLACE INTO canvases(
-                                   id, chat_id, title, content, type, file_path, workspace, updated,
-                                   summary, tags_json, project_name, first_seen, summarized_at
-                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                            (
-                                d.get("id"), d.get("chat_id") or "", d.get("title") or "", store_c,
-                                d.get("type") or "", fp, d.get("workspace") or "default", d.get("updated") or "",
-                                d.get("summary") or "", d.get("tags_json") or "{}",
-                                d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
-                            ),
+        with CHATS_WRITE_LOCK:
+            init_canvases_db(cv_db)
+            src = sqlite3.connect(DB_PATH, timeout=60)
+            src.row_factory = DecompressingRow
+            dst = sqlite3.connect(cv_db, timeout=60)
+            migrated = 0
+            trimmed = 0
+            try:
+                has_canvases = src.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvases'"
+                ).fetchone()
+                if has_canvases:
+                    cur = src.execute("SELECT * FROM canvases")
+                    while True:
+                        batch = cur.fetchmany(200)
+                        if not batch:
+                            break
+                        for row in batch:
+                            d = dict(row)
+                            fp = str(d.get("file_path") or "").strip()
+                            raw_c = decompress_text(d.get("content") or "")
+                            store_c = make_canvas_db_content(fp, raw_c) if trim_pointers else raw_c
+                            if trim_pointers and len(store_c) < len(raw_c):
+                                trimmed += 1
+                            dst.execute(
+                                """INSERT OR REPLACE INTO canvases(
+                                       id, chat_id, title, content, type, file_path, workspace, updated,
+                                       summary, tags_json, project_name, first_seen, summarized_at
+                                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                (
+                                    d.get("id"), d.get("chat_id") or "", d.get("title") or "", store_c,
+                                    d.get("type") or "", fp, d.get("workspace") or "default", d.get("updated") or "",
+                                    d.get("summary") or "", d.get("tags_json") or "{}",
+                                    d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
+                                ),
+                            )
+                            migrated += 1
+                        dst.commit()
+                    src_count = int(src.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
+                    dst_count = int(dst.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
+                    if dst_count < src_count:
+                        raise RuntimeError(
+                            f"Canvas migration count mismatch (src={src_count}, dst={dst_count}); aborting before dropping source tables"
                         )
-                        migrated += 1
-                    dst.commit()
-                src_count = int(src.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
-                dst_count = int(dst.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
-                if dst_count < src_count:
-                    raise RuntimeError(
-                        f"Canvas migration count mismatch (src={src_count}, dst={dst_count}); aborting before dropping source tables"
-                    )
-                cfg = load_config()
-                cfg["separate_canvases_db"] = True
-                save_config(cfg)
-                for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
-                    src.execute(f"DROP TRIGGER IF EXISTS {trig}")
-                src.execute("DROP TABLE IF EXISTS canvases_fts")
-                src.execute("DROP TABLE IF EXISTS canvases")
-                src.commit()
-                try:
-                    src.execute("VACUUM")
-                except sqlite3.OperationalError:
-                    pass
-            else:
-                cfg = load_config()
-                cfg["separate_canvases_db"] = True
-                save_config(cfg)
-        finally:
-            src.close()
-            dst.close()
+                    cfg = load_config()
+                    cfg["separate_canvases_db"] = True
+                    save_config(cfg)
+                    for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
+                        src.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                    src.execute("DROP TABLE IF EXISTS canvases_fts")
+                    src.execute("DROP TABLE IF EXISTS canvases")
+                    src.commit()
+                    try:
+                        src.execute("VACUUM")
+                    except sqlite3.OperationalError:
+                        pass
+                else:
+                    cfg = load_config()
+                    cfg["separate_canvases_db"] = True
+                    save_config(cfg)
+            finally:
+                src.close()
+                dst.close()
 
         after_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
         canvases_mb = round(cv_db.stat().st_size / (1024 * 1024), 2) if cv_db.exists() else 0.0

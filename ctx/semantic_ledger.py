@@ -52,7 +52,7 @@ NEG_MODS: dict[str, float] = {
     "crash": -1.3, "crashing": -1.3, "broken": -1.3, "bug": -1.0, "race": -1.0,
     "blocker": -1.3, "stale": -0.9, "missing": -1.0, "clipped": -0.9,
     "reject": -1.5, "rejected": -1.5, "avoid": -1.0, "never": -1.5,
-    "dont": -1.3, "do_not": -1.5, "dont_touch": -1.8, "no": -0.7,
+    "dont": -1.3, "no": -0.7,
     "without": -0.8, "retired": -1.2, "inverted": -1.2, "drifted": -1.0,
 }
 
@@ -67,7 +67,7 @@ NEG_PHRASES: list[tuple[re.Pattern[str], str, float]] = [
 SYM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./-]*(?:\.[A-Za-z0-9]+)*[A-Za-z0-9]")
 _LINE_REF_RE = re.compile(r"^(?:-\s+)?(?:\[[A-Z]+\s+)?#?(\d+[UA]?)[\]:]?\s*(.*)$")
 _BADGE_RE = re.compile(r"\[(?:STOPPED/DISABLED|LATEST|CORR|PLAN|OPEN\?|START\s+#?\d+[UA]?)\]\s*")
-_DOT_PAIR_RE = re.compile(r"(\w)\.(\w)")
+_DOT_PAIR_RE = re.compile(r"(?<=\w)\.(?=\w)")
 _CLAUSE_SPLIT_RE = re.compile(r"\s+(?:and|but|while|whereas|after|without|goal\s+is)\s+|[.;!\n]+|,\s+")
 
 
@@ -88,11 +88,12 @@ def _split_segments(text: str) -> list[tuple[str, str, str]]:
 
 
 def _split_clauses_dot_safe(text: str) -> list[str]:
-    prot = text
-    while _DOT_PAIR_RE.search(prot):
-        prot = _DOT_PAIR_RE.sub(r"\1<DOT>\2", prot)
+    sentinel = "\x00DOT\x00"
+    while sentinel in text:
+        sentinel += "_"
+    prot = _DOT_PAIR_RE.sub(sentinel, text)
     clauses = _CLAUSE_SPLIT_RE.split(prot)
-    return [c.replace("<DOT>", ".").strip() for c in clauses if c.strip()]
+    return [c.replace(sentinel, ".").strip() for c in clauses if c.strip()]
 
 
 def _extract_terms(clause: str) -> list[tuple[str, str]]:
@@ -235,12 +236,13 @@ def analyze_text(text: str, top_k: int = 10, summary_k: int = 5) -> dict[str, An
     target_terms = {r["low"]: r["heat"] for r in rows[:max(12, top_k)]}
     covered: set[str] = set()
     picked: list[tuple[int, str, str, set[str], float]] = []
+    picked_idxs: set[int] = set()
     for _ in range(min(summary_k, len(seg_scores))):
         best = None
         best_val = -1.0
         for item in seg_scores:
             idx, _, _, s_terms, mod_e = item
-            if any(p[0] == idx for p in picked):
+            if idx in picked_idxs:
                 continue
             novel = sum(target_terms.get(t, weights.get(t, 0.5) * 0.25) for t in (s_terms - covered))
             val = novel + mod_e * 0.35
@@ -250,6 +252,7 @@ def analyze_text(text: str, top_k: int = 10, summary_k: int = 5) -> dict[str, An
         if not best or best_val <= 0:
             break
         picked.append(best)
+        picked_idxs.add(best[0])
         covered |= best[3]
     picked.sort(key=lambda x: x[0])
 

@@ -263,6 +263,11 @@ def _parse_iso_dt(ts_iso: str):
     return dt.astimezone(timezone.utc)
 
 
+def _turn_sort_key(t):
+    dt = _parse_iso_dt(t[0])
+    return (dt is None, dt.timestamp() if dt is not None else 0.0, str(t[0] or ""))
+
+
 def _parse_takeout_ts(raw_ts: str):
     from datetime import datetime, timezone, timedelta
     s = re.sub(r"\s+", " ", raw_ts.replace("\u202f", " ").replace("\xa0", " ")).strip()
@@ -412,10 +417,6 @@ def parse_gemini_takeout_html(text: str, session_gap_minutes: int = 30, semantic
             unlinked_turns.append((ts_iso or "", prompt_txt, resp_txt))
 
     payloads = []
-    def _turn_sort_key(t):
-        dt = _parse_iso_dt(t[0])
-        return (dt is None, dt.timestamp() if dt is not None else 0.0, t[0])
-
     for convo_id, entry in url_chats.items():
         turns = sorted(entry["turns"], key=_turn_sort_key)
         messages = []
@@ -438,7 +439,7 @@ def parse_gemini_takeout_html(text: str, session_gap_minutes: int = 30, semantic
         })
 
     if unlinked_turns:
-        unlinked_turns.sort(key=lambda t: t[0])
+        unlinked_turns.sort(key=_turn_sort_key)
         if semantic_split:
             sessions = _split_turns_semantic(unlinked_turns)
         else:
@@ -604,7 +605,7 @@ def parse_gemini_takeout_json(data, session_gap_minutes: int = 30, semantic_spli
 
     payloads = []
     for convo_id, entry in url_chats.items():
-        turns = sorted(entry["turns"], key=lambda t: t[0])
+        turns = sorted(entry["turns"], key=_turn_sort_key)
         messages = []
         first_prompt = ""
         for ts_iso, prompt_txt, resp_txt in turns:
@@ -625,7 +626,7 @@ def parse_gemini_takeout_json(data, session_gap_minutes: int = 30, semantic_spli
         })
 
     if unlinked_turns:
-        unlinked_turns.sort(key=lambda t: str(t[0] or ''))
+        unlinked_turns.sort(key=_turn_sort_key)
         if semantic_split:
             sessions = _split_turns_semantic(unlinked_turns)
         else:
@@ -870,7 +871,7 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
     return {"ok": True, "folder": str(root), "workspace": ws, "imported": imported, "skipped": skipped, "failed": failed}
 
 
-def import_claude_export_zip(zip_path, con=None) -> dict:
+def import_claude_export_zip(zip_path, con=None, workspace: str = "default") -> dict:
     """Import Claude data export ZIP (conversations.json + tool_use artifacts/create_file canvases)."""
     import zipfile
     from .db import connect
@@ -948,6 +949,7 @@ def import_claude_export_zip(zip_path, con=None) -> dict:
                 "source": "claude",
                 "title": title,
                 "url": f"https://claude.ai/chat/{uuid}",
+                "workspace": (workspace or "default").strip() or "default",
                 "created_at": conv.get("created_at") or "",
                 "updated_at": conv.get("updated_at") or "",
                 "messages": msgs,
@@ -1332,11 +1334,11 @@ def _detect_and_import_single_file(
                             try:
                                 with zipfile.ZipFile(tmp_z, "w") as zout:
                                     zout.writestr("conversations.json", _read_zip_member_capped(z, member))
-                                r = import_claude_export_zip(tmp_z, con=con)
+                                r = import_claude_export_zip(tmp_z, con=con, workspace=workspace)
                             finally:
                                 tmp_z.unlink(missing_ok=True)
                         else:
-                            r = import_claude_export_zip(p, con=con)
+                            r = import_claude_export_zip(p, con=con, workspace=workspace)
                         return {
                             "file": p.name,
                             "format": "claude_export",
@@ -1370,14 +1372,22 @@ def _detect_and_import_single_file(
             return {"file": p.name, "format": "cas_export", "ok": True, "imported": 0, "canvases": int(r.get("added", 0)), "error": ""}
         # Fallback: generic single-chat JSON
         try:
-            ok = ingest_file(con, p)
-            return {"file": p.name, "format": "generic_chat", "ok": bool(ok), "imported": 1 if ok else 0, "canvases": 0, "error": ""}
+            ok, status = ingest_file(con, p)
+            return {
+                "file": p.name,
+                "format": "generic_chat",
+                "ok": ok is not False,
+                "imported": 1 if ok is True else 0,
+                "canvases": 0,
+                "error": "" if ok is not False else str(status),
+            }
         except Exception as exc:
             return {"file": p.name, "format": "generic_chat", "ok": False, "imported": 0, "canvases": 0, "error": str(exc)}
 
     if ext in (".html", ".htm"):
         try:
-            head = p.read_text(encoding="utf-8", errors="replace")[:8000]
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(8000)
         except OSError as exc:
             return {"file": p.name, "format": "html_error", "ok": False, "imported": 0, "canvases": 0, "error": str(exc)}
         if any(m in head for m in ("outer-cell", "content-cell", "Gemini Apps", "MyActivity", "mdl-grid")):
@@ -1387,8 +1397,15 @@ def _detect_and_import_single_file(
 
     if ext in (".md", ".txt"):
         try:
-            ok = ingest_file(con, p)
-            return {"file": p.name, "format": "generic_chat", "ok": bool(ok), "imported": 1 if ok else 0, "canvases": 0, "error": ""}
+            ok, status = ingest_file(con, p)
+            return {
+                "file": p.name,
+                "format": "generic_chat",
+                "ok": ok is not False,
+                "imported": 1 if ok is True else 0,
+                "canvases": 0,
+                "error": "" if ok is not False else str(status),
+            }
         except Exception as exc:
             return {"file": p.name, "format": "generic_chat", "ok": False, "imported": 0, "canvases": 0, "error": str(exc)}
 

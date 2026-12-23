@@ -37,6 +37,16 @@ _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _INLINE_TOKEN_RE = re.compile(
     r"(\[[^\]]+\]\(https?://[^)\s]+\)|https?://[^\s<>)\]]+|\*\*[^*]+\*\*|`[^`]+`)"
 )
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _strip_xml_ctrl(s: str) -> str:
+    return _XML_CTRL_RE.sub("", s or "")
+
+
+def _is_safe_docx_url(url: str) -> bool:
+    cleaned = _strip_xml_ctrl(url).strip().lower()
+    return cleaned.startswith(("http://", "https://", "mailto:"))
 
 
 def _safe_slug(name: str, fallback: str = "document") -> str:
@@ -659,15 +669,15 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
 
     def register_link(url: str) -> str:
         nonlocal rel_counter
+        cleaned_url = _strip_xml_ctrl(url)
         rid = f"rId{rel_counter}"
         rel_counter += 1
-        rels.append((rid, url))
+        rels.append((rid, cleaned_url))
         return rid
 
     def inline_runs_xml(text: str, base_rpr: str = "") -> str:
-        _ctrl_re = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
         def _clean_esc(s: str) -> str:
-            return _xml_esc(_ctrl_re.sub("", s))
+            return _xml_esc(_strip_xml_ctrl(s))
         parts: list[str] = []
         pos = 0
         for m in _INLINE_TOKEN_RE.finditer(text):
@@ -678,24 +688,30 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
             if tok.startswith("["):
                 lm = _MD_LINK_RE.match(tok)
                 if lm:
-                    lbl, url = lm.group(1), lm.group(2)
+                    lbl, url = lm.group(1), _strip_xml_ctrl(lm.group(2))
+                    if _is_safe_docx_url(url):
+                        rid = register_link(url)
+                        parts.append(
+                            f'<w:hyperlink r:id="{rid}" w:history="1">'
+                            f'<w:r><w:rPr><w:color w:val="1D4ED8"/><w:u w:val="single"/></w:rPr>'
+                            f'<w:t xml:space="preserve">{_clean_esc(lbl)}</w:t></w:r></w:hyperlink>'
+                        )
+                    else:
+                        parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(lbl)}</w:t></w:r>')
+                else:
+                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(tok)}</w:t></w:r>')
+            elif tok.startswith("http://") or tok.startswith("https://"):
+                url = _strip_xml_ctrl(tok.rstrip(".,;:"))
+                trail = tok[len(tok.rstrip(".,;:")) :]
+                if _is_safe_docx_url(url):
                     rid = register_link(url)
                     parts.append(
                         f'<w:hyperlink r:id="{rid}" w:history="1">'
                         f'<w:r><w:rPr><w:color w:val="1D4ED8"/><w:u w:val="single"/></w:rPr>'
-                        f'<w:t xml:space="preserve">{_clean_esc(lbl)}</w:t></w:r></w:hyperlink>'
+                        f'<w:t xml:space="preserve">{_clean_esc(url)}</w:t></w:r></w:hyperlink>'
                     )
                 else:
-                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(tok)}</w:t></w:r>')
-            elif tok.startswith("http://") or tok.startswith("https://"):
-                url = tok.rstrip(".,;:")
-                trail = tok[len(url) :]
-                rid = register_link(url)
-                parts.append(
-                    f'<w:hyperlink r:id="{rid}" w:history="1">'
-                    f'<w:r><w:rPr><w:color w:val="1D4ED8"/><w:u w:val="single"/></w:rPr>'
-                    f'<w:t xml:space="preserve">{_clean_esc(url)}</w:t></w:r></w:hyperlink>'
-                )
+                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(url)}</w:t></w:r>')
                 if trail:
                     parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(trail)}</w:t></w:r>')
             elif tok.startswith("**") and tok.endswith("**"):
@@ -788,10 +804,13 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
     ]
     for rid, url in rels:
+        safe_url = _strip_xml_ctrl(url)
+        if not _is_safe_docx_url(safe_url):
+            continue
         doc_rels_items.append(
             f'<Relationship Id="{rid}" '
             'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
-            f'Target="{_xml_esc(url)}" TargetMode="External"/>'
+            f'Target="{_xml_esc(safe_url)}" TargetMode="External"/>'
         )
     doc_rels_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'

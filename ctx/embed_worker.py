@@ -28,12 +28,16 @@ def main() -> int:
     from ctx.embed import embed_texts
 
     last_active = time.monotonic()
+    in_flight = 0
+    state_lock = threading.Lock()
     stop_flag = threading.Event()
 
     def _idle_watchdog() -> None:
         while not stop_flag.is_set():
             time.sleep(5.0)
-            if (time.monotonic() - last_active) >= IDLE_EXIT_SECONDS:
+            with state_lock:
+                idle_ok = (in_flight == 0) and ((time.monotonic() - last_active) >= IDLE_EXIT_SECONDS)
+            if idle_ok:
                 os._exit(0)
 
     threading.Thread(target=_idle_watchdog, name="embed-worker-idle", daemon=True).start()
@@ -43,7 +47,8 @@ def main() -> int:
         line = raw_line.strip()
         if not line:
             continue
-        last_active = time.monotonic()
+        with state_lock:
+            last_active = time.monotonic()
         try:
             req = json.loads(line)
         except Exception as exc:
@@ -62,6 +67,9 @@ def main() -> int:
             continue
         if op == "embed":
             texts = req.get("texts") or []
+            with state_lock:
+                in_flight += 1
+                last_active = time.monotonic()
             try:
                 vecs = np.asarray(embed_texts(texts), dtype=np.float32)
                 if vecs.ndim == 1:
@@ -75,7 +83,10 @@ def main() -> int:
                 }
             except Exception as exc:
                 resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            last_active = time.monotonic()
+            finally:
+                with state_lock:
+                    in_flight = max(0, in_flight - 1)
+                    last_active = time.monotonic()
             out.write(json.dumps(resp) + "\n")
             out.flush()
             continue

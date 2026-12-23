@@ -323,17 +323,27 @@
    */
   function markDraftPosted(id, fallbackPayload) {
     if (!id) return;
+    if (!chrome.runtime?.id) {
+      cleanup();
+      return;
+    }
     try {
       chrome.runtime.sendMessage({
         action: 'SCRIBE_MARK_POSTED',
         id: id,
         payload: fallbackPayload || null
+      }, () => {
+        if (chrome.runtime.lastError && isContextInvalidatedError(chrome.runtime.lastError)) {
+          cleanup();
+        }
       });
       const targetEl = activeElement || lastActiveElement;
       if (targetEl) {
         updateIndicator('saved', targetEl);
       }
-    } catch (e) {}
+    } catch (e) {
+      if (isContextInvalidatedError(e)) cleanup();
+    }
   }
 
   /**
@@ -805,17 +815,39 @@
     document.removeEventListener('blur', handleFlush, true);
     window.removeEventListener('beforeunload', handleFlush);
     document.removeEventListener('visibilitychange', onDocVisibilityChange);
+    detachBridgedFrameListeners();
   }
 
   // -----------------------------------------------------------------
   // WYSIWYG Iframe Bridge (CKEditor, TinyMCE, Drupal wysiwyg-processed)
   // -----------------------------------------------------------------
-  const bridgedDocs = new WeakSet();
+  let bridgedDocs = new WeakSet();
+  const bridgedFrameControllers = [];
+  let wysiwygScanRaf = null;
+
+  function detachBridgedFrameListeners() {
+    while (bridgedFrameControllers.length > 0) {
+      const ctrl = bridgedFrameControllers.pop();
+      try { ctrl.abort(); } catch (_) {}
+    }
+    bridgedDocs = new WeakSet();
+  }
+
+  function scheduleWysiwygScan() {
+    if (wysiwygScanRaf !== null) return;
+    wysiwygScanRaf = requestAnimationFrame(() => {
+      wysiwygScanRaf = null;
+      scanAndBridgeWysiwygIframes();
+    });
+  }
 
   function attachToFrameDocument(frameDoc) {
     if (!frameDoc || bridgedDocs.has(frameDoc)) return;
     try {
       bridgedDocs.add(frameDoc);
+      const ctrl = new AbortController();
+      const opts = { capture: true, signal: ctrl.signal };
+      bridgedFrameControllers.push(ctrl);
 
       frameDoc.addEventListener('input', (e) => {
         const root = getEditableRoot(e.target) || frameDoc.body;
@@ -823,14 +855,14 @@
           observeElement(root);
           evaluateTextChange(root);
         }
-      }, true);
+      }, opts);
 
       frameDoc.addEventListener('keyup', (e) => {
         const root = getEditableRoot(e.target) || frameDoc.body;
         if (root && !isSensitiveElement(root)) {
           evaluateTextChange(root);
         }
-      }, true);
+      }, opts);
 
       frameDoc.addEventListener('focusin', (e) => {
         const root = getEditableRoot(e.target) || frameDoc.body;
@@ -839,7 +871,7 @@
           lastActiveElement = root;
           observeElement(root);
         }
-      }, true);
+      }, opts);
 
       frameDoc.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -848,15 +880,15 @@
           if (isCanvasOrDocEditor(deep)) return;
           triggerPotentialSubmit('Enter-keydown', deep);
         }
-      }, true);
+      }, opts);
 
       frameDoc.addEventListener('submit', (e) => {
         triggerPotentialSubmit('form-submit', getDeepTarget(e));
-      }, true);
+      }, opts);
 
       frameDoc.addEventListener('blur', () => {
         handleFlush();
-      }, true);
+      }, opts);
     } catch (err) {}
   }
 
@@ -887,7 +919,7 @@
     for (const m of mutations) {
       for (const node of m.addedNodes) {
         if (node.nodeType !== 1) continue;
-        if (node.tagName === 'IFRAME' || (node.querySelector && node.querySelector('iframe'))) {
+        if (node.tagName === 'IFRAME' || (node.firstElementChild && node.querySelector && node.querySelector('iframe'))) {
           hasIframe = true;
           break;
         }
@@ -895,7 +927,7 @@
       if (hasIframe) break;
     }
     if (hasIframe) {
-      scanAndBridgeWysiwygIframes();
+      scheduleWysiwygScan();
     }
   });
   function syncCaptureAttachment() {
@@ -994,6 +1026,9 @@
     return svg;
   }
 
+  let cachedParentIframe = null;
+  let cachedIframeDoc = null;
+
   function positionIndicator(target) {
     if (!target) {
       hideIndicator();
@@ -1002,11 +1037,18 @@
     // If target is inside an iframe document or is an iframe document body, position relative to the iframe in top window
     let elToMeasure = target;
     if (target.ownerDocument && target.ownerDocument !== document) {
-      const parentIframe = Array.from(document.querySelectorAll('iframe')).find(f => {
-        try {
-          return f.contentDocument === target.ownerDocument;
-        } catch (e) { return false; }
-      });
+      let parentIframe = null;
+      if (cachedIframeDoc === target.ownerDocument && cachedParentIframe && document.contains(cachedParentIframe)) {
+        parentIframe = cachedParentIframe;
+      } else {
+        parentIframe = Array.from(document.querySelectorAll('iframe')).find(f => {
+          try {
+            return f.contentDocument === target.ownerDocument;
+          } catch (e) { return false; }
+        }) || null;
+        cachedIframeDoc = parentIframe ? target.ownerDocument : null;
+        cachedParentIframe = parentIframe;
+      }
       if (parentIframe) {
         elToMeasure = parentIframe;
       } else {
@@ -1084,17 +1126,20 @@
     }
   }
 
-  // Smoothly track element position on scroll and resize
-  const onWinScroll = () => {
-    if (activeElement && indicatorEl && indicatorEl.style.display === 'flex') {
-      positionIndicator(activeElement);
-    }
+  // Smoothly track element position on scroll and resize (rAF-throttled)
+  let indicatorPosRaf = null;
+  const scheduleIndicatorPosition = () => {
+    if (indicatorPosRaf !== null) return;
+    if (!(activeElement && indicatorEl && indicatorEl.style.display === 'flex')) return;
+    indicatorPosRaf = requestAnimationFrame(() => {
+      indicatorPosRaf = null;
+      if (activeElement && indicatorEl && indicatorEl.style.display === 'flex') {
+        positionIndicator(activeElement);
+      }
+    });
   };
-  const onWinResize = () => {
-    if (activeElement && indicatorEl && indicatorEl.style.display === 'flex') {
-      positionIndicator(activeElement);
-    }
-  };
+  const onWinScroll = scheduleIndicatorPosition;
+  const onWinResize = scheduleIndicatorPosition;
   window.addEventListener('scroll', onWinScroll, { passive: true, capture: true });
   window.addEventListener('resize', onWinResize, { passive: true });
 
@@ -1109,6 +1154,16 @@
     submitCheckTimer = null;
     clearTimeout(fadeTimeout);
     fadeTimeout = null;
+    if (wysiwygScanRaf !== null) {
+      cancelAnimationFrame(wysiwygScanRaf);
+      wysiwygScanRaf = null;
+    }
+    if (indicatorPosRaf !== null) {
+      cancelAnimationFrame(indicatorPosRaf);
+      indicatorPosRaf = null;
+    }
+    cachedParentIframe = null;
+    cachedIframeDoc = null;
     detachCaptureListeners();
     try { wysiwygObserver.disconnect(); } catch (_) {}
     wysiwygObserving = false;

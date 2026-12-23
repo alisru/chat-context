@@ -19,7 +19,25 @@ import io
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 from pathlib import Path
 from typing import Any
 
@@ -136,8 +154,7 @@ def save_storage_settings(updates: dict[str, Any], root_dir: Path | None = None)
                 val = bool(val)
             cfg[k] = val
     p = _settings_path(root_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    _atomic_write_bytes(p, json.dumps(cfg, indent=2).encode("utf-8"))
     cfg["pillow_available"] = has_pillow()
     return cfg
 
@@ -319,7 +336,7 @@ def save_media_asset(
 
     def _exec_media_writes() -> None:
         if not file_path.exists():
-            file_path.write_bytes(final_bytes)
+            _atomic_write_bytes(file_path, final_bytes)
         con.execute(
             """
             INSERT INTO media_assets
@@ -496,7 +513,7 @@ def convert_stored_media(
             new_sha = hashlib.sha256(new_bytes).hexdigest()
             new_fname = f"{new_sha[:16]}{new_ext}"
             new_path = media_dir / new_fname
-            new_path.write_bytes(new_bytes)
+            _atomic_write_bytes(new_path, new_bytes)
             new_rel = f"media/{new_fname}"
             con.execute(
                 "UPDATE media_assets SET mime_type=?, ext=?, byte_size=?, sha256=?, rel_path=? WHERE id=?",

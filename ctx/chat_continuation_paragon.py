@@ -39,6 +39,7 @@ import threading
 import time
 import zlib
 from collections import Counter, OrderedDict, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
@@ -931,11 +932,25 @@ class SimHashSubTurnDeduplicator:
                 slot["dup_count"] += 1
                 if quality > slot["quality"]:
                     cleaned = self._dedup_subturn_blocks(cleaned)
+                    # Remove superseded index entries owned by this slot before re-indexing
+                    old_exact = slot.get("_exact_key")
+                    if old_exact is not None and self._exact_idx.get(old_exact) == match_slot:
+                        del self._exact_idx[old_exact]
+                    old_pchar = slot.get("_pchar_key")
+                    if old_pchar is not None and self._prefix_char_idx.get(old_pchar) == match_slot:
+                        del self._prefix_char_idx[old_pchar]
+                    old_pword = slot.get("_pword_key")
+                    if old_pword is not None and self._prefix_word_idx.get(old_pword) == match_slot:
+                        del self._prefix_word_idx[old_pword]
                     slot["text"] = cleaned
+                    slot["orig_len"] = orig_len
                     slot["quality"] = quality
                     if sh64:
                         slot["simhash64"] = sh64
                     slot["norm_prefix"] = pchar or slot["norm_prefix"]
+                    slot["_exact_key"] = (role, exact_hash)
+                    slot["_pchar_key"] = (role, pchar) if pchar else None
+                    slot["_pword_key"] = (role, pword) if pword else None
                     self.stats["canonical_upgrades"] += 1
                     self._index_slot(match_slot, role, exact_hash, pchar, pword, sh64)
             else:
@@ -949,6 +964,9 @@ class SimHashSubTurnDeduplicator:
                     "simhash64": sh64,
                     "norm_prefix": pchar,
                     "dup_count": 0,
+                    "_exact_key": (role, exact_hash),
+                    "_pchar_key": (role, pchar) if pchar else None,
+                    "_pword_key": (role, pword) if pword else None,
                 })
                 self._index_slot(slot_id, role, exact_hash, pchar, pword, sh64)
                 raw_exact_seen[raw_sig] = slot_id
@@ -2514,7 +2532,26 @@ def find_related_sessions_bm25f(
                 break
 
         cmeta = chats[cid]
-        is_newer = bool(target_meta["updated"] and cmeta["updated"] > target_meta["updated"])
+        def _to_utc_epoch(ts_val: Any) -> float | None:
+            s = str(ts_val or "").strip()
+            if not s:
+                return None
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(s)
+            except ValueError:
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+
+        t_ep = _to_utc_epoch(target_meta["updated"])
+        c_ep = _to_utc_epoch(cmeta["updated"])
+        if t_ep is not None and c_ep is not None:
+            is_newer = c_ep > t_ep
+        else:
+            is_newer = bool(target_meta["updated"] and cmeta["updated"] > target_meta["updated"])
         if kg_ents:
             reason = f"shared entities: {', '.join(kg_ents[:5])}"
         else:
@@ -2977,7 +3014,8 @@ def _select_middle_keyframes_and_turns(
             middle_keyframes = _intra_turn_optical_keyframes(dedup_turns, idf_uni, default_idf, max_keyframes=3)
 
     # Sampled turns (head bookends + top info-gain pivots + tail bookends)
-    turn_budget_chars = max(1200, int(token_budget * 4 * profile.w_turns))
+    budget_chars = max(0, int(token_budget * 4))
+    turn_budget_chars = min(budget_chars, max(1200, int(budget_chars * profile.w_turns)))
     if n <= 10:
         cand_indices = list(range(n))
     else:
@@ -3321,7 +3359,7 @@ def _render_continuation_brief(
     psochic_summary: dict[str, Any],
     token_budget: int,
 ) -> tuple[str, int]:
-    max_chars = max(600, token_budget * 4)
+    max_chars = max(0, int(token_budget * 4))
     lines: list[str] = []
 
     title_clean = _soften_profanity(chat_meta["title"])
@@ -3595,27 +3633,25 @@ def continue_chat(
     )
 
     engine_norm = (engine or "paragon").strip().lower()
-    # Zero-LLM v5.7 chronological packet — only build when explicitly requested
-    # so default engine="paragon" avoids redundant double execution.
+    # Zero-LLM v5.7 chronological packet (part of the default continue_chat contract)
     v57_packet = ""
     v57_mode = "PASS_THROUGH"
     v57_stats: dict[str, Any] = {}
     semantic_state = ""
-    if engine_norm == "v57":
-        try:
-            from .continue_v57 import build_v57_packet, extract_semantic_state
+    try:
+        from .continue_v57 import build_v57_packet, extract_semantic_state
 
-            v57_turns = [
-                (int(t.get("idx", i)), str(t.get("role") or "user"), str(t.get("text") or ""))
-                for i, t in enumerate(clean_turns)
-            ]
-            v57_packet, v57_mode, v57_stats = build_v57_packet(
-                str(chat_meta.get("title") or cid),
-                v57_turns,
-            )
-            semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
-        except Exception:
-            pass
+        v57_turns = [
+            (int(t.get("idx", i)), str(t.get("role") or "user"), str(t.get("text") or ""))
+            for i, t in enumerate(clean_turns)
+        ]
+        v57_packet, v57_mode, v57_stats = build_v57_packet(
+            str(chat_meta.get("title") or cid),
+            v57_turns,
+        )
+        semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
+    except Exception:
+        pass
 
     out_brief = v57_packet if (engine_norm == "v57" and v57_packet) else brief
     out_est_tokens = int(v57_stats.get("v57_tok", est_tokens)) if (engine_norm == "v57" and v57_packet) else est_tokens
