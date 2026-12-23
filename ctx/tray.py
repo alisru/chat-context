@@ -153,14 +153,14 @@ class TunnelManager:
         token = get_or_create_mcp_token()
         return f"{public_url}/mcp?mode=compact&token={token}" if compact else f"{public_url}/mcp?token={token}"
 
-    def _drain_stdout(self, proc: subprocess.Popen[str], q: queue.Queue[str]) -> None:
+    def _drain_stdout(self, proc: subprocess.Popen[str], q: queue.Queue[str], active_event: threading.Event | None = None) -> None:
         """Continuously drain stdout so pipe buffers never deadlock; enqueue only while discovering URL."""
         try:
             stdout = getattr(proc, "stdout", None)
             if stdout is None:
                 return
             for line in iter(stdout.readline, ""):
-                if getattr(self, "_queue_active", False):
+                if active_event.is_set() if active_event is not None else getattr(self, "_queue_active", False):
                     q.put(line)
         except Exception:
             pass
@@ -171,14 +171,15 @@ class TunnelManager:
                 return True, self._build_mcp_url(self.public_url, compact=compact)
             cloudflared, tailscale, ngrok = shutil.which("cloudflared"), shutil.which("tailscale"), shutil.which("ngrok")
             if cloudflared:
-                self.provider, cmd = "cloudflared", [cloudflared, "tunnel", "--no-autoupdate", "--url", f"http://{self.host}:{self.port}"]
+                provider, cmd = "cloudflared", [cloudflared, "tunnel", "--no-autoupdate", "--url", f"http://{self.host}:{self.port}"]
             elif tailscale:
-                self.provider, cmd = "tailscale", [tailscale, "funnel", str(self.port)]
+                provider, cmd = "tailscale", [tailscale, "funnel", str(self.port)]
             elif ngrok:
-                self.provider, cmd = "ngrok", [ngrok, "http", str(self.port), "--log=stdout"]
+                provider, cmd = "ngrok", [ngrok, "http", str(self.port), "--log=stdout"]
             else:
                 self.provider = None
                 return False, "No tunnel binary found (cloudflared, tailscale, or ngrok)."
+            self.provider = provider
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -187,10 +188,11 @@ class TunnelManager:
             self.process = proc
             q: queue.Queue[str] = queue.Queue()
             self._stdout_queue = q
-            self._queue_active = True
+            active_event = threading.Event()
+            active_event.set()
             reader = threading.Thread(
                 target=self._drain_stdout,
-                args=(proc, q),
+                args=(proc, q, active_event),
                 name="chat-context-tunnel-stdout",
                 daemon=True,
             )
@@ -200,7 +202,7 @@ class TunnelManager:
         deadline, found_url = time.monotonic() + timeout, None
         try:
             while time.monotonic() < deadline:
-                if self.provider == "ngrok":
+                if provider == "ngrok":
                     try:
                         with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=0.5) as resp:
                             for t in json.loads(resp.read().decode("utf-8")).get("tunnels", []):
@@ -222,7 +224,7 @@ class TunnelManager:
                     if proc.poll() is not None and not reader.is_alive():
                         break
         finally:
-            self._queue_active = False
+            active_event.clear()
             while not q.empty():
                 try:
                     q.get_nowait()
@@ -230,7 +232,6 @@ class TunnelManager:
                     break
 
         if not found_url:
-            provider = self.provider or "tunnel"
             self.stop()
             return False, f"Timed out waiting for {provider} URL."
         with self._lock:
@@ -280,6 +281,7 @@ class ChatContextTray:
         if workspace is not None and WORKSPACE_SLUG_RE.fullmatch(raw_ws):
             os.environ["CHAT_CONTEXT_WORKSPACE"] = self.active_workspace
         self._health_lock = threading.Lock()
+        self._icon_lock = threading.Lock()
         self.health_status: dict[str, Any] = {"status": "ok", "summary": "Checking...", "warnings": 0, "errors": 0}
         self.tunnel = TunnelManager(host, port)
         self._tunnel_op_lock = threading.Lock()
@@ -292,7 +294,8 @@ class ChatContextTray:
     def _tooltip(self) -> str:
         with self._health_lock:
             status = self.health_status.get("status", "ok")
-        return f"Chat Context v{APP_VERSION} ({self.active_workspace}) — {status}"
+            ws = self.active_workspace
+        return f"Chat Context v{APP_VERSION} ({ws}) — {status}"
 
     def _doctor_label(self) -> str:
         with self._health_lock:
@@ -313,8 +316,9 @@ class ChatContextTray:
         clean = slug.strip()
         if clean != "default" and not WORKSPACE_SLUG_RE.fullmatch(clean):
             return False
-        self.active_workspace = clean
-        os.environ["CHAT_CONTEXT_WORKSPACE"] = clean
+        with self._health_lock:
+            self.active_workspace = clean
+            os.environ["CHAT_CONTEXT_WORKSPACE"] = clean
         self._refresh_icon()
         self._notify("Chat Context Workspace", f"Switched to workspace '{clean}'.")
         return True
@@ -408,23 +412,25 @@ class ChatContextTray:
                 pass
 
     def _refresh_icon(self) -> None:
-        if self.icon is not None:
-            try:
-                with self._health_lock:
-                    status = str(self.health_status.get("status", "ok"))
-                self.icon.icon = _create_tray_image(self.tunnel.active, status)
-                self.icon.title = self._tooltip()
-                self.icon.update_menu()
-            except Exception:
-                pass
+        with self._icon_lock:
+            if self.icon is not None:
+                try:
+                    with self._health_lock:
+                        status = str(self.health_status.get("status", "ok"))
+                    self.icon.icon = _create_tray_image(self.tunnel.active, status)
+                    self.icon.title = self._tooltip()
+                    self.icon.update_menu()
+                except Exception:
+                    pass
 
     def _notify(self, title: str, message: str) -> None:
-        if self.icon is not None:
-            try:
-                self.icon.notify(message, title)
-                return
-            except Exception:
-                pass
+        with self._icon_lock:
+            if self.icon is not None:
+                try:
+                    self.icon.notify(message, title)
+                    return
+                except Exception:
+                    pass
         print(f"[{title}] {message}", flush=True)
 
     def _build_workspace_items(self, item_cls: Any) -> list[Any]:

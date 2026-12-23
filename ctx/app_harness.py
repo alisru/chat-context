@@ -1375,7 +1375,7 @@ async function loadApps() {
   }
   empty.style.display = "none";
   grid.innerHTML = items.map(it => {
-    const badgeCls = "badge badge-" + (it.type || "text");
+    const badgeCls = "badge badge-" + String(it.type || "text").replace(/[^a-z0-9_-]/gi, "");
     const url = location.origin + it.app_path;
     return `
       <div class="card">
@@ -2179,7 +2179,7 @@ if (outlineBtn) {{
       const nodes = data.nodes || [];
       const list = document.getElementById("outline-list");
       list.innerHTML = nodes.map(n => `
-        <button class="outline-item" data-line="${{n.start_line}}" style="padding-left:${{6 + Math.max(0, (n.level || 1) - 1) * 10}}px;">
+        <button class="outline-item" data-line="${{Number(n.start_line) || 0}}" style="padding-left:${{6 + Math.max(0, (Number(n.level) || 1) - 1) * 10}}px;">
           ${{escHtml(n.title || n.node_id)}}
         </button>
       `).join("") || '<div style="font-size:12px;color:#8b9bb4;">No outline headings found.</div>';
@@ -3084,7 +3084,7 @@ function renderList() {
   }
   listEl.innerHTML = filtered.map(c => {
     const cls = "item" + (c.id === activeCanvasId ? " active" : "");
-    const bcls = "b-" + (c.type || "text");
+    const bcls = "b-" + String(c.type || "text").replace(/[^a-z0-9_-]/gi, "");
     return `
       <button class="${cls}" data-id="${esc(c.id)}">
         <div class="item-top">

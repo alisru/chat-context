@@ -192,6 +192,8 @@
       this.assistantStats = new Map(); // el -> { len, growthCount, firstTs, lastTs }
       this.observer = null;
       this.learnTimer = null;
+      this._dirtyElements = new Set();
+      this._dirtyFlushTimer = null;
 
       this._loadRules();
       this._captureBaseline();
@@ -436,6 +438,18 @@
       if (this.observer) return;
       const target = document.body || document.documentElement;
       if (!target) return;
+      const flushDirty = () => {
+        this._dirtyFlushTimer = null;
+        if (!this.pendingPrompt) {
+          this._dirtyElements.clear();
+          return;
+        }
+        const batch = Array.from(this._dirtyElements);
+        this._dirtyElements.clear();
+        for (const el of batch) {
+          this._considerElement(el);
+        }
+      };
       this.observer = new MutationObserver((mutations) => {
         if (window.location.href !== this.lastUrl) {
           this.lastUrl = window.location.href;
@@ -449,16 +463,19 @@
         if (!this.pendingPrompt) return;
         for (const m of mutations) {
           if (m.type === 'characterData' && m.target && m.target.parentElement) {
-            this._considerElement(m.target.parentElement);
+            this._dirtyElements.add(m.target.parentElement);
           } else if (m.type === 'childList') {
             for (const node of m.addedNodes) {
               if (node.nodeType === 1) {
-                this._considerElement(node);
+                this._dirtyElements.add(node);
               } else if (node.nodeType === 3 && node.parentElement) {
-                this._considerElement(node.parentElement);
+                this._dirtyElements.add(node.parentElement);
               }
             }
           }
+        }
+        if (this._dirtyElements.size > 0 && !this._dirtyFlushTimer) {
+          this._dirtyFlushTimer = setTimeout(flushDirty, 150);
         }
       });
       this.observer.observe(target, { childList: true, subtree: true, characterData: true });

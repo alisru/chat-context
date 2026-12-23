@@ -4,6 +4,7 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 import re
 import sqlite3
+import threading
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -50,12 +51,25 @@ _STOP_ENTITY_KEYS = frozenset(
 _CO_RETRIEVAL_WINDOW = 12
 _CO_RETRIEVAL_MIN_COUNT = 3
 _CO_RETRIEVAL_MIN_COHERENCE = 0.35
-_CO_RETRIEVAL_BUFFER: dict[int, deque[tuple[int, float]]] = {}
+_CO_RETRIEVAL_BUFFER: dict[tuple[str, int], deque[tuple[int, float]]] = {}
+_CO_RETRIEVAL_LOCK = threading.Lock()
+
+
+def _co_retrieval_db_key(con: sqlite3.Connection) -> str:
+    try:
+        for r in con.execute("PRAGMA database_list").fetchall():
+            if len(r) >= 3 and r[1] == "main":
+                p = str(r[2] or "")
+                return p if p else f"mem:{id(con)}"
+    except Exception:
+        pass
+    return f"con:{id(con)}"
 
 
 def reset_co_retrieval_buffer() -> None:
     """Clear the in-memory rolling co-retrieval buffer (useful for tests)."""
-    _CO_RETRIEVAL_BUFFER.clear()
+    with _CO_RETRIEVAL_LOCK:
+        _CO_RETRIEVAL_BUFFER.clear()
 
 
 def _utc_now_iso() -> str:
@@ -554,12 +568,15 @@ def record_co_retrieval(
     src = int(src_node_id)
     updated = 0
 
-    buf = _CO_RETRIEVAL_BUFFER.get(src)
-    if buf is None:
-        if len(_CO_RETRIEVAL_BUFFER) >= 2048:
-            _CO_RETRIEVAL_BUFFER.pop(next(iter(_CO_RETRIEVAL_BUFFER)))
-        buf = deque(maxlen=_CO_RETRIEVAL_WINDOW)
-        _CO_RETRIEVAL_BUFFER[src] = buf
+    db_k = _co_retrieval_db_key(con)
+    with _CO_RETRIEVAL_LOCK:
+        buf_key = (db_k, src)
+        buf = _CO_RETRIEVAL_BUFFER.get(buf_key)
+        if buf is None:
+            if len(_CO_RETRIEVAL_BUFFER) >= 2048:
+                _CO_RETRIEVAL_BUFFER.pop(next(iter(_CO_RETRIEVAL_BUFFER)))
+            buf = deque(maxlen=_CO_RETRIEVAL_WINDOW)
+            _CO_RETRIEVAL_BUFFER[buf_key] = buf
 
     for raw_dst in dst_node_ids:
         dst = int(raw_dst)
@@ -753,6 +770,21 @@ def prune_kg_edges(
             "SELECT id, node_type, ref_id FROM kg_nodes WHERE node_type NOT IN ('chat', 'canvas')"
         ).fetchall()
 
+        # Stage 2: Load active edges once in Python to eliminate N+1 per-entity SQL queries
+        all_stage2_edges = con.execute(
+            "SELECT src_id, dst_id, COALESCE(base_weight, 1.0) FROM kg_edges"
+        ).fetchall()
+        ent_neighbors: dict[int, set[int]] = {}
+        ent_max_bw: dict[int, float] = {}
+        for s_id, d_id, bw in all_stage2_edges:
+            s_i, d_i, bw_f = int(s_id), int(d_id), float(bw or 0.0)
+            ent_neighbors.setdefault(s_i, set()).add(d_i)
+            ent_neighbors.setdefault(d_i, set()).add(s_i)
+            if bw_f > ent_max_bw.get(s_i, float("-inf")):
+                ent_max_bw[s_i] = bw_f
+            if bw_f > ent_max_bw.get(d_i, float("-inf")):
+                ent_max_bw[d_i] = bw_f
+
         bad_entity_ids: set[int] = set()
         for ent_id, ntype, ref_id in entity_rows:
             eid = int(ent_id)
@@ -766,22 +798,11 @@ def prune_kg_edges(
                 bad_entity_ids.add(eid)
                 continue
 
-            inc = con.execute(
-                """
-                SELECT
-                    COUNT(DISTINCT CASE WHEN src_id = ? THEN dst_id ELSE src_id END) AS df,
-                    MAX(COALESCE(base_weight, 1.0)) AS max_bw
-                FROM kg_edges
-                WHERE src_id = ? OR dst_id = ?
-                """,
-                (eid, eid, eid),
-            ).fetchone()
-            if inc is None:
+            nbrs = ent_neighbors.get(eid)
+            if not nbrs:
                 continue
-            df = int(inc[0] or 0)
-            max_bw = float(inc[1] or 0.0)
-            if df == 0:
-                continue
+            df = len(nbrs)
+            max_bw = ent_max_bw.get(eid, 0.0)
             if n_chats >= 20 and df > max_df_ratio * n_chats:
                 bad_entity_ids.add(eid)
             elif df == 1 and max_bw <= 1.0:
@@ -798,28 +819,35 @@ def prune_kg_edges(
                 )
                 stop_hubs_removed += int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
 
-        # Stage 3a: Enforce bounded degree per chat node (top max_deg_chat)
+        # Stage 3a: Enforce bounded degree per chat node (top max_deg_chat) in bulk
         chat_nodes = con.execute("SELECT id, ref_id FROM kg_nodes WHERE node_type = 'chat'").fetchall()
         chat_ref_by_nid = {int(r[0]): str(r[1]) for r in chat_nodes}
 
         if max_deg_chat >= 0:
-            for cid_node in chat_ref_by_nid:
-                inc_edges = con.execute(
-                    """
-                    SELECT id, (COALESCE(base_weight, 1.0) + COALESCE(hebbian_weight, 0.0)) AS w
-                    FROM kg_edges
-                    WHERE src_id = ? OR dst_id = ?
-                    ORDER BY w DESC, id ASC
-                    """,
-                    (cid_node, cid_node),
-                ).fetchall()
-                if len(inc_edges) > max_deg_chat:
-                    drop_ids = [int(r[0]) for r in inc_edges[max_deg_chat:]]
-                    for i in range(0, len(drop_ids), 400):
-                        chunk = drop_ids[i : i + 400]
-                        ph = ",".join("?" for _ in chunk)
-                        cur = con.execute(f"DELETE FROM kg_edges WHERE id IN ({ph})", chunk)
-                        degree_pruned += int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
+            s3_edges = con.execute(
+                "SELECT id, src_id, dst_id, (COALESCE(base_weight, 1.0) + COALESCE(hebbian_weight, 0.0)) AS w "
+                "FROM kg_edges"
+            ).fetchall()
+            chat_inc: dict[int, list[tuple[float, int]]] = {}
+            for edge_id, s_id, d_id, w in s3_edges:
+                eid_i, s_i, d_i, w_f = int(edge_id), int(s_id), int(d_id), float(w or 0.0)
+                if s_i in chat_ref_by_nid:
+                    chat_inc.setdefault(s_i, []).append((w_f, eid_i))
+                if d_i != s_i and d_i in chat_ref_by_nid:
+                    chat_inc.setdefault(d_i, []).append((w_f, eid_i))
+            drop_chat_ids: set[int] = set()
+            for inc_list in chat_inc.values():
+                if len(inc_list) > max_deg_chat:
+                    inc_list.sort(key=lambda x: (-x[0], x[1]))
+                    for _w, eid_i in inc_list[max_deg_chat:]:
+                        drop_chat_ids.add(eid_i)
+            if drop_chat_ids:
+                drop_list = sorted(drop_chat_ids)
+                for i in range(0, len(drop_list), 400):
+                    chunk = drop_list[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = con.execute(f"DELETE FROM kg_edges WHERE id IN ({ph})", chunk)
+                    degree_pruned += int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
 
         # Build chat_node_id -> room_id (topic_id % 49) mapping for quiet-room preservation
         chat_room_map: dict[int, int] = {}
@@ -834,57 +862,67 @@ def prune_kg_edges(
         except sqlite3.OperationalError:
             pass
 
-        # Stage 3b: Enforce bounded degree per entity node (top max_deg_ent)
-        # while reserving at least 2 top-weight edges per topic room (topic_id % 49)
+        # Stage 3b: Enforce bounded degree per entity node (top max_deg_ent) in bulk
+        # while reserving up to 2 top-weight edges per topic room (topic_id % 49), capped at max_deg_ent
         if max_deg_ent >= 0:
-            rem_entities = con.execute(
-                "SELECT id FROM kg_nodes WHERE node_type NOT IN ('chat', 'canvas')"
-            ).fetchall()
-            for (ent_nid,) in rem_entities:
-                eid = int(ent_nid)
-                inc_edges = con.execute(
-                    """
-                    SELECT
-                        id,
-                        CASE WHEN src_id = ? THEN dst_id ELSE src_id END AS other_id,
-                        (COALESCE(base_weight, 1.0) + COALESCE(hebbian_weight, 0.0)) AS w
-                    FROM kg_edges
-                    WHERE src_id = ? OR dst_id = ?
-                    ORDER BY w DESC, id ASC
-                    """,
-                    (eid, eid, eid),
+            rem_ent_set = {
+                int(r[0])
+                for r in con.execute(
+                    "SELECT id FROM kg_nodes WHERE node_type NOT IN ('chat', 'canvas')"
                 ).fetchall()
+            }
+            s3b_edges = con.execute(
+                "SELECT id, src_id, dst_id, (COALESCE(base_weight, 1.0) + COALESCE(hebbian_weight, 0.0)) AS w "
+                "FROM kg_edges"
+            ).fetchall()
+            ent_inc: dict[int, list[tuple[float, int, int]]] = {}
+            for edge_id, s_id, d_id, w in s3b_edges:
+                eid_i, s_i, d_i, w_f = int(edge_id), int(s_id), int(d_id), float(w or 0.0)
+                if s_i in rem_ent_set:
+                    ent_inc.setdefault(s_i, []).append((w_f, eid_i, d_i))
+                if d_i != s_i and d_i in rem_ent_set:
+                    ent_inc.setdefault(d_i, []).append((w_f, eid_i, s_i))
+
+            drop_ent_ids: set[int] = set()
+            for inc_edges in ent_inc.values():
                 if len(inc_edges) <= max_deg_ent:
                     continue
-
+                inc_edges.sort(key=lambda x: (-x[0], x[1]))
                 keep_ids: set[int] = set()
                 if max_deg_ent > 0:
-                    # Reserve up to 2 top-weight edges per topic room represented on this entity
-                    room_edges: dict[int, list[int]] = {}
-                    for edge_id, other_id, _w in inc_edges:
-                        room = chat_room_map.get(int(other_id))
+                    # Reserve up to 2 top-weight edges per topic room, sorted by weight and capped at max_deg_ent
+                    room_edges: dict[int, list[tuple[float, int]]] = {}
+                    for w_f, eid_i, other_id in inc_edges:
+                        room = chat_room_map.get(other_id)
                         if room is not None:
                             bucket = room_edges.setdefault(room, [])
                             if len(bucket) < 2:
-                                bucket.append(int(edge_id))
-
+                                bucket.append((w_f, eid_i))
+                    reserved: list[tuple[float, int]] = []
                     for bucket in room_edges.values():
-                        keep_ids.update(bucket)
+                        reserved.extend(bucket)
+                    reserved.sort(key=lambda x: (-x[0], x[1]))
+                    for _w_f, eid_i in reserved[:max_deg_ent]:
+                        keep_ids.add(eid_i)
 
                 # Fill remaining slots up to max_deg_ent by global edge weight
                 if len(keep_ids) < max_deg_ent:
-                    for edge_id, _other_id, _w in inc_edges:
+                    for _w_f, eid_i, _other_id in inc_edges:
                         if len(keep_ids) >= max_deg_ent:
                             break
-                        keep_ids.add(int(edge_id))
+                        keep_ids.add(eid_i)
 
-                drop_ids = [int(r[0]) for r in inc_edges if int(r[0]) not in keep_ids]
-                if drop_ids:
-                    for i in range(0, len(drop_ids), 400):
-                        chunk = drop_ids[i : i + 400]
-                        ph = ",".join("?" for _ in chunk)
-                        cur = con.execute(f"DELETE FROM kg_edges WHERE id IN ({ph})", chunk)
-                        degree_pruned += int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
+                for _w_f, eid_i, _other_id in inc_edges:
+                    if eid_i not in keep_ids:
+                        drop_ent_ids.add(eid_i)
+
+            if drop_ent_ids:
+                drop_list = sorted(drop_ent_ids)
+                for i in range(0, len(drop_list), 400):
+                    chunk = drop_list[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = con.execute(f"DELETE FROM kg_edges WHERE id IN ({ph})", chunk)
+                    degree_pruned += int(cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
 
         after_edges = int(con.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0])
         reduction_pct = round(((before_edges - after_edges) / before_edges) * 100.0, 2) if before_edges > 0 else 0.0

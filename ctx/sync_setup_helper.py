@@ -59,12 +59,28 @@ _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$")
 
 
 def _validate_git_url(raw_url: str) -> str:
+    import ipaddress
+    from urllib.parse import urlparse
     clean = (raw_url or "").strip()
     if not clean or clean.startswith("-") or any(ch in clean for ch in ("\x00", "\n", "\r")):
         raise ValueError("Invalid Git repository URL.")
     low = clean.lower()
     if low.startswith("ext::") or low.startswith("file://"):
         raise ValueError("Unsupported Git URL protocol.")
+    if low.startswith(("http://", "https://", "ssh://", "git://")):
+        parsed = urlparse(clean)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "::1"):
+            raise ValueError("Internal or loopback Git host is not allowed.")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+                raise ValueError("Private or link-local Git host IP is not allowed.")
+        except ValueError as ve:
+            if "not allowed" in str(ve):
+                raise
+    elif not re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:.+$", clean):
+        raise ValueError("Unsupported Git URL format.")
     return clean
 
 
@@ -439,12 +455,14 @@ def connect_gdrive(
         cfg["gdrive_sync"]["rclone_remote"] = remote
         cfg["gdrive_sync"]["folder_name"] = folder
         save_config(cfg)
+    safe_gd_sync = dict(cfg["gdrive_sync"])
+    safe_gd_sync.pop("oauth_client_secret", None)
     return {
         "ok": True,
         "remote": remote,
         "folder_name": folder,
         "set_primary": set_primary,
-        "gdrive_sync": cfg["gdrive_sync"],
+        "gdrive_sync": safe_gd_sync,
     }
 
 
@@ -752,10 +770,16 @@ def browse_gdrive_folders(remote_name: str = "gdrive", path: str = "") -> dict[s
     if not rclone_bin:
         return {"ok": False, "error": "rclone is not installed yet.", "dirs": []}
     clean_path = (path or "").strip().strip("/")
+    if (
+        clean_path.startswith("-")
+        or ".." in clean_path.replace("\\", "/").split("/")
+        or any(ch in clean_path for ch in ("\x00", "\n", "\r"))
+    ):
+        return {"ok": False, "error": "Invalid Google Drive path.", "dirs": []}
     target = f"{remote}:{clean_path}" if clean_path else f"{remote}:"
     try:
         res = subprocess.run(
-            [rclone_bin, "lsjson", target, "--dirs-only"],
+            [rclone_bin, "lsjson", "--dirs-only", "--", target],
             capture_output=True,
             text=True,
             encoding="utf-8",

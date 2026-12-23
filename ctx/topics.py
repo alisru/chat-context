@@ -15,6 +15,7 @@ from collections import Counter
 import numpy as np
 
 from .embed import load_chat_vectors, embed_texts
+from .storage_codec import decode_emb_blob
 
 STOP = set(
     "the a an and or to of in on for with is are was be it this that i you we my your me do does can how what why "
@@ -318,8 +319,8 @@ def assign_new_chats_to_topics(con, threshold: float = 0.68) -> tuple[int, int]:
     for cid, tid, blob in rows:
         if not blob:
             continue
-        vec = np.frombuffer(blob, dtype=np.float32)
-        if vec.size != 384 or not np.all(np.isfinite(vec)):
+        vec = decode_emb_blob(blob)
+        if vec is None or vec.size != 384 or not np.all(np.isfinite(vec)):
             continue
         all_vecs.append(vec)
         if tid is not None:

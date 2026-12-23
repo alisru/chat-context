@@ -104,15 +104,16 @@ def sample_process_memory() -> dict[str, float]:
 def _append_jsonl(entry: dict[str, Any], log_path: Path | None = None) -> None:
     target = log_path or _LOG_PATH
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists() and target.stat().st_size > _MAX_LOG_BYTES:
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            tail = lines[-_KEEP_LINES_ON_ROTATE:]
-            tmp = target.with_suffix(".jsonl.tmp")
-            tmp.write_text("\n".join(tail) + ("\n" if tail else ""), encoding="utf-8")
-            os.replace(tmp, target)
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with _lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() and target.stat().st_size > _MAX_LOG_BYTES:
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = lines[-_KEEP_LINES_ON_ROTATE:]
+                tmp = target.with_name(f"{target.name}.{os.getpid()}.{id(entry)}.tmp")
+                tmp.write_text("\n".join(tail) + ("\n" if tail else ""), encoding="utf-8")
+                os.replace(tmp, target)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -211,6 +212,7 @@ def list_cc_processes(*, cache_ttl_s: float = 3.0) -> dict[str, Any]:
         try:
             import subprocess
             ps = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                 "Get-CimInstance Win32_Process | "
                 "Select-Object ProcessId, ParentProcessId, Name, "
                 "@{n='ws_mb';e={[math]::Round($_.WorkingSetSize/1MB,2)}}, "
@@ -221,6 +223,8 @@ def list_cc_processes(*, cache_ttl_s: float = 3.0) -> dict[str, Any]:
             out = subprocess.check_output(
                 ["powershell", "-NoProfile", "-Command", ps],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
                 creationflags=flags,
             ).strip()

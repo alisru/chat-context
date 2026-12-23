@@ -1869,33 +1869,41 @@ class ProductionSearchEngine:
                 if use_pdx:
                     if getattr(pdx_index, "dim", q_raw_vec.size) != q_raw_vec.size:
                         raise ValueError("PDX index dimension mismatch")
-                    _pdx_cids, cand_chat_ids, cand_dots, pdx_bg = pdx_index.search(
-                        q_raw_vec,
-                        con=con,
-                        top_k=max(self.int8_oversample, limit * 8, 200),
-                        workspace=workspace,
-                        return_bg_sample=True,
-                    )
-                    bg_arr = np.asarray(pdx_bg, dtype=np.float64)
-                    bg_sample_scores = bg_arr[np.isfinite(bg_arr)] if bg_arr.size else bg_arr
-                    for local_i, raw_cid in enumerate(cand_chat_ids):
-                        cid = str(raw_cid)
-                        if not cid or cid not in allowed_cids:
-                            continue
-                        sc = float(cand_dots[local_i])
-                        if not math.isfinite(sc):
-                            continue
-                        prev1 = chat_top1.get(cid)
-                        if prev1 is None:
-                            chat_top1[cid] = sc
-                        elif sc > prev1:
-                            chat_top2[cid] = prev1
-                            chat_top1[cid] = sc
-                        else:
-                            prev2 = chat_top2.get(cid)
-                            if prev2 is None or sc > prev2:
-                                chat_top2[cid] = sc
-                else:
+                    is_pdx_filtered = bool(where_clauses or since_ts > 0.0)
+                    pdx_has_emb_fallback = emb_mat is not None and len(emb_ids) > 0 and len(emb_mat) > 0
+                    if is_pdx_filtered and pdx_has_emb_fallback and 0 < len(allowed_cids) < 2000:
+                        use_pdx = False
+                    else:
+                        pdx_top_k = max(self.int8_oversample, limit * 8, 200)
+                        if is_pdx_filtered:
+                            pdx_top_k = max(pdx_top_k, self.int8_oversample * 4, limit * 32, 1000)
+                        _pdx_cids, cand_chat_ids, cand_dots, pdx_bg = pdx_index.search(
+                            q_raw_vec,
+                            con=con,
+                            top_k=pdx_top_k,
+                            workspace=workspace,
+                            return_bg_sample=True,
+                        )
+                        bg_arr = np.asarray(pdx_bg, dtype=np.float64)
+                        bg_sample_scores = bg_arr[np.isfinite(bg_arr)] if bg_arr.size else bg_arr
+                        for local_i, raw_cid in enumerate(cand_chat_ids):
+                            cid = str(raw_cid)
+                            if not cid or cid not in allowed_cids:
+                                continue
+                            sc = float(cand_dots[local_i])
+                            if not math.isfinite(sc):
+                                continue
+                            prev1 = chat_top1.get(cid)
+                            if prev1 is None:
+                                chat_top1[cid] = sc
+                            elif sc > prev1:
+                                chat_top2[cid] = prev1
+                                chat_top1[cid] = sc
+                            else:
+                                prev2 = chat_top2.get(cid)
+                                if prev2 is None or sc > prev2:
+                                    chat_top2[cid] = sc
+                if not use_pdx:
                     raw_arr = np.asarray(emb_mat)
                     if raw_arr.ndim != 2 or raw_arr.shape[1] != q_raw_vec.shape[0]:
                         raise ValueError("Embedding dimension mismatch")
@@ -2006,33 +2014,34 @@ class ProductionSearchEngine:
                                     raise ValueError("Invalid abtt_mean vector")
                             else:
                                 mu = np.mean(mat_f32[finite_rows], axis=0).astype(np.float32)
-                            # Mean-Only ABTT (pc_weight=0.0) in-place on a single float32 allocation
+                            # Mean-Only ABTT (pc_weight=0.0) in bounded 16k-row chunks (avoids full ~416 MB matrix copy)
                             q_c = q_raw_vec - mu
                             q_c_norm = float(np.linalg.norm(q_c))
                             if not math.isfinite(q_c_norm) or q_c_norm < 1e-12:
                                 raise ValueError("Zero-norm centered query embedding")
                             q_abtt = (q_c / q_c_norm).astype(np.float32)
 
-                            abtt_mat = np.array(mat_f32, dtype=np.float32, copy=True)
-                            if n_finite < n_vecs:
-                                abtt_mat[~finite_rows] = mu
-                            abtt_mat -= mu
-                            norms = np.linalg.norm(abtt_mat, axis=1, keepdims=True)
-                            valid_n = np.isfinite(norms) & (norms > 1e-12)
-                            safe_norms = np.where(valid_n, norms, np.float32(1.0))
-                            abtt_mat /= safe_norms
-                            if not np.all(valid_n):
-                                abtt_mat[~valid_n[:, 0]] = np.float32(0.0)
+                            _abtt_bs = 16384
+                            approx = np.zeros(n_vecs, dtype=np.float32)
+                            for _s in range(0, n_vecs, _abtt_bs):
+                                _e = min(_s + _abtt_bs, n_vecs)
+                                _blk = np.array(mat_f32[_s:_e], dtype=np.float32, copy=True)
+                                _bfin = finite_rows[_s:_e]
+                                if not np.all(_bfin):
+                                    _blk[~_bfin] = mu
+                                _blk -= mu
+                                _bnorms = np.linalg.norm(_blk, axis=1)
+                                _bvalid = np.isfinite(_bnorms) & (_bnorms > 1e-12)
+                                if np.any(_bvalid):
+                                    approx[_s:_e][_bvalid] = (_blk[_bvalid] @ q_abtt) / _bnorms[_bvalid]
 
                             if n_valid <= self.int8_oversample + 64:
                                 cand_pos = valid_pos
-                                cand_dots = (abtt_mat[cand_pos] @ q_abtt) if allowed_mask is not None else (abtt_mat @ q_abtt)
+                                cand_dots = approx[cand_pos] if allowed_mask is not None else approx
                                 fin_mask = finite_rows[cand_pos] if allowed_mask is not None else finite_rows
                                 bg_sample_scores = cand_dots[fin_mask & np.isfinite(cand_dots)].astype(np.float64)
                             else:
-                                approx = abtt_mat @ q_abtt
                                 if allowed_mask is not None:
-                                    approx = approx.copy()
                                     approx[~allowed_mask] = np.float32(-np.inf)
                                 k_over = min(self.int8_oversample, n_valid - 1)
                                 top_idx = np.argpartition(approx, -k_over)[-k_over:]

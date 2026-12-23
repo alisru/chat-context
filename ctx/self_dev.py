@@ -35,6 +35,7 @@ _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
 _LEDGER_LOCK = threading.Lock()
 _STAGED_LOCK = threading.Lock()
+_RESTART_LOCK = threading.Lock()
 _AGENT_ID_RE = re.compile(r"[^A-Za-z0-9._:/-]+")
 
 
@@ -910,7 +911,13 @@ def _validate_syntax(file_path: Path) -> tuple[bool, str]:
         except Exception as exc:
             return False, str(exc)
     if suf in (".js", ".mjs", ".cjs") and shutil.which("node"):
-        res = subprocess.run(["node", "--check", str(file_path)], capture_output=True, text=True)
+        kw: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            res = subprocess.run(["node", "--check", str(file_path)], **kw)
+        except subprocess.TimeoutExpired:
+            return False, "JS syntax check timed out after 10s"
         if res.returncode != 0:
             return False, (res.stderr or res.stdout or "JS syntax check failed").strip()
     return True, ""
@@ -2001,20 +2008,21 @@ def request_server_restart(reason: str = "", root_dir: Path | None = None) -> di
 
     sig_path = _restart_signal_path(repo)
     sig_path.parent.mkdir(parents=True, exist_ok=True)
-    prev_seq = 0
-    if sig_path.is_file():
-        try:
-            prev_seq = int(json.loads(sig_path.read_text(encoding="utf-8")).get("seq", 0))
-        except Exception:
-            prev_seq = 0
+    with _RESTART_LOCK:
+        prev_seq = 0
+        if sig_path.is_file():
+            try:
+                prev_seq = int(json.loads(sig_path.read_text(encoding="utf-8")).get("seq", 0))
+            except Exception:
+                prev_seq = 0
 
-    payload = {
-        "seq": prev_seq + 1,
-        "reason": (reason or "MCP requested restart").strip(),
-        "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "checkpoint_hash": checkpoint_info.get("commit_hash", ""),
-    }
-    sig_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        payload = {
+            "seq": prev_seq + 1,
+            "reason": (reason or "MCP requested restart").strip(),
+            "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checkpoint_hash": checkpoint_info.get("commit_hash", ""),
+        }
+        _atomic_write_text(sig_path, json.dumps(payload, indent=2))
     return {"ok": True, "queued": True, **payload}
 
 

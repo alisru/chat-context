@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import secrets
 import threading
@@ -25,6 +26,7 @@ _LOCK = threading.Lock()
 _TOUCH_FLUSH_INTERVAL_S = 30.0
 _PENDING_TOUCHES: dict[str, dict[str, dict[str, Any]]] = {}
 _LAST_FLUSH_TS: dict[str, float] = {}
+_KEYS_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
 
 
 def _flush_touches_unlocked(path: Path, force: bool = False) -> None:
@@ -103,17 +105,35 @@ def _store_path(store_path: Optional[Path] = None) -> Path:
 
 
 def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]]:
-    if not path.exists():
+    pkey = str(path)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        _KEYS_CACHE.pop(pkey, None)
         return []
+    except OSError as exc:
+        _KEYS_CACHE.pop(pkey, None)
+        if strict:
+            raise RuntimeError(f"Refusing to overwrite unreadable share_keys store {path}: {exc}") from exc
+        return []
+    cache_key = (st.st_mtime_ns, st.st_size)
+    cached = _KEYS_CACHE.get(pkey)
+    if cached is not None and cached[0] == cache_key[0] and cached[1] == cache_key[1]:
+        return [dict(k) for k in cached[2]]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("keys"), list):
-            return [k for k in raw["keys"] if isinstance(k, dict)]
+            parsed = [k for k in raw["keys"] if isinstance(k, dict)]
+            _KEYS_CACHE[pkey] = (cache_key[0], cache_key[1], [dict(k) for k in parsed])
+            return [dict(k) for k in parsed]
         if isinstance(raw, list):
-            return [k for k in raw if isinstance(k, dict)]
+            parsed = [k for k in raw if isinstance(k, dict)]
+            _KEYS_CACHE[pkey] = (cache_key[0], cache_key[1], [dict(k) for k in parsed])
+            return [dict(k) for k in parsed]
         if strict:
             raise ValueError(f"Unexpected share_keys.json format in {path}")
     except Exception as exc:
+        _KEYS_CACHE.pop(pkey, None)
         if strict:
             raise RuntimeError(f"Refusing to overwrite unreadable share_keys store {path}: {exc}") from exc
         return []
@@ -123,8 +143,24 @@ def _load_keys_unlocked(path: Path, strict: bool = False) -> list[dict[str, Any]
 def _save_keys_unlocked(path: Path, keys: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"version": 1, "keys": keys}, indent=2, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps({"version": 1, "keys": keys}, indent=2, ensure_ascii=False)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     tmp.replace(path)
+    _KEYS_CACHE.pop(str(path), None)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -132,14 +168,14 @@ def _save_keys_unlocked(path: Path, keys: list[dict[str, Any]]) -> None:
 
 
 def normalize_scopes(scopes: Optional[list[str]]) -> list[str]:
-    if not scopes:
+    if scopes is None:
         return ["canvases"]
-    cleaned = []
+    cleaned: list[str] = []
     for s in scopes:
         val = str(s or "").strip().lower()
         if val in VALID_SCOPES and val not in cleaned:
             cleaned.append(val)
-    return cleaned or ["canvases"]
+    return cleaned
 
 
 def allowed_mcp_tools_for_key(key_rec: dict[str, Any]) -> tuple[str, ...]:
@@ -177,6 +213,8 @@ def create_share_key(
 ) -> dict[str, Any]:
     path = _store_path(store_path)
     clean_scopes = normalize_scopes(scopes)
+    if not clean_scopes:
+        raise ValueError("No valid scopes provided")
     clean_canvas_ids = [str(c).strip() for c in (canvas_ids or []) if str(c).strip()]
     clean_chat_ids = [str(c).strip() for c in (chat_ids or []) if str(c).strip()]
     clean_memory_ids: list[int] = []
@@ -198,10 +236,11 @@ def create_share_key(
     if expires_days is not None:
         try:
             days_f = float(expires_days)
-            if days_f > 0:
-                expires_at = (now + timedelta(days=days_f)).isoformat()
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid expires_days: {expires_days!r}") from exc
+        if not math.isfinite(days_f) or days_f <= 0:
+            raise ValueError(f"expires_days must be a finite positive number, got {expires_days!r}")
+        expires_at = (now + timedelta(days=days_f)).isoformat()
 
     rec = {
         "id": "sk_" + secrets.token_hex(4),
@@ -279,9 +318,15 @@ def verify_share_key(
             _PENDING_TOUCHES.setdefault(pkey, {})[kid] = cur_delta
             if pkey not in _LAST_FLUSH_TS:
                 _LAST_FLUSH_TS[pkey] = time.monotonic()
-            _flush_touches_unlocked(path, force=False)
+            pending_count = int(cur_delta["count"])
+            try:
+                _flush_touches_unlocked(path, force=False)
+            except Exception:
+                pass
+        else:
+            pending_count = int(cur_delta["count"])
         result = dict(rec)
-        result["use_count"] = int(rec.get("use_count") or 0) + (0 if pkey not in _PENDING_TOUCHES else int((_PENDING_TOUCHES.get(pkey, {}).get(kid) or {}).get("count") or 0))
+        result["use_count"] = int(rec.get("use_count") or 0) + pending_count
         if cur_delta.get("last_used_at"):
             result["last_used_at"] = cur_delta["last_used_at"]
         result["active"] = True
@@ -296,7 +341,10 @@ def revoke_share_key(key_id: str, store_path: Optional[Path] = None) -> bool:
     path = _store_path(store_path)
     pkey = str(path)
     with _LOCK:
-        _flush_touches_unlocked(path, force=True)
+        try:
+            _flush_touches_unlocked(path, force=True)
+        except Exception:
+            pass
         keys = _load_keys_unlocked(path, strict=True)
         for k in keys:
             if k.get("id") == kid:

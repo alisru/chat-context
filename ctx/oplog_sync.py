@@ -303,7 +303,18 @@ class DeltaOplogManager:
                             continue
                         hlc = str(ev["hlc"])
                         HLCClock.parse(hlc)
-                        sha = str(ev.get("sha256") or _canonical_event_hash(ev))
+                        body = {
+                            "hlc": hlc,
+                            "device_id": ev.get("device_id", ""),
+                            "op": str(ev.get("op", "")).strip().lower(),
+                            "table": str(ev.get("table", "")).strip(),
+                            "record": ev.get("record"),
+                        }
+                        expected_sha = _canonical_event_hash(body)
+                        provided_sha = ev.get("sha256")
+                        if provided_sha is not None and str(provided_sha) != expected_sha:
+                            continue
+                        sha = expected_sha
                     except Exception:
                         continue
                     if sha in batch_hashes or hlc in batch_hlcs:
@@ -315,11 +326,12 @@ class DeltaOplogManager:
                     pending.append((hlc, ev))
 
             pending.sort(key=lambda item: HLCClock.parse(item[0]))
+            clock_updates: list[str] = []
             with self.conn:
                 for hlc, ev in pending:
                     sha = ev["sha256"]
                     if ev.get("device_id") != self.device_id:
-                        self.clock.update(hlc)
+                        clock_updates.append(hlc)
                     if not last_hlc or HLCClock.compare(hlc, last_hlc) > 0:
                         last_hlc = hlc
                     op = str(ev.get("op", "")).lower()
@@ -341,12 +353,15 @@ class DeltaOplogManager:
                                 note_hlcs[nkey] = hlc
                     seen_hashes.add(sha)
                     seen_hlcs.add(hlc)
+            for hlc in clock_updates:
+                self.clock.update(hlc)
 
+            _MAX_STATE_ENTRIES = 50000
             _atomic_write_json(
                 self.state_path,
                 {
-                    "applied_hashes": sorted(seen_hashes),
-                    "applied_hlcs": sorted(seen_hlcs),
+                    "applied_hashes": sorted(seen_hashes)[-_MAX_STATE_ENTRIES:],
+                    "applied_hlcs": sorted(seen_hlcs)[-_MAX_STATE_ENTRIES:],
                     "note_hlcs": note_hlcs,
                     "last_hlc": last_hlc,
                 },

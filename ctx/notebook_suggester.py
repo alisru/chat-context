@@ -13,6 +13,7 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .search_engine import clean_hygiene_text, token_damp_weight
+from .storage_codec import decompress_text
 from .text_hygiene import clean_display_snippet, sanitize_title
 from .topic_matcher import (
     META_BUZZWORDS,
@@ -193,7 +194,7 @@ def suggest_notebook_sources(
 
     source_titles = [str(r["title"] or "") for r in src_rows if r["title"]]
     studio_titles = [str(r["title"] or "") for r in studio_rows if r["title"]]
-    opening_texts = [str(r["text"] or "") for r in msg_rows if r["text"]]
+    opening_texts = [decompress_text(r["text"]) for r in msg_rows if r["text"]]
 
     existing_chat_ids: Set[str] = {notebook_id}
     existing_canvas_ids: Set[str] = set()
@@ -231,7 +232,7 @@ def suggest_notebook_sources(
     if include_canvases and all_tag_strs:
         cv_rows = con.execute(
             """SELECT cv.id, cv.chat_id, cv.title, cv.type, cv.updated,
-                      SUBSTR(cv.content, 1, 1200) AS preview_raw,
+                      cv.content AS preview_raw,
                       length(cv.content) AS char_len,
                       c.title AS chat_title, c.source AS chat_source
                FROM canvases cv
@@ -250,7 +251,9 @@ def suggest_notebook_sources(
                 continue
 
             title_low = cv_title.lower()
-            body_low = str(r["preview_raw"] or "").lower()
+            raw_content = decompress_text(r["preview_raw"])
+            body_preview = raw_content[:1200]
+            body_low = body_preview.lower()
             matched_tags: List[str] = []
             raw_score = 0.0
 
@@ -293,7 +296,7 @@ def suggest_notebook_sources(
                     "updated": r["updated"] or "",
                     "score": round(float(norm_sc), 3),
                     "matched_tags": matched_tags[:6],
-                    "preview": clean_display_snippet(str(r["preview_raw"] or ""))[:220],
+                    "preview": clean_display_snippet(body_preview)[:220],
                     "already_has_parent_chat": cv_cid in existing_chat_ids,
                 },
             ))

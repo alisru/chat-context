@@ -156,12 +156,16 @@ def install_native_host(extension_id: str | None = None) -> dict:
         except OSError:
             pass
 
-    ext_id = (extension_id or os.environ.get("CHAT_CONTEXT_EXTENSION_ID") or "").strip()
-    allowed_origins = (
-        [f"chrome-extension://{ext_id}/"]
-        if ext_id
-        else ["chrome-extension://*/"]
-    )
+    ext_id = (extension_id or os.environ.get("CHAT_CONTEXT_EXTENSION_ID") or "").strip().lower()
+    if not ext_id or len(ext_id) != 32 or not all("a" <= ch <= "p" for ch in ext_id):
+        return {
+            "ok": False,
+            "error": (
+                "Valid 32-character Chrome extension_id (a-p) is required; "
+                "Chrome Native Messaging rejects wildcard allowed_origins."
+            ),
+        }
+    allowed_origins = [f"chrome-extension://{ext_id}/"]
     manifest_path = data_dir / f"{HOST_NAME}.json"
     manifest = {
         "name": HOST_NAME,

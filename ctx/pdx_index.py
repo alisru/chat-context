@@ -23,14 +23,16 @@ from __future__ import annotations
 import json
 import os
 import struct
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-# Try importing canonical decoder from ctx.embed if available; always keep standalone fallback.
+# Import canonical decoder from ctx.storage_codec if available; always keep standalone fallback.
 try:
-    from .embed import decode_emb_blob as _external_decode_emb_blob  # type: ignore[attr-defined]
+    from .storage_codec import decode_emb_blob as _external_decode_emb_blob
 except Exception:
     _external_decode_emb_blob = None
 
@@ -777,24 +779,43 @@ class IncrementalPDXIndex:
         }
         meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
 
-        tmp_path = Path(str(target) + ".tmp")
-        with open(tmp_path, "wb") as f:
-            f.write(_PDX2_MAGIC)
-            f.write(struct.pack("<I", len(meta_bytes)))
-            f.write(meta_bytes)
-            if self.is_fitted:
-                f.write(np.ascontiguousarray(self.abtt_mean, dtype="<f4").tobytes())
-                f.write(np.ascontiguousarray(self.rot, dtype="<f4").tobytes())
-                f.write(np.ascontiguousarray(self.lm4_centroids, dtype="<f4").tobytes())
-            if n > 0:
-                f.write(np.ascontiguousarray(self._head_codes[:n], dtype=np.uint8).tobytes())
-                f.write(np.ascontiguousarray(self._tail_codes[:n], dtype=np.uint8).tobytes())
-                f.write(np.ascontiguousarray(self._tail_scales[:n], dtype="<f2").tobytes())
-                f.write(np.ascontiguousarray(self._chunk_ids[:n], dtype="<i8").tobytes())
-                f.write(np.ascontiguousarray(self._chat_idx[:n], dtype="<i4").tobytes())
-                f.write(np.ascontiguousarray(self._ws_idx[:n], dtype="<u2").tobytes())
-                f.write(np.ascontiguousarray(self._active_mask[:n], dtype=np.bool_).tobytes())
-        os.replace(tmp_path, target)
+        tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(_PDX2_MAGIC)
+                f.write(struct.pack("<I", len(meta_bytes)))
+                f.write(meta_bytes)
+                if self.is_fitted:
+                    f.write(np.ascontiguousarray(self.abtt_mean, dtype="<f4").tobytes())
+                    f.write(np.ascontiguousarray(self.rot, dtype="<f4").tobytes())
+                    f.write(np.ascontiguousarray(self.lm4_centroids, dtype="<f4").tobytes())
+                if n > 0:
+                    f.write(np.ascontiguousarray(self._head_codes[:n], dtype=np.uint8).tobytes())
+                    f.write(np.ascontiguousarray(self._tail_codes[:n], dtype=np.uint8).tobytes())
+                    f.write(np.ascontiguousarray(self._tail_scales[:n], dtype="<f2").tobytes())
+                    f.write(np.ascontiguousarray(self._chunk_ids[:n], dtype="<i8").tobytes())
+                    f.write(np.ascontiguousarray(self._chat_idx[:n], dtype="<i4").tobytes())
+                    f.write(np.ascontiguousarray(self._ws_idx[:n], dtype="<u2").tobytes())
+                    f.write(np.ascontiguousarray(self._active_mask[:n], dtype=np.bool_).tobytes())
+                f.flush()
+            last_err: Optional[Exception] = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.05 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
         return target
 
     @classmethod

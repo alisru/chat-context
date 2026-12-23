@@ -116,14 +116,16 @@ def check_chat_sync(
             cols = {r[1] for r in con.execute("PRAGMA table_info(chats)").fetchall()}
             if "url" in cols:
                 con.execute(
-                    "INSERT OR REPLACE INTO chats (id, source, title, started, updated, n_msgs, sync_status, sync_note, sync_checked_at, url) "
-                    "VALUES (?, ?, ?, ?, ?, 0, 'out_of_sync', ?, ?, ?)",
+                    "INSERT INTO chats (id, source, title, started, updated, n_msgs, sync_status, sync_note, sync_checked_at, url) "
+                    "VALUES (?, ?, ?, ?, ?, 0, 'out_of_sync', ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET sync_status='out_of_sync', sync_note=excluded.sync_note, sync_checked_at=excluded.sync_checked_at",
                     (cid, source or "gemini", title or cid, now, now, note, now, url or ""),
                 )
             else:
                 con.execute(
-                    "INSERT OR REPLACE INTO chats (id, source, title, started, updated, n_msgs, sync_status, sync_note, sync_checked_at) "
-                    "VALUES (?, ?, ?, ?, ?, 0, 'out_of_sync', ?, ?)",
+                    "INSERT INTO chats (id, source, title, started, updated, n_msgs, sync_status, sync_note, sync_checked_at) "
+                    "VALUES (?, ?, ?, ?, ?, 0, 'out_of_sync', ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET sync_status='out_of_sync', sync_note=excluded.sync_note, sync_checked_at=excluded.sync_checked_at",
                     (cid, source or "gemini", title or cid, now, now, note, now),
                 )
             con.commit()

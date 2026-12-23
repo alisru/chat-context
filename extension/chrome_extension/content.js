@@ -5518,9 +5518,28 @@
       });
     } catch (_) {}
 
+    const CC_GEMINI_RPC_ID_RE = /^[A-Za-z0-9_-]{3,24}$/;
+    const CC_GEMINI_BUILD_RE = /^[A-Za-z0-9._-]{3,80}$/;
+    const CC_GEMINI_ART_ID_RE = /^(?:c_[0-9a-f]{8,}_[0-9a-f]{4,}_[A-Za-z0-9_.\-]+|r_[0-9a-f]{8,})$/;
+    const CC_GEMINI_TPL_KINDS = new Set(['canvas', 'file']);
+    const CC_GEMINI_ART_TYPES = new Set(['code', 'markdown']);
+    const CC_GEMINI_MAIN_TYPES = new Set([
+      'CC_MAIN_READY',
+      'CC_MONACO_MODELS',
+      'CC_TPL_LEARNED',
+      'CC_NET_ARTIFACTS',
+      'CC_BLOB_TRAP_RESULT',
+    ]);
+    let _tplStorageQueue = Promise.resolve();
+    function enqueueTplWrite(fn) {
+      _tplStorageQueue = _tplStorageQueue.then(fn, fn);
+      return _tplStorageQueue;
+    }
+
     const onGeminiMainMessage = (ev) => {
-      if (ev.source !== window || ev.origin !== window.location.origin || !ev.data || ev.data.__cc_channel !== CC_GEMINI_CHANNEL || ev.data.dir !== 'main->iso') return;
+      if (ev.source !== window || ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object' || ev.data.__cc_channel !== CC_GEMINI_CHANNEL || ev.data.dir !== 'main->iso') return;
       const { type, payload } = ev.data;
+      if (typeof type !== 'string' || !CC_GEMINI_MAIN_TYPES.has(type)) return;
 
       if (type === 'CC_MAIN_READY') {
         try {
@@ -5530,40 +5549,66 @@
             requestGeminiMonacoAndReplay();
           });
         } catch (_) {}
-      } else if (type === 'CC_MONACO_MODELS' && Array.isArray(payload?.models)) {
+      } else if (type === 'CC_MONACO_MODELS' && payload && Array.isArray(payload.models)) {
         let updated = false;
-        for (const m of payload.models) {
-          if (!m || !m.uri || !m.text) continue;
+        for (const m of payload.models.slice(0, 20)) {
+          if (!m || typeof m.uri !== 'string' || !m.uri || m.uri.length > 512) continue;
+          if (typeof m.text !== 'string' || !m.text || m.text.length > 5000000) continue;
+          const lang = typeof m.lang === 'string' && m.lang.length <= 64 ? m.lang : '';
           const prev = _geminiMonacoModels.get(m.uri);
           if (!prev || prev.text.length !== m.text.length || prev.text !== m.text) {
-            _geminiMonacoModels.set(m.uri, { text: m.text, lang: m.lang || '' });
+            _geminiMonacoModels.set(m.uri, { text: m.text, lang });
             updated = true;
           }
         }
         if (updated) scheduleGeminiArtifactSync();
-      } else if (type === 'CC_TPL_LEARNED' && payload?.build && payload?.kind) {
-        try {
-          chrome.storage?.local?.get([CC_TPL_STORAGE_KEY], (res) => {
-            const prev = (res && Array.isArray(res[CC_TPL_STORAGE_KEY])) ? res[CC_TPL_STORAGE_KEY] : [];
-            const next = prev.filter((t) => !(t.build === payload.build && t.kind === payload.kind));
-            next.push(payload);
-            chrome.storage.local.set({ [CC_TPL_STORAGE_KEY]: next.slice(-12) });
-          });
-        } catch (_) {}
+      } else if (type === 'CC_TPL_LEARNED' && payload && typeof payload === 'object') {
+        const build = typeof payload.build === 'string' ? payload.build : '';
+        const kind = typeof payload.kind === 'string' ? payload.kind : '';
+        const rpcId = typeof payload.rpcId === 'string' ? payload.rpcId : '';
+        const freqTpl = typeof payload.freqTpl === 'string' ? payload.freqTpl : '';
+        if (
+          !CC_GEMINI_BUILD_RE.test(build) ||
+          !CC_GEMINI_TPL_KINDS.has(kind) ||
+          !CC_GEMINI_RPC_ID_RE.test(rpcId) ||
+          !freqTpl || freqTpl.length > 16384 || !freqTpl.includes('{{ID}}')
+        ) {
+          return;
+        }
+        const cleanTpl = { build, kind, rpcId, freqTpl };
+        enqueueTplWrite(() => new Promise((resolve) => {
+          try {
+            chrome.storage?.local?.get([CC_TPL_STORAGE_KEY], (res) => {
+              const prev = (res && Array.isArray(res[CC_TPL_STORAGE_KEY])) ? res[CC_TPL_STORAGE_KEY] : [];
+              const next = prev.filter((t) => !(t && t.build === cleanTpl.build && t.kind === cleanTpl.kind));
+              next.push(cleanTpl);
+              chrome.storage.local.set({ [CC_TPL_STORAGE_KEY]: next.slice(-12) }, () => resolve());
+            });
+          } catch (_) {
+            resolve();
+          }
+        }));
         // Immediately replay any other unopened chips on this page using the newly learned template
         scheduleTransientTimer(requestGeminiMonacoAndReplay, 250);
-      } else if (type === 'CC_NET_ARTIFACTS' && Array.isArray(payload?.artifacts)) {
+      } else if (type === 'CC_NET_ARTIFACTS' && payload && Array.isArray(payload.artifacts)) {
         let changed = false;
         const chips = discoverGeminiChipMetadata();
         const titleById = new Map(chips.map((c) => [c.id, c.title]));
-        for (const art of payload.artifacts) {
-          if (!art || !art.artifactId || !art.content || art.content.length < 30) continue;
+        for (const art of payload.artifacts.slice(0, 30)) {
+          if (
+            !art ||
+            typeof art.artifactId !== 'string' || !CC_GEMINI_ART_ID_RE.test(art.artifactId) ||
+            typeof art.content !== 'string' || art.content.length < 30 || art.content.length > 5000000
+          ) {
+            continue;
+          }
+          const artType = typeof art.type === 'string' && CC_GEMINI_ART_TYPES.has(art.type) ? art.type : 'code';
           const prev = _geminiNetArtifacts.get(art.artifactId);
           if (!prev || art.content.length > prev.content.length) {
             _geminiNetArtifacts.set(art.artifactId, {
               id: art.artifactId,
               title: deriveArtifactTitle(art.artifactId, titleById.get(art.artifactId)),
-              type: art.type || 'code',
+              type: artType,
               content: art.content,
               updated: new Date().toISOString(),
             });
@@ -5571,7 +5616,7 @@
           }
         }
         if (changed) scheduleGeminiArtifactSync();
-      } else if (type === 'CC_BLOB_TRAP_RESULT' && payload?.reqId) {
+      } else if (type === 'CC_BLOB_TRAP_RESULT' && payload && typeof payload.reqId === 'string' && payload.reqId.length <= 64) {
         const resolver = _geminiPendingTrapReqs.get(payload.reqId);
         if (resolver) {
           _geminiPendingTrapReqs.delete(payload.reqId);
@@ -6889,7 +6934,7 @@
     }
     if (!hasExternalMutation) return;
 
-    createUI();
+    if (!document.getElementById('chat-context-widget')) createUI();
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       performSync(false);
@@ -7096,9 +7141,10 @@
   window.addEventListener('focus', pingActiveTab);
   document.addEventListener('visibilitychange', onVisibilityChange);
   const initialPingTimer = setTimeout(pingActiveTab, 800);
+  const routePollMs = window.navigation ? 5000 : 1500;
   let routePollInterval = setInterval(() => {
     if (document.visibilityState === 'visible') handleRouteChange();
-  }, 1000);
+  }, routePollMs);
 
   // 3. Global keyboard shortcut: Ctrl+Shift+K to toggle drawer, Esc to close
   const onKeyDown = (e) => {

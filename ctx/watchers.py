@@ -674,7 +674,7 @@ def watch_open_webui(con, root: Path | None = None, workspace: str = "default") 
     mtime_cache = _load_source_mtimes(con, "open-webui")
     ro_con = None
     try:
-        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         ro_con.row_factory = sqlite3.Row
         rows = ro_con.execute("SELECT id, title, chat, updated_at FROM chat").fetchall()
         for row in rows:
@@ -759,7 +759,7 @@ def watch_ollama_desktop(con, root: Path | None = None, workspace: str = "defaul
     mtime_cache = _load_source_mtimes(con, "ollama")
     ro_con = None
     try:
-        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         ro_con.row_factory = sqlite3.Row
         tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "chats" not in tables and "messages" not in tables:
@@ -778,7 +778,8 @@ def watch_ollama_desktop(con, root: Path | None = None, workspace: str = "defaul
             upd_col = "updated_at" if "updated_at" in chat_cols else ("created_at" if "created_at" in chat_cols else "")
             sel_cols = ["id"] + ([title_col] if title_col else []) + ([upd_col] if upd_col else [])
             rows = ro_con.execute(f"SELECT {', '.join(sel_cols)} FROM chats").fetchall()
-            db_mtime = db_path.stat().st_mtime
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            db_mtime = max(db_path.stat().st_mtime, wal_path.stat().st_mtime) if wal_path.is_file() else db_path.stat().st_mtime
             for row in rows:
                 try:
                     raw_id = str(row["id"])
@@ -860,7 +861,7 @@ def watch_anything_llm(con, root: Path | None = None, workspace: str = "default"
     mtime_cache = _load_source_mtimes(con, "anythingllm")
     ro_con = None
     try:
-        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         ro_con.row_factory = sqlite3.Row
         tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "workspace_chats" not in tables:
@@ -883,7 +884,8 @@ def watch_anything_llm(con, root: Path | None = None, workspace: str = "default"
             ws_id = int(row["workspaceId"] or 0)
             th_id = int(row["thread_id"] or 0) if row["thread_id"] is not None else 0
             grouped.setdefault((ws_id, th_id), []).append(row)
-        db_mtime = db_path.stat().st_mtime
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        db_mtime = max(db_path.stat().st_mtime, wal_path.stat().st_mtime) if wal_path.is_file() else db_path.stat().st_mtime
         for (ws_id, th_id), turns in grouped.items():
             try:
                 chat_id = f"anythingllm:{ws_id}:{th_id}"
@@ -1062,10 +1064,11 @@ def _ingest_generic_sqlite_chats(
     mtime_cache = _load_source_mtimes(con, source)
     ro_con = None
     try:
-        ro_con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        ro_con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         ro_con.row_factory = sqlite3.Row
         tables = {r[0] for r in ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        db_mtime = db_path.stat().st_mtime
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        db_mtime = max(db_path.stat().st_mtime, wal_path.stat().st_mtime) if wal_path.is_file() else db_path.stat().st_mtime
 
         chat_tbl = next((t for t in ("chats", "conversations", "chat", "sessions", "threads") if t in tables), "")
         msg_tbl = next((t for t in ("messages", "chat_messages", "conversation_messages", "message") if t in tables), "")

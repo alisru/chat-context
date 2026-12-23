@@ -29,21 +29,21 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             "- `/mcp/readonly` — Share-key read-only subset (`ctx_ro_...` keys only; always includes `help`).\n"
             "- `/mcp/chats` — Chat search, reading, digests, topics, and lineage tools.\n"
             "- `/mcp/canvases` — Chat tools + canvas read/save/outline/node-patch tools.\n"
-            "- `/mcp/files` — Canvas tools + `list_files`, `read_file`, `grep_files`, `patch_file`, staging/ledger.\n"
+            "- `/mcp/files` — Canvas tools + `canvases` file/staging/ledger modes (and direct `list_files`, `read_file`, `grep_files`, `patch_local_file`, `drive_bridge`).\n"
             "- `/mcp/git` — File tools + `git` inspection and safe non-force commits/pushes.\n"
             "- `/mcp/dev` — Optional admin-only loopback proxy to `dev_runner_mcp` (off by default).\n\n"
             "Start here:\n"
             "- Find past context: `search_chats(query=...)` or `get_context_pack(query=...)`.\n"
             "- Read a known thread: `get_chat(mode='single', chat_id=...)`.\n"
-            "- Inspect code: `local_dev(mode='grep_files', path='ctx', query=...)` then batch `read_file`.\n"
-            "- Safe code edit: `local_dev(mode='patch_file', agent_id='...', patches=[...])`."
+            "- Inspect code (full `/mcp`): `local_dev(mode='grep_files', path='ctx', query=...)` then batch `read_file` (on `/mcp/files`, use `canvases` or direct aliases).\n"
+            "- Safe code edit (full `/mcp`): `local_dev(mode='patch_file', agent_id='...', patches=[...])` (on `/mcp/files`, use `canvases(mode='patch_file', ...)` or `patch_local_file`)."
         ),
     },
     "editing": {
         "title": "Safe Editing & Git",
         "summary": "Atomic `patch_file` hunks, `agent_id`, staging queue, protected files, and UTF-8 rules.",
         "markdown": (
-            "Use `local_dev(mode='patch_file', agent_id='<name>', reason='...', patches=[...])` for all local edits.\n\n"
+            "Use `local_dev(mode='patch_file', agent_id='<name>', reason='...', patches=[...])` on full `/mcp` (or `canvases(mode='patch_file', ...)` / `patch_local_file` on `/mcp/files` & `/mcp/git`) for all local edits.\n\n"
             "Best practices:\n"
             "- Pass a descriptive `agent_id` on every `patch_file` call for ledger tracking.\n"
             "- Batch multiple files in a single `patches` array with `expected_sha256` from `read_file`.\n"
@@ -121,10 +121,7 @@ def get_help(topic: str = "overview") -> dict[str, Any]:
             "ok": True,
             "topic": "all",
             "available_topics": available,
-            "index": [
-                {"id": k, "title": v["title"], "summary": v["summary"]}
-                for k, v in HELP_TOPICS.items()
-            ],
+            "index": list(available),
             "sections": HELP_TOPICS,
         }
     entry = HELP_TOPICS.get(key)

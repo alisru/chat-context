@@ -609,15 +609,27 @@ class ChatResolver:
         if _table_exists(self.con, "chunks_fts"):
             fts_q = " OR ".join(f'"{t}"' for t in tokens)
             try:
-                cur = self.con.execute(
-                    """SELECT chat_id, COUNT(*) AS hit_cnt
-                       FROM chunks_fts
-                       WHERE chunks_fts MATCH ?
-                       GROUP BY chat_id
-                       ORDER BY hit_cnt DESC
-                       LIMIT 5""",
-                    (fts_q,),
-                )
+                if workspace:
+                    cur = self.con.execute(
+                        """SELECT f.chat_id, COUNT(*) AS hit_cnt
+                           FROM chunks_fts f
+                           JOIN chats c ON c.id = f.chat_id
+                           WHERE f.chunks_fts MATCH ? AND c.workspace = ?
+                           GROUP BY f.chat_id
+                           ORDER BY hit_cnt DESC
+                           LIMIT 5""",
+                        (fts_q, workspace),
+                    )
+                else:
+                    cur = self.con.execute(
+                        """SELECT chat_id, COUNT(*) AS hit_cnt
+                           FROM chunks_fts
+                           WHERE chunks_fts MATCH ?
+                           GROUP BY chat_id
+                           ORDER BY hit_cnt DESC
+                           LIMIT 5""",
+                        (fts_q,),
+                    )
                 for cid, hit_cnt in cur.fetchall():
                     row = by_id.get(str(cid))
                     if not row:
@@ -642,15 +654,27 @@ class ChatResolver:
         if not matches:
             like_pat = f"%{tokens[0]}%"
             try:
-                cur = self.con.execute(
-                    """SELECT chat_id, COUNT(*) AS hit_cnt
-                       FROM messages
-                       WHERE lower(text) LIKE ?
-                       GROUP BY chat_id
-                       ORDER BY hit_cnt DESC
-                       LIMIT 5""",
-                    (like_pat,),
-                )
+                if workspace:
+                    cur = self.con.execute(
+                        """SELECT m.chat_id, COUNT(*) AS hit_cnt
+                           FROM messages m
+                           JOIN chats c ON c.id = m.chat_id
+                           WHERE lower(m.text) LIKE ? AND c.workspace = ?
+                           GROUP BY m.chat_id
+                           ORDER BY hit_cnt DESC
+                           LIMIT 5""",
+                        (like_pat, workspace),
+                    )
+                else:
+                    cur = self.con.execute(
+                        """SELECT chat_id, COUNT(*) AS hit_cnt
+                           FROM messages
+                           WHERE lower(text) LIKE ?
+                           GROUP BY chat_id
+                           ORDER BY hit_cnt DESC
+                           LIMIT 5""",
+                        (like_pat,),
+                    )
                 for cid, hit_cnt in cur.fetchall():
                     row = by_id.get(str(cid))
                     if not row:

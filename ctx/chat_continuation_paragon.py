@@ -30,6 +30,7 @@ zero-hardcoding, row_factory-agnostic `continue_chat` continuation engine:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -839,7 +840,11 @@ class SimHashSubTurnDeduplicator:
                 orig_len = int(row[3] or len(raw_text))
 
             # Tier 0: O(1) raw-clone bypass BEFORE platform normalization
-            raw_sig = (orig_role, orig_len, zlib.crc32(raw_text[:500].encode("utf-8", errors="ignore")))
+            raw_sig = (
+                orig_role,
+                orig_len,
+                hashlib.blake2b(raw_text.encode("utf-8", errors="ignore"), digest_size=16).digest(),
+            )
             if raw_sig in raw_exact_seen:
                 self.stats["exact_merges"] += 1
                 self.slots[raw_exact_seen[raw_sig]]["dup_count"] += 1
@@ -2313,7 +2318,8 @@ def _get_or_build_bm25f_index(con: sqlite3.Connection) -> dict[str, Any]:
     if _table_exists(con, "messages"):
         mr = con.execute("SELECT COUNT(*) FROM messages").fetchone()
         msg_cnt = int(mr[0] or 0) if mr else 0
-    ver_key = (data_ver, int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
+    total_changes = int(getattr(con, "total_changes", 0))
+    ver_key = (data_ver, total_changes, int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
     with _BM25F_CACHE_LOCK:
         entry = _BM25F_INDEX_CACHE.get(db_file)
         if entry is not None and entry[0] == ver_key:
@@ -3093,16 +3099,29 @@ class ActiveTabStore:
             cols = _table_columns(con, "chats")
             has_url = "url" in cols
             row = None
-            if has_url:
+            if has_url and (canon_id or norm_url):
+                clauses: list[str] = []
+                q_params: list[str] = []
+                if canon_id:
+                    clauses.append("id = ?")
+                    q_params.append(canon_id)
+                if norm_url:
+                    clauses.append("url = ?")
+                    q_params.append(norm_url)
                 row = con.execute(
-                    "SELECT id, title, source, updated, n_msgs, url FROM chats WHERE id = ? OR url = ? LIMIT 1",
-                    (canon_id, norm_url),
+                    f"SELECT id, title, source, updated, n_msgs, url FROM chats WHERE {' OR '.join(clauses)} LIMIT 1",
+                    tuple(q_params),
                 ).fetchone()
                 if not row and convo_id:
                     row = con.execute(
                         "SELECT id, title, source, updated, n_msgs, url FROM chats WHERE id LIKE ? OR url LIKE ? LIMIT 1",
                         (f"%-{convo_id}", f"%/{convo_id}%"),
                     ).fetchone()
+            elif has_url and convo_id:
+                row = con.execute(
+                    "SELECT id, title, source, updated, n_msgs, url FROM chats WHERE id LIKE ? OR url LIKE ? LIMIT 1",
+                    (f"%-{convo_id}", f"%/{convo_id}%"),
+                ).fetchone()
             elif canon_id:
                 row = con.execute(
                     "SELECT id, title, source, updated, n_msgs FROM chats WHERE id = ? LIMIT 1",

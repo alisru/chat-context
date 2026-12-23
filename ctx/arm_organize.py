@@ -1014,6 +1014,12 @@ def _parse_gdrive_stub(canvas_id: str, content: str) -> tuple[str, str, str]:
     m_kind = re.search(r"Google Workspace Artifact \(([^)]+)\)", content or "")
     if m_kind:
         kind = m_kind.group(1).strip().lower()
+    if kind in ("spreadsheet", "sheets"):
+        kind = "spreadsheets"
+    elif kind in ("presentations", "slides"):
+        kind = "presentation"
+    elif kind in ("documents", "doc", "docs"):
+        kind = "document"
 
     m_url = re.search(r"URL:\s*(https?://\S+)", content or "")
     if m_url:

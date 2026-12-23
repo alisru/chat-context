@@ -14,6 +14,35 @@
   const NET_TARGET = /\/_\/BardChatUi\/data\/batchexecute|StreamGenerate|geminiweb-pa\.clients6\.google\.com/i;
   const CANVAS_ID_RE = /c_[0-9a-f]{8,}_[0-9a-f]{4,}_[A-Za-z0-9_.\-]+/;
   const RESP_ID_RE = /r_[0-9a-f]{8,}/;
+  const ALLOWED_ISO_TYPES = new Set([
+    'CC_GET_MONACO',
+    'CC_SET_MONACO',
+    'CC_HYDRATE_TPLS',
+    'CC_REPLAY_IDS',
+    'CC_ARM_BLOB_TRAP',
+  ]);
+  const RPC_ID_RE = /^[A-Za-z0-9_-]{3,24}$/;
+  const BUILD_RE = /^[A-Za-z0-9._-]{3,80}$/;
+  const ALLOWED_TPL_KINDS = new Set(['canvas', 'file']);
+  const ALLOWED_REPLAY_ID_RE = /^(?:c_[0-9a-f]{8,}_[0-9a-f]{4,}_[A-Za-z0-9_.\-]+|r_[0-9a-f]{8,})$/;
+  const MAX_CONTENT_LEN = 5000000;
+  const MAX_TPL_COUNT = 12;
+  const MAX_FREQ_TPL_LEN = 16384;
+  const MAX_REPLAY_BATCH = 25;
+  const MIN_BLOB_TRAP_MS = 500;
+  const MAX_BLOB_TRAP_MS = 5000;
+
+  function isValidTemplate(tpl) {
+    return Boolean(
+      tpl &&
+      typeof tpl === 'object' &&
+      typeof tpl.build === 'string' && BUILD_RE.test(tpl.build) &&
+      typeof tpl.kind === 'string' && ALLOWED_TPL_KINDS.has(tpl.kind) &&
+      typeof tpl.rpcId === 'string' && RPC_ID_RE.test(tpl.rpcId) &&
+      typeof tpl.freqTpl === 'string' && tpl.freqTpl.length > 0 && tpl.freqTpl.length <= MAX_FREQ_TPL_LEN &&
+      tpl.freqTpl.includes('{{ID}}')
+    );
+  }
 
   const learnedTemplates = {}; // key: `${build}:${kind}` -> { url, rpcId, bodyTpl }
   const replayedIds = new Set();
@@ -194,12 +223,12 @@
     const wiz = getWizMeta();
     if (!wiz.at) return;
 
-    for (const item of items) {
-      const id = item && item.id;
-      const kind = item && item.kind;
-      if (!id || !kind || replayedIds.has(id)) continue;
+    for (const item of items.slice(0, MAX_REPLAY_BATCH)) {
+      const id = item && typeof item.id === 'string' ? item.id : '';
+      const kind = item && typeof item.kind === 'string' ? item.kind : '';
+      if (!id || !ALLOWED_REPLAY_ID_RE.test(id) || !ALLOWED_TPL_KINDS.has(kind) || replayedIds.has(id)) continue;
       const tpl = learnedTemplates[`${wiz.bl}:${kind}`];
-      if (!tpl) continue;
+      if (!isValidTemplate(tpl)) continue;
 
       replayedIds.add(id);
       if (replayedIds.size > MAX_REPLAYED_IDS) {
@@ -217,7 +246,10 @@
           'f.req': tpl.freqTpl.split('{{ID}}').join(id),
           at: wiz.at,
         });
-        const base = wiz.eptZe.endsWith('/') ? wiz.eptZe : wiz.eptZe + '/';
+        const rawBase = typeof wiz.eptZe === 'string' && wiz.eptZe.startsWith('/') && !wiz.eptZe.startsWith('//') && !wiz.eptZe.includes('..')
+          ? wiz.eptZe
+          : '/_/BardChatUi/';
+        const base = rawBase.endsWith('/') ? rawBase : rawBase + '/';
         const res = await origFetch(`${base}data/batchexecute?${q.toString()}`, {
           method: 'POST',
           credentials: 'include',
@@ -360,32 +392,61 @@
   // Bridge Listener (ISOLATED content.js -> MAIN hook)
   // -------------------------------------------------------------------------
   window.addEventListener('message', (ev) => {
-    if (ev.source !== window || ev.origin !== window.location.origin || !ev.data || ev.data.__cc_channel !== CHANNEL || ev.data.dir !== 'iso->main') return;
+    if (ev.source !== window || ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object' || ev.data.__cc_channel !== CHANNEL || ev.data.dir !== 'iso->main') return;
     const { type, payload, reqId } = ev.data;
+    if (typeof type !== 'string' || !ALLOWED_ISO_TYPES.has(type)) return;
+    const safeReqId = typeof reqId === 'string' && reqId.length <= 64 ? reqId : undefined;
 
     if (type === 'CC_GET_MONACO') {
-      postToIsolated('CC_MONACO_MODELS', { reqId, models: readAllMonacoModels() });
+      postToIsolated('CC_MONACO_MODELS', { reqId: safeReqId, models: readAllMonacoModels() });
     } else if (type === 'CC_SET_MONACO') {
       let ok = false;
       let reason = 'monaco_unavailable';
       try {
         const models = window.monaco?.editor?.getModels?.() || [];
-        if (models.length > 0 && typeof payload?.content === 'string') {
-          const targetUri = typeof payload.targetUri === 'string' ? payload.targetUri : '';
-          let targetModel = targetUri
-            ? models.find((m) => (m?.uri ? m.uri.toString() : '') === targetUri)
-            : null;
-          if (!targetModel) targetModel = models[models.length - 1];
-          if (targetModel && typeof targetModel.pushEditOperations === 'function' && typeof targetModel.getFullModelRange === 'function') {
-            targetModel.pushEditOperations(
-              [],
-              [{ range: targetModel.getFullModelRange(), text: payload.content }],
-              () => null
-            );
-            ok = true;
-            reason = 'ok';
+        if (
+          payload &&
+          typeof payload === 'object' &&
+          models.length > 0 &&
+          typeof payload.content === 'string' &&
+          payload.content.length <= MAX_CONTENT_LEN
+        ) {
+          const targetUri = typeof payload.targetUri === 'string' && payload.targetUri.length <= 512
+            ? payload.targetUri
+            : '';
+          let targetModel = null;
+          if (targetUri) {
+            targetModel = models.find((m) => (m?.uri ? m.uri.toString() : '') === targetUri) || null;
+            if (!targetModel) {
+              reason = 'target_model_not_found';
+            }
+          } else if (models.length === 1) {
+            targetModel = models[0];
           } else {
-            reason = 'monaco_model_missing_edit_api';
+            // Multiple models exist without explicit targetUri: prefer the active/focused editor model
+            const editors = window.monaco?.editor?.getEditors?.() || [];
+            const activeEd = editors.find((ed) => typeof ed?.hasTextFocus === 'function' && ed.hasTextFocus())
+              || editors.find((ed) => {
+                const dom = ed?.getDomNode?.();
+                return dom && dom.closest?.('immersive-panel');
+              });
+            targetModel = activeEd?.getModel?.() || null;
+            if (!targetModel) {
+              reason = 'target_uri_required';
+            }
+          }
+          if (targetModel) {
+            if (typeof targetModel.pushEditOperations === 'function' && typeof targetModel.getFullModelRange === 'function') {
+              targetModel.pushEditOperations(
+                [],
+                [{ range: targetModel.getFullModelRange(), text: payload.content }],
+                () => null
+              );
+              ok = true;
+              reason = 'ok';
+            } else {
+              reason = 'monaco_model_missing_edit_api';
+            }
           }
         } else if (models.length === 0) {
           reason = 'no_monaco_models';
@@ -395,22 +456,36 @@
       } catch (err) {
         reason = String(err?.message || err);
       }
-      postToIsolated('CC_SET_MONACO_RESULT', { reqId, ok, reason });
+      postToIsolated('CC_SET_MONACO_RESULT', { reqId: safeReqId, ok, reason });
     } else if (type === 'CC_HYDRATE_TPLS' && Array.isArray(payload)) {
-      for (const tpl of payload) {
-        if (tpl && tpl.build && tpl.kind && tpl.rpcId && tpl.freqTpl) {
-          learnedTemplates[`${tpl.build}:${tpl.kind}`] = tpl;
+      for (const tpl of payload.slice(0, MAX_TPL_COUNT)) {
+        if (isValidTemplate(tpl)) {
+          learnedTemplates[`${tpl.build}:${tpl.kind}`] = {
+            build: tpl.build,
+            kind: tpl.kind,
+            rpcId: tpl.rpcId,
+            freqTpl: tpl.freqTpl,
+          };
         }
       }
     } else if (type === 'CC_REPLAY_IDS') {
-      replayUnopenedIds(payload?.items || []);
+      if (payload && typeof payload === 'object' && Array.isArray(payload.items)) {
+        replayUnopenedIds(payload.items.slice(0, MAX_REPLAY_BATCH));
+      }
     } else if (type === 'CC_ARM_BLOB_TRAP') {
-      const timeoutMs = Number(payload?.timeoutMs || 3500);
+      if (!payload || typeof payload !== 'object') return;
+      const rawTimeout = Number(payload.timeoutMs);
+      const timeoutMs = Number.isFinite(rawTimeout)
+        ? Math.min(MAX_BLOB_TRAP_MS, Math.max(MIN_BLOB_TRAP_MS, Math.round(rawTimeout)))
+        : 3500;
+      const filenameHint = typeof payload.filenameHint === 'string'
+        ? payload.filenameHint.slice(0, 160)
+        : '';
       // Resolve and clean up any previously armed trap before arming a new one
       const prevTrap = consumeActiveBlobTrap();
       if (prevTrap) prevTrap.resolve(null);
       new Promise((resolve) => {
-        const trap = { resolve, filenameHint: payload?.filenameHint || '', timer: null };
+        const trap = { resolve, filenameHint, timer: null };
         activeBlobTrap = trap;
         trap.timer = setTimeout(() => {
           if (activeBlobTrap === trap) {
@@ -420,7 +495,7 @@
           }
         }, timeoutMs);
       }).then((result) => {
-        postToIsolated('CC_BLOB_TRAP_RESULT', { reqId, result });
+        postToIsolated('CC_BLOB_TRAP_RESULT', { reqId: safeReqId, result });
       });
     }
   });

@@ -4,16 +4,19 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import weakref
 from pathlib import Path
 from typing import Any
 
 from .config import load_config
 from .db import DATA_ROOT, ROOT
 
-_LOADED_APP_IDS: set[int] = set()
+_LOADED_APPS: weakref.WeakSet[Any] = weakref.WeakSet()
+_LOADED_APP_IDS_FALLBACK: set[int] = set()
 _LOADED_PLUGINS: list[dict[str, Any]] = []
 _PLUGIN_TABS: list[dict[str, Any]] = []
 _TAXONOMY_PROVIDERS: dict[str, Any] = {}
+_LOADED_TAXONOMY_MODS: dict[str, Any] = {}
 
 
 def local_plugins_enabled() -> bool:
@@ -28,10 +31,12 @@ def local_plugins_enabled() -> bool:
 
 def reset_plugin_cache() -> None:
     """Clear cached plugin registries (used by tests)."""
-    _LOADED_APP_IDS.clear()
+    _LOADED_APPS.clear()
+    _LOADED_APP_IDS_FALLBACK.clear()
     _LOADED_PLUGINS.clear()
     _PLUGIN_TABS.clear()
     _TAXONOMY_PROVIDERS.clear()
+    _LOADED_TAXONOMY_MODS.clear()
 
 
 def _plugin_dirs() -> list[Path]:
@@ -65,7 +70,11 @@ def _load_module(name: str, path: Path):
         return None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -73,10 +82,15 @@ def load_local_plugins(app: Any, connect_fn: Any) -> list[dict[str, Any]]:
     """Discover and mount local plugins only when enable_local_plugins is true."""
     if not local_plugins_enabled():
         return []
-    app_key = id(app)
-    if app_key in _LOADED_APP_IDS:
-        return list(_LOADED_PLUGINS)
-    _LOADED_APP_IDS.add(app_key)
+    try:
+        if app in _LOADED_APPS:
+            return list(_LOADED_PLUGINS)
+        _LOADED_APPS.add(app)
+    except TypeError:
+        app_key = id(app)
+        if app_key in _LOADED_APP_IDS_FALLBACK:
+            return list(_LOADED_PLUGINS)
+        _LOADED_APP_IDS_FALLBACK.add(app_key)
 
     loaded_here: list[dict[str, Any]] = []
     seen_tabs = {str(t.get("id") or t.get("sub") or "") for t in _PLUGIN_TABS}
@@ -102,8 +116,10 @@ def load_local_plugins(app: Any, connect_fn: Any) -> list[dict[str, Any]]:
                                 seen_tabs.add(tid)
                     for preset_name, provider in (res.get("taxonomies") or {}).items():
                         _TAXONOMY_PROVIDERS[str(preset_name).strip().lower()] = provider
-            if slug not in seen_plugins:
+            meta_id = str(meta.get("id") or slug)
+            if meta_id not in seen_plugins and slug not in seen_plugins:
                 _LOADED_PLUGINS.append(meta)
+                seen_plugins.add(meta_id)
                 seen_plugins.add(slug)
             loaded_here.append(meta)
         except Exception as exc:
@@ -132,20 +148,30 @@ def get_plugin_taxonomy(preset: str) -> tuple[dict[str, list[str]], dict[str, st
             res = provider()
             if isinstance(res, tuple) and len(res) == 2:
                 return res
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[plugins] Failed to invoke taxonomy provider for '{key}': {exc}", file=sys.stderr, flush=True)
     for pdir in _plugin_dirs():
         tax_file = pdir / "taxonomy.py"
-        if not tax_file.is_file():
+        if tax_file.is_symlink() or not tax_file.is_file():
+            continue
+        try:
+            if not tax_file.resolve().is_relative_to(pdir.resolve()):
+                continue
+        except OSError:
             continue
         mod_name = f"ctx_local_plugin_{pdir.name}_taxonomy"
         try:
-            mod = _load_module(mod_name, tax_file)
+            mod = _LOADED_TAXONOMY_MODS.get(mod_name)
+            if mod is None:
+                mod = _load_module(mod_name, tax_file)
+                if mod is not None:
+                    _LOADED_TAXONOMY_MODS[mod_name] = mod
             fn = getattr(mod, "get_preset_taxonomy", None)
             if callable(fn):
                 res = fn(key)
                 if isinstance(res, tuple) and len(res) == 2:
                     return res
-        except Exception:
+        except Exception as exc:
+            print(f"[plugins] Failed to load taxonomy from plugin '{pdir.name}': {exc}", file=sys.stderr, flush=True)
             continue
     return None

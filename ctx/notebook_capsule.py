@@ -182,17 +182,22 @@ class NotebookBridge:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
 
-    def trace_grounding(self, claim_text: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def trace_grounding(self, claim_text: str, top_k: int = 5, max_scan: int = 2000) -> list[dict[str, Any]]:
         claim_toks = set(_tokenize(claim_text))
         if not claim_toks or top_k <= 0:
             return []
         hits: list[dict[str, Any]] = []
+        scan_cap = max(1, int(max_scan or 2000))
 
         if _table_exists(self.conn, "notebook_sources"):
-            for r in _fetch_dicts(
-                self.conn,
-                "SELECT id, notebook_id, title, source_type, url, matched_canvas_id, matched_chat_id, match_score FROM notebook_sources",
-            ):
+            cur = self.conn.execute(
+                "SELECT id, notebook_id, title, source_type, url, matched_canvas_id, matched_chat_id, match_score "
+                "FROM notebook_sources LIMIT ?",
+                (scan_cap,),
+            )
+            cols = [d[0] for d in cur.description]
+            for row in cur:
+                r = dict(zip(cols, row))
                 toks = set(_tokenize(f"{r.get('title', '')} {r.get('url', '')}"))
                 ov = sorted(claim_toks & toks)
                 if not ov:
@@ -208,11 +213,16 @@ class NotebookBridge:
                 )
 
         if _table_exists(self.conn, "notebook_studio_items"):
-            for r in _fetch_dicts(
-                self.conn,
-                "SELECT id, notebook_id, title, media_type, duration, transcript FROM notebook_studio_items",
-            ):
-                txt = f"{r.get('title', '')} {r.get('transcript', '')}"
+            cur = self.conn.execute(
+                "SELECT id, notebook_id, title, media_type, duration, transcript "
+                "FROM notebook_studio_items LIMIT ?",
+                (scan_cap,),
+            )
+            cols = [d[0] for d in cur.description]
+            for row in cur:
+                r = dict(zip(cols, row))
+                transcript = decompress_text(r.get("transcript"))
+                txt = f"{r.get('title', '')} {transcript}"
                 toks = set(_tokenize(txt))
                 ov = sorted(claim_toks & toks)
                 if not ov:
@@ -223,7 +233,7 @@ class NotebookBridge:
                         "title": r["title"], "media_type": r.get("media_type", ""),
                         "duration": r.get("duration", ""),
                         "matched_terms": ov, "score": round(len(ov) / len(claim_toks), 4),
-                        "excerpt": " ".join(str(r.get("transcript") or "").split())[:260],
+                        "excerpt": " ".join(transcript.split())[:260],
                     }
                 )
 

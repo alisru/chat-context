@@ -368,6 +368,8 @@ def patch_canvas_node(
             }
         ]
 
+    import os
+    import tempfile
     from .db import resolve_canvas_content
     orig_text = resolve_canvas_content(row["file_path"], row["content"])
     eol = "\r\n" if ("\r\n" in orig_text) else "\n"
@@ -376,7 +378,32 @@ def patch_canvas_node(
     orig_total = len(lines)
     applied: list[dict[str, Any]] = []
 
-    for idx, p in enumerate(patch_list):
+    # B07-08: When batch contains only explicit line-range patches, reject overlaps
+    # and apply in descending start_line order so original snapshot line numbers stay valid.
+    ordered_patches: list[tuple[int, dict[str, Any]]] = list(enumerate(patch_list))
+    if len(ordered_patches) > 1 and all(
+        isinstance(p, dict) and int(p.get("start_line") or 0) > 0 for _, p in ordered_patches
+    ):
+        spans: list[tuple[int, int, int]] = []
+        for orig_idx, p in ordered_patches:
+            ps = max(1, int(p.get("start_line") or 0))
+            pe = max(ps, int(p.get("end_line") or ps))
+            spans.append((ps, pe, orig_idx))
+        spans_sorted = sorted(spans, key=lambda x: (x[0], x[1]))
+        for i in range(1, len(spans_sorted)):
+            prev_s, prev_e, prev_i = spans_sorted[i - 1]
+            cur_s, cur_e, cur_i = spans_sorted[i]
+            if cur_s <= prev_e:
+                return {
+                    "error": f"Overlapping line-range patches ({prev_i}: {prev_s}-{prev_e} and {cur_i}: {cur_s}-{cur_e})."
+                }
+        ordered_patches = sorted(
+            ordered_patches,
+            key=lambda item: (int(item[1].get("start_line") or 0), int(item[1].get("end_line") or 0)),
+            reverse=True,
+        )
+
+    for idx, p in ordered_patches:
         if not isinstance(p, dict):
             return {"error": f"Patch at index {idx} must be an object."}
         p_mode = str(p.get("patch_mode") or p.get("mode") or "replace").strip().lower()
@@ -399,7 +426,7 @@ def patch_canvas_node(
                 return {"error": f"Patch {idx}: start_line ({s}) exceeds total lines ({total})"}
             e = min(total, p_end if p_end and p_end >= s else s)
             target_id = f"lines:{s}-{e}"
-            current_slice = eol.join(lines[s - 1 : e])
+            current_slice = "\n".join(lines[s - 1 : e])
         else:
             current_text = eol.join(lines)
             nodes = parse_canvas_outline(current_text, row["type"] or "")
@@ -444,17 +471,31 @@ def patch_canvas_node(
     now = _now_iso()
     doc_hash = _sha256(assembled)
 
-    # Persist updated canvas content to disk (if file_path is a safe text file) and SQLite (pointer preview if on disk)
+    # Persist updated canvas content atomically to disk (temp + os.replace) and SQLite
     from .db import _is_safe_canvas_disk_path, make_canvas_db_content
     fp_str = str(row["file_path"] or "").strip()
+    disk_target: Optional[Path] = None
+    tmp_path: Optional[Path] = None
     if fp_str and str(row["type"] or "").lower() != "zip_bundle":
         try:
             fp_path = Path(fp_str).resolve()
             if _is_safe_canvas_disk_path(fp_path) and fp_path.is_file():
-                with open(fp_path, "w", encoding="utf-8", newline="") as fh:
+                disk_target = fp_path
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{fp_path.name}.",
+                    suffix=".tmp",
+                    dir=str(fp_path.parent),
+                )
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                     fh.write(assembled)
         except OSError as exc:
-            return {"error": f"Failed to write canvas file '{fp_str}': {exc}"}
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {"error": f"Failed to stage canvas file '{fp_str}': {exc}"}
     stored_content = make_canvas_db_content(fp_str, assembled)
     con.execute(
         "UPDATE canvases SET content = ?, updated = ? WHERE id = ?",
@@ -479,6 +520,20 @@ def patch_canvas_node(
         con.execute(
             f"DELETE FROM {pe_tbl} WHERE seq NOT IN (SELECT seq FROM {pe_tbl} ORDER BY seq DESC LIMIT 100)"
         )
+
+    if disk_target is not None and tmp_path is not None:
+        try:
+            os.replace(tmp_path, disk_target)
+        except OSError as exc:
+            try:
+                con.rollback()
+            except Exception:
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"error": f"Failed to write canvas file '{fp_str}': {exc}"}
 
     con.commit()
     res: dict[str, Any] = {
@@ -518,3 +573,134 @@ def list_pending_canvas_patches(con, since_seq: int = 0, limit: int = 20) -> dic
     patches = [dict(r) for r in rows]
     latest_seq = patches[-1]["seq"] if patches else int(since_seq or 0)
     return {"ok": True, "latest_seq": latest_seq, "patches": patches}
+
+
+def search_canvas_snippets(
+    con,
+    canvas_id: str = "",
+    title: str = "",
+    query: str = "",
+    match_mode: str = "keyword",
+    span: str = "word",
+    span_size: Optional[int] = None,
+    limit: int = 25,
+    workspace: Optional[str] = None,
+) -> dict[str, Any]:
+    """Search a Canvas for keyword/exact/regex matches and return windowed snippets.
+
+    Span modes (matching get_chat):
+      - 'word': slice +-span_size words around each match (default 12)
+      - 'sentence': slice +-span_size sentences around each match (default 1)
+      - 'line': slice +-span_size lines around each match (default 1)
+    """
+    q = str(query or "").strip()
+    if not q:
+        return {"error": "query is required"}
+
+    row = _fetch_canvas_row(con, canvas_id=canvas_id, title=title, workspace=workspace)
+    if not row:
+        return {"error": f"Canvas not found: {canvas_id or title}"}
+
+    from .db import resolve_canvas_content
+    from .self_dev import slice_match_span
+
+    text = resolve_canvas_content(row["file_path"], row["content"])
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    mode = str(match_mode or "keyword").strip().lower()
+    if mode not in ("keyword", "exact", "regex"):
+        mode = "keyword"
+    span_mode = str(span or "word").strip().lower()
+    if span_mode not in ("word", "sentence", "line"):
+        span_mode = "word"
+
+    if span_mode == "word":
+        eff_sz = int(span_size) if (span_size is not None and int(span_size) > 0) else 12
+    else:
+        eff_sz = int(span_size) if (span_size is not None and int(span_size) >= 0) else 1
+
+    lim = max(1, min(int(limit or 25), 100))
+
+    if mode == "regex":
+        if len(q) > 256:
+            return {"error": "Regex pattern too long (max 256 characters)"}
+        if re.search(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*[+*]", q):
+            return {"error": f"Unsafe nested-quantifier regex rejected: '{q}'"}
+        try:
+            rx = re.compile(q, re.IGNORECASE)
+        except re.error as exc:
+            return {"error": f"Invalid regex '{q}': {exc}"}
+    elif mode == "exact":
+        rx = re.compile(re.escape(q), re.IGNORECASE)
+    else:
+        # keyword: prefer full phrase match, else match any non-empty query term
+        phrase_rx = re.compile(re.escape(q), re.IGNORECASE)
+        if phrase_rx.search(text):
+            rx = phrase_rx
+        else:
+            toks = [t for t in re.split(r"\s+", q) if t]
+            if not toks:
+                return {"error": "query is required"}
+            rx = re.compile("|".join(re.escape(t) for t in toks), re.IGNORECASE)
+
+    nodes = parse_canvas_outline(text, row["type"] or "")
+
+    def _enclosing_node(line_num: int) -> Optional[dict[str, Any]]:
+        for n in reversed(nodes):
+            if n["start_line"] <= line_num <= n["end_line"]:
+                return n
+        return None
+
+    matches: list[dict[str, Any]] = []
+    total_matches = 0
+    for m in rx.finditer(text):
+        total_matches += 1
+        if len(matches) >= lim:
+            continue
+        m_start, m_end = m.start(), m.end()
+        line_num = text.count("\n", 0, m_start) + 1
+        enc = _enclosing_node(line_num)
+
+        if span_mode == "line":
+            s_idx = max(0, (line_num - 1) - eff_sz)
+            e_idx = min(len(lines), line_num + eff_sz)
+            snippet = "\n".join(lines[s_idx:e_idx])
+            hit: dict[str, Any] = {
+                "line": line_num,
+                "start_line": s_idx + 1,
+                "end_line": e_idx,
+                "match_text": m.group(0),
+                "snippet": snippet,
+                "span": "line",
+                "span_size": eff_sz,
+                "truncated": (s_idx > 0 or e_idx < len(lines)),
+            }
+        else:
+            sliced = slice_match_span(text, m_start, m_end, zoom=span_mode, size=eff_sz)
+            hit = {
+                "line": line_num,
+                "match_text": m.group(0),
+                "snippet": sliced["snippet"],
+                "span": sliced["zoom"],
+                "span_size": sliced["span_size"],
+                "full_chars": sliced["full_chars"],
+                "truncated": sliced["truncated"],
+            }
+
+        if enc is not None:
+            hit["node_id"] = enc["node_id"]
+            hit["node_title"] = enc["title"]
+        matches.append(hit)
+
+    return {
+        "ok": True,
+        "canvas_id": row["id"],
+        "title": row["title"],
+        "query": q,
+        "match_mode": mode,
+        "span": span_mode,
+        "span_size": eff_sz,
+        "total_matches": total_matches,
+        "returned_matches": len(matches),
+        "matches": matches,
+    }

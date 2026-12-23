@@ -594,9 +594,10 @@ def insert_chat_chunks(
     delete_chat_chunks(con, chat_id)
     cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)").fetchall()}
     has_span_cols = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
-    has_ce = False
-    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone():
-        has_ce = con.execute("SELECT 1 FROM chunk_embeddings LIMIT 1").fetchone() is not None
+    has_ce = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
+        is not None
+    )
     use_spans = False
     if has_span_cols and spans is not None and len(spans) == len(chs) and len(chs) > 0:
         row_chk = con.execute(
@@ -721,9 +722,11 @@ def embed_pending(con, progress=None, on_batch=None):
         chunks = [c[0] for c in spanned]
         spans = [(c[1], c[2], c[3], c[4]) for c in spanned] if is_contig else None
         if not chunks:
-            delete_chat_chunks(con, cid)
-            con.execute("UPDATE chats SET emb=? WHERE id=?", (b"", cid))
-            con.commit()
+            from .db import CHATS_WRITE_LOCK
+            with CHATS_WRITE_LOCK:
+                delete_chat_chunks(con, cid)
+                con.execute("UPDATE chats SET emb=? WHERE id=?", (b"", cid))
+                con.commit()
             continue
         pending_items.append((cid, chunks, spans))
         pending_chunks_total += len(chunks)
@@ -760,21 +763,39 @@ def embed_pending(con, progress=None, on_batch=None):
     return embedded_count
 
 
-_vectors_cache = {"rev": None, "ids": [], "mat": None}
+def _vectors_db_key(con) -> str:
+    try:
+        rows = con.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            if len(r) >= 3 and r[1] == "main":
+                p = str(r[2] or "")
+                return p if p else f"mem:{id(con)}"
+    except Exception:
+        pass
+    return f"con:{id(con)}"
+
+
+_vectors_cache = {"db_key": None, "rev": None, "ids": [], "mat": None}
 _vectors_lock = threading.Lock()
 
 
 def invalidate_vectors_cache():
     global _vectors_cache
     with _vectors_lock:
-        _vectors_cache = {"rev": None, "ids": [], "mat": None}
+        _vectors_cache = {"db_key": None, "rev": None, "ids": [], "mat": None}
 
 
 def load_chat_vectors(con, rev=None):
     """Load all valid chat embeddings (388, 386, 1536, 768, or 384 bytes) as float32 (N, 384)."""
     global _vectors_cache
+    db_key = _vectors_db_key(con)
     with _vectors_lock:
-        if rev is not None and _vectors_cache["rev"] == rev and _vectors_cache["mat"] is not None:
+        if (
+            rev is not None
+            and _vectors_cache.get("db_key") == db_key
+            and _vectors_cache["rev"] == rev
+            and _vectors_cache["mat"] is not None
+        ):
             return _vectors_cache["ids"], _vectors_cache["mat"]
 
         rows = con.execute(
@@ -794,7 +815,7 @@ def load_chat_vectors(con, rev=None):
                 ids = raw_ids
 
         if rev is not None:
-            _vectors_cache = {"rev": rev, "ids": ids, "mat": mat}
+            _vectors_cache = {"db_key": db_key, "rev": rev, "ids": ids, "mat": mat}
         return ids, mat
 
 

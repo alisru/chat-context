@@ -11,11 +11,15 @@ you have checked the result, because it still contains the old text.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
+from .db import _rebuild_chunks_fts
 from .ingest import redact_secrets
+from .storage_codec import TEXT_ZLIB_MAGIC, compress_text, decompress_text
 
 _TARGETS = (
     ("messages", "rowid", "text"),
@@ -25,8 +29,13 @@ _TARGETS = (
     ("memory_notes", "id", "title"),
     ("memory_notes", "id", "content"),
     ("scribe_entries", "rowid", "text"),
+    ("drafts", "rowid", "text"),
+    ("sync_state", "rowid", "base_text"),
+    ("pending_memory_writes", "id", "content"),
+    ("pending_memory_writes", "id", "payload_json"),
+    ("notebook_studio_items", "rowid", "transcript"),
 )
-_TEXT_SUFFIXES = {".md", ".txt", ".html", ".json", ".py", ".js", ".css", ".csv"}
+_TEXT_SUFFIXES = {".md", ".txt", ".html", ".json", ".py", ".js", ".css", ".csv", ".yaml", ".yml", ".toml", ".env"}
 
 
 def _has_col(con: sqlite3.Connection, table: str, col: str) -> bool:
@@ -52,7 +61,13 @@ def scrub_db(path: str | Path, dry_run: bool = False, backup: bool = True, vacuu
                 continue
             updates = []
             for rid, val in con.execute(f"SELECT {key}, {col} FROM {table} WHERE {col} IS NOT NULL"):
-                if isinstance(val, str):
+                is_zlib = isinstance(val, (bytes, bytearray, memoryview)) and bytes(val)[:4] == TEXT_ZLIB_MAGIC
+                if is_zlib:
+                    decoded = decompress_text(val)
+                    new_txt = redact_secrets(decoded)
+                    if new_txt != decoded:
+                        updates.append((compress_text(new_txt), rid))
+                elif isinstance(val, str):
                     new = redact_secrets(val)
                     if new != val:
                         updates.append((new, rid))
@@ -63,7 +78,7 @@ def scrub_db(path: str | Path, dry_run: bool = False, backup: bool = True, vacuu
         if not dry_run and changed:
             if any(k.startswith("chunks.") for k in changed):
                 try:
-                    con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+                    _rebuild_chunks_fts(con)
                 except sqlite3.Error as e:
                     print(f"warning: chunks_fts rebuild failed ({e}); run a full reindex")
             con.commit()
@@ -91,7 +106,19 @@ def scrub_files(root: str | Path, dry_run: bool = False) -> int:
         if new != raw:
             n += 1
             if not dry_run:
-                p.write_bytes(new.encode("utf-8"))
+                fd, tmp_name = tempfile.mkstemp(prefix=".scrub_", suffix=".tmp", dir=str(p.parent))
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(new.encode("utf-8"))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_name, p)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
     return n
 
 

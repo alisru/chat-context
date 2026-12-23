@@ -1193,39 +1193,40 @@ class ProcessController:
         return True
 
     def stop_server(self) -> bool:
+        stopped_any = False
         with self._lock:
-            stopped_any = False
-            if self.server_proc is not None and self.server_proc.poll() is None:
-                pid = self.server_proc.pid
-                self._log(f"Stopping managed server (PID {pid})...")
-                try:
-                    self.server_proc.terminate()
-                    self.server_proc.wait(timeout=3.5)
-                except Exception:
-                    terminate_pid(pid)
-                self.server_proc = None
-                stopped_any = True
-
-            # Also stop any external listener still holding the port
-            ext_pids = find_listening_pids(self.port)
-            for pid in ext_pids:
-                self._log(f"Stopping external process on port {self.port} (PID {pid})...")
-                terminate_pid(pid)
-                stopped_any = True
-
-            if stopped_any:
-                deadline = time.time() + 4.0
-                while time.time() < deadline and is_port_open(self.port):
-                    time.sleep(0.2)
-                self._log("Server stopped." if not is_port_open(self.port) else f"Warning: port {self.port} still busy.")
-            else:
-                self._log("Server is already stopped.")
+            proc = self.server_proc
+            self.server_proc = None
+        if proc is not None and proc.poll() is None:
+            pid = proc.pid
+            self._log(f"Stopping managed server (PID {pid})...")
             try:
-                from .self_dev import write_server_state
-                write_server_state("stopped", reason="server stopped", port=self.port, root_dir=self.root_dir)
+                proc.terminate()
+                proc.wait(timeout=3.5)
             except Exception:
-                pass
-            return True
+                terminate_pid(pid)
+            stopped_any = True
+
+        # Also stop any external listener still holding the port
+        ext_pids = find_listening_pids(self.port)
+        for pid in ext_pids:
+            self._log(f"Stopping external process on port {self.port} (PID {pid})...")
+            terminate_pid(pid)
+            stopped_any = True
+
+        if stopped_any:
+            deadline = time.time() + 4.0
+            while time.time() < deadline and is_port_open(self.port):
+                time.sleep(0.2)
+            self._log("Server stopped." if not is_port_open(self.port) else f"Warning: port {self.port} still busy.")
+        else:
+            self._log("Server is already stopped.")
+        try:
+            from .self_dev import write_server_state
+            write_server_state("stopped", reason="server stopped", port=self.port, root_dir=self.root_dir)
+        except Exception:
+            pass
+        return True
 
     def restart_server(self) -> bool:
         self._log("Restarting Chat Context server...")
@@ -1284,7 +1285,7 @@ class ProcessController:
                 self.ngrok_proc = None
                 stopped = True
             elif platform.system().lower() != "windows":
-                res = subprocess.run(["pkill", "-f", f"ngrok http {self.port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                res = subprocess.run(["pkill", "-f", rf"ngrok http {self.port}(\s|$)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 if res.returncode == 0:
                     stopped = True
             self._log("ngrok tunnel stopped." if stopped else "ngrok was not running.")

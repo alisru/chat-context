@@ -625,13 +625,17 @@ class FourArmFusionEngine:
         total_seen = 0
 
         def _push_cand(sim_val: float, cid_i: int, abtt_flag: bool) -> None:
-            if not math.isfinite(sim_val) or sim_val < min_sim:
+            eff_min = min_sim if abtt_flag else max(min_sim, 0.30)
+            if not math.isfinite(sim_val) or sim_val < eff_min:
                 return
             item = (sim_val, cid_i, abtt_flag)
             if len(top_heap) < cand_k:
                 heapq.heappush(top_heap, item)
             elif sim_val > top_heap[0][0]:
                 heapq.heapreplace(top_heap, item)
+
+        target_f16 = q_dim * 2
+        target_i8 = q_dim
 
         while True:
             rows = cur.fetchmany(batch_size)
@@ -643,6 +647,10 @@ class FourArmFusionEngine:
             if np is not None and q_arr is not None:
                 f32_ids: list[int] = []
                 f32_blobs: list[bytes] = []
+                f16_ids: list[int] = []
+                f16_blobs: list[bytes] = []
+                i8_ids: list[int] = []
+                i8_blobs: list[bytes] = []
                 i8s388_ids: list[int] = []
                 i8s388_blobs: list[bytes] = []
                 i8s386_ids: list[int] = []
@@ -663,6 +671,12 @@ class FourArmFusionEngine:
                     elif n_raw == target_i8s386:
                         i8s386_ids.append(cid_i)
                         i8s386_blobs.append(raw)
+                    elif n_raw == target_f16:
+                        f16_ids.append(cid_i)
+                        f16_blobs.append(raw)
+                    elif n_raw == target_i8:
+                        i8_ids.append(cid_i)
+                        i8_blobs.append(raw)
                     else:
                         other_rows.append((cid_i, emb))
 
@@ -671,6 +685,12 @@ class FourArmFusionEngine:
                 if f32_blobs:
                     vec_parts.append(np.frombuffer(b"".join(f32_blobs), dtype="<f4").reshape(-1, q_dim).astype(np.float32, copy=False))
                     vec_ids.extend(f32_ids)
+                if f16_blobs:
+                    vec_parts.append(np.frombuffer(b"".join(f16_blobs), dtype="<f2").reshape(-1, q_dim).astype(np.float32))
+                    vec_ids.extend(f16_ids)
+                if i8_blobs:
+                    vec_parts.append(np.frombuffer(b"".join(i8_blobs), dtype=np.int8).reshape(-1, q_dim).astype(np.float32) / np.float32(127.0))
+                    vec_ids.extend(i8_ids)
                 if i8s388_blobs:
                     buf388 = np.frombuffer(b"".join(i8s388_blobs), dtype=np.uint8).reshape(-1, target_i8s388)
                     sc388 = np.ascontiguousarray(buf388[:, :4]).view("<f4").reshape(-1, 1)
@@ -930,6 +950,7 @@ class FourArmFusionEngine:
             if not seed_node_ids:
                 return []
             s_list = list(seed_node_ids)[:900]
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             edge_rows = []
             for off in range(0, len(s_list), 250):
                 sl = s_list[off : off + 250]
@@ -945,10 +966,11 @@ class FourArmFusionEngine:
                     f"LEFT JOIN memory_notes mn ON n.node_type IN ('note', 'memory_note', 'memory') AND CAST(mn.id AS TEXT) = n.ref_id "
                     f"LEFT JOIN chats pch ON pch.id = e.provenance_chat_id "
                     f"WHERE (e.src_id IN ({ph}) OR e.dst_id IN ({ph})) "
-                    f"AND (e.valid_to IS NULL OR e.valid_to = '') "
-                    f"AND (e.expired_at IS NULL OR e.expired_at = '') "
+                    f"AND (e.valid_from IS NULL OR e.valid_from = '' OR e.valid_from <= ?) "
+                    f"AND (e.valid_to IS NULL OR e.valid_to = '' OR e.valid_to > ?) "
+                    f"AND (e.expired_at IS NULL OR e.expired_at = '' OR e.expired_at > ?) "
                 )
-                edge_params: list[Any] = sl + sl + sl
+                edge_params: list[Any] = sl + sl + sl + [now_iso, now_iso, now_iso]
                 if workspace is not None:
                     edge_sql += (
                         "AND ("

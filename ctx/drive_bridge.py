@@ -331,13 +331,16 @@ def setup_bridge_folders(
     resolved_root_id = clean_root_id
     if not resolved_root_id:
         try:
+            parts = [p for p in clean_folder.replace("\\", "/").split("/") if p]
+            parent_spec = f"{clean_remote}:{'/'.join(parts[:-1])}" if len(parts) > 1 else f"{clean_remote}:"
+            leaf_name = parts[-1] if parts else clean_folder
             ls_res = run(
-                [_rclone_bin(), "lsjson", "--dirs-only", *_RCLONE_COMMON_FLAGS, "--", f"{clean_remote}:"],
+                [_rclone_bin(), "lsjson", "--dirs-only", *_RCLONE_COMMON_FLAGS, "--", parent_spec],
                 timeout=30,
             )
             if ls_res.returncode == 0:
                 for entry in json.loads(ls_res.stdout or "[]"):
-                    if isinstance(entry, dict) and entry.get("Name") == clean_folder and entry.get("ID"):
+                    if isinstance(entry, dict) and entry.get("Name") == leaf_name and entry.get("ID"):
                         resolved_root_id = str(entry["ID"])
                         break
         except Exception:
@@ -599,7 +602,11 @@ def pull_from_drive(
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_file = dest_dir / safe_name
         shutil.copy2(local_tmp, dest_file)
-        sha256 = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+        h = hashlib.sha256()
+        with dest_file.open("rb") as _fh:
+            for _chunk in iter(lambda: _fh.read(1024 * 1024), b""):
+                h.update(_chunk)
+        sha256 = h.hexdigest()
         return {
             "ok": True,
             "remote": rem_name,

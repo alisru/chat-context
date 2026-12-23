@@ -259,15 +259,31 @@ def _is_allowed_local_host(host_hdr: str, client_host: str = "") -> bool:
     return hostname in _LOCAL_HOSTNAMES
 
 
+_ALLOWED_EXT_IDS_CACHE: tuple[float, float, list[str]] = (0.0, 0.0, [])
+_ALLOWED_EXT_IDS_LOCK = threading.Lock()
+
+
 def _get_allowed_extension_ids() -> list[str]:
+    global _ALLOWED_EXT_IDS_CACHE
+    now = time.monotonic()
+    cfg_mtime = 0.0
     try:
-        from .config import load_config
+        from .config import CONFIG_PATH, load_config
+        try:
+            cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else 0.0
+        except OSError:
+            cfg_mtime = 0.0
+        with _ALLOWED_EXT_IDS_LOCK:
+            cached_ts, cached_mtime, cached_ids = _ALLOWED_EXT_IDS_CACHE
+            if cached_mtime == cfg_mtime and (now - cached_ts) < 5.0:
+                return list(cached_ids)
         raw = load_config().get("allowed_extension_ids")
-        if isinstance(raw, list):
-            return [str(x).strip().lower() for x in raw if str(x).strip()]
+        ids = [str(x).strip().lower() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        with _ALLOWED_EXT_IDS_LOCK:
+            _ALLOWED_EXT_IDS_CACHE = (now, cfg_mtime, ids)
+        return list(ids)
     except Exception:
-        pass
-    return []
+        return []
 
 
 def _client_rate_key(request: Request) -> str:
@@ -1199,13 +1215,16 @@ def _normalize_public_url(raw: str) -> str:
 
 
 _NGROK_API_CACHE: tuple[float, str] = (0.0, "")
+_NGROK_API_LOCK = threading.Lock()
+_VALID_FWD_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$|^\[[0-9A-Fa-f:]+\](?::\d{1,5})?$")
 
 
 def _probe_ngrok_live_url() -> str:
     global _NGROK_API_CACHE
     now = time.monotonic()
-    if (now - _NGROK_API_CACHE[0]) < 10.0:
-        return _NGROK_API_CACHE[1]
+    with _NGROK_API_LOCK:
+        if (now - _NGROK_API_CACHE[0]) < 10.0:
+            return _NGROK_API_CACHE[1]
     found = ""
     try:
         import urllib.request
@@ -1226,7 +1245,8 @@ def _probe_ngrok_live_url() -> str:
                             break
     except Exception:
         pass
-    _NGROK_API_CACHE = (now, found)
+    with _NGROK_API_LOCK:
+        _NGROK_API_CACHE = (now, found)
     return found
 
 
@@ -1237,8 +1257,13 @@ def _resolve_public_base_url(request: Optional[Request] = None) -> tuple[str, bo
     if request is not None:
         # 1. Request already came through a reverse proxy / tunnel
         xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        if xf_host and not xf_host.startswith(("127.0.0.1", "localhost", "[::1]")):
-            xf_proto = (request.headers.get("x-forwarded-proto") or "https").split(",")[0].strip()
+        if (
+            xf_host
+            and _VALID_FWD_HOST_RE.fullmatch(xf_host)
+            and not xf_host.lower().startswith(("127.0.0.1", "localhost", "[::1]"))
+        ):
+            raw_proto = (request.headers.get("x-forwarded-proto") or "https").split(",")[0].strip().lower()
+            xf_proto = raw_proto if raw_proto in ("http", "https") else "https"
             return f"{xf_proto}://{xf_host}".rstrip("/"), True, "forwarded_header"
 
         req_host = (request.url.hostname or "").lower()
@@ -1277,7 +1302,9 @@ def _resolve_public_base_url(request: Optional[Request] = None) -> tuple[str, bo
         pass
 
     # 5. Fallback to local request base URL
-    return str(request.base_url).rstrip("/"), False, "localhost"
+    if request is not None:
+        return str(request.base_url).rstrip("/"), False, "localhost"
+    return "http://127.0.0.1:8767", False, "localhost"
 
 
 @app.get("/api/share-keys")
@@ -1974,33 +2001,42 @@ def chat(cid: str, con=Depends(get_con)):
             (cid,),
         )
     ]
-    notebook_sources = [
-        dict(r)
-        for r in con.execute(
-            """SELECT s.*, cv.title AS matched_canvas_title, c2.title AS matched_chat_title
-               FROM notebook_sources s
-               LEFT JOIN canvases cv ON cv.id = s.matched_canvas_id
-               LEFT JOIN chats c2 ON c2.id = s.matched_chat_id
-               WHERE s.notebook_id=? ORDER BY s.is_checked DESC, s.match_score DESC, s.title ASC""",
-            (cid,),
-        )
-    ]
+    _existing_tbls = {
+        r[0]
+        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    notebook_sources = (
+        [
+            dict(r)
+            for r in con.execute(
+                """SELECT s.*, cv.title AS matched_canvas_title, c2.title AS matched_chat_title
+                   FROM notebook_sources s
+                   LEFT JOIN canvases cv ON cv.id = s.matched_canvas_id
+                   LEFT JOIN chats c2 ON c2.id = s.matched_chat_id
+                   WHERE s.notebook_id=? ORDER BY s.is_checked DESC, s.match_score DESC, s.title ASC""",
+                (cid,),
+            )
+        ]
+        if "notebook_sources" in _existing_tbls
+        else []
+    )
     notebook_studio_items = []
-    for r in con.execute(
-        "SELECT * FROM notebook_studio_items WHERE notebook_id=? ORDER BY updated DESC, title ASC",
-        (cid,),
-    ):
-        d = dict(r)
-        try:
-            d["correlated_sources"] = json.loads(d.pop("correlated_sources_json", "[]") or "[]")
-        except (json.JSONDecodeError, TypeError):
-            d["correlated_sources"] = []
-        notebook_studio_items.append(d)
+    if "notebook_studio_items" in _existing_tbls:
+        for r in con.execute(
+            "SELECT * FROM notebook_studio_items WHERE notebook_id=? ORDER BY updated DESC, title ASC",
+            (cid,),
+        ):
+            d = dict(r)
+            try:
+                d["correlated_sources"] = json.loads(d.pop("correlated_sources_json", "[]") or "[]")
+            except (json.JSONDecodeError, TypeError):
+                d["correlated_sources"] = []
+            notebook_studio_items.append(d)
 
     # Reverse correlation: which NotebookLM notebooks/sources/studio items reference this chat or its canvases
     canvas_ids = [cv["id"] for cv in canvases]
     used_in_notebooks = []
-    if c["source"] != "notebooklm":
+    if c["source"] != "notebooklm" and "notebook_sources" in _existing_tbls:
         nb_clauses = ["s.matched_chat_id = ?"]
         nb_params = [cid]
         for batch in _chunked(canvas_ids, 900):
@@ -2018,29 +2054,30 @@ def chat(cid: str, con=Depends(get_con)):
         ).fetchall()
         nb_ids = list(dict.fromkeys(nr["notebook_id"] for nr in nb_rows if nr["notebook_id"]))
         studio_by_nb: dict[str, list[tuple[dict, set[str]]]] = {}
-        for batch in _chunked(nb_ids, 900):
-            ph = ",".join("?" for _ in batch)
-            for st in con.execute(
-                f"SELECT id, notebook_id, title, media_type, duration, correlated_sources_json FROM notebook_studio_items WHERE notebook_id IN ({ph})",
-                tuple(batch),
-            ):
-                corr_ids: set[str] = set()
-                raw_corr = st["correlated_sources_json"]
-                if raw_corr:
-                    try:
-                        parsed_corr = json.loads(raw_corr)
-                        if isinstance(parsed_corr, list):
-                            for item in parsed_corr:
-                                if isinstance(item, dict):
-                                    sid = item.get("id") or item.get("source_id")
-                                    if sid is not None:
-                                        corr_ids.add(str(sid))
-                                elif item is not None:
-                                    corr_ids.add(str(item))
-                    except (json.JSONDecodeError, TypeError) as exc:
-                        logger.warning("Corrupt correlated_sources_json in studio item %s: %s", st["id"], exc)
-                st_info = {"id": st["id"], "title": st["title"], "media_type": st["media_type"], "duration": st["duration"]}
-                studio_by_nb.setdefault(st["notebook_id"], []).append((st_info, corr_ids))
+        if "notebook_studio_items" in _existing_tbls:
+            for batch in _chunked(nb_ids, 900):
+                ph = ",".join("?" for _ in batch)
+                for st in con.execute(
+                    f"SELECT id, notebook_id, title, media_type, duration, correlated_sources_json FROM notebook_studio_items WHERE notebook_id IN ({ph})",
+                    tuple(batch),
+                ):
+                    corr_ids: set[str] = set()
+                    raw_corr = st["correlated_sources_json"]
+                    if raw_corr:
+                        try:
+                            parsed_corr = json.loads(raw_corr)
+                            if isinstance(parsed_corr, list):
+                                for item in parsed_corr:
+                                    if isinstance(item, dict):
+                                        sid = item.get("id") or item.get("source_id")
+                                        if sid is not None:
+                                            corr_ids.add(str(sid))
+                                    elif item is not None:
+                                        corr_ids.add(str(item))
+                        except (json.JSONDecodeError, TypeError) as exc:
+                            logger.warning("Corrupt correlated_sources_json in studio item %s: %s", st["id"], exc)
+                    st_info = {"id": st["id"], "title": st["title"], "media_type": st["media_type"], "duration": st["duration"]}
+                    studio_by_nb.setdefault(st["notebook_id"], []).append((st_info, corr_ids))
         for nr in nb_rows:
             nd = dict(nr)
             src_id_str = str(nr["source_id"])
@@ -2477,13 +2514,18 @@ def delete_chat(chat_id: str, con=Depends(get_con)):
             logger.warning("Failed to prune chunks_fts during delete for %s: %s", chat_id, exc)
 
     # 5. Any table with a chat_id column (messages, chunks, drafts, scribe_entries,
-    #    topic membership, geo edges, etc.)
+    #    topic membership, geo edges, etc.) — skip FTS5 virtual/shadow tables & quote identifiers
+    _skip_tables = {"chats", "chunks_fts", "sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"}
     for table in sorted(existing_tables):
-        if table in ("chats", "chunks_fts", "sqlite_sequence"):
+        if table in _skip_tables or "_fts" in table.lower() or table.startswith("sqlite_"):
             continue
-        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
-        if "chat_id" in cols:
-            con.execute(f"DELETE FROM {table} WHERE chat_id=?", (chat_id,))
+        q_table = '"' + table.replace('"', '""') + '"'
+        try:
+            cols = {r[1] for r in con.execute(f"PRAGMA table_info({q_table})").fetchall()}
+            if "chat_id" in cols:
+                con.execute(f"DELETE FROM {q_table} WHERE chat_id=?", (chat_id,))
+        except sqlite3.OperationalError as exc:
+            logger.warning("Skipping table %s during delete_chat(%s): %s", table, chat_id, exc)
 
     # 6. The chat row itself
     con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
@@ -4590,24 +4632,25 @@ def _attach_chat_annotations(con, items: list[dict]) -> list[dict]:
             return f"https://notebooklm.google.com/notebook/{raw_id}" if raw_id else ""
         return ""
 
-    rows = con.execute(
-        f"SELECT id, COALESCE(source, '') AS source, COALESCE(url, '') AS url, "
-        f"COALESCE(summary, '') AS summary, COALESCE(tags_json, '{{}}') AS tags_json, "
-        f"COALESCE(project_name, '') AS project_name, COALESCE(summarized_at, '') AS summarized_at "
-        f"FROM chats WHERE id IN ({placeholders})",
-        cids,
-    ).fetchall()
-    by_id = {
-        str(r["id"]): {
-            "url": _derive_web_url(r["source"], r["id"], r["url"]),
-            "summary": str(r["summary"] or "").strip(),
-            "has_summary": bool(str(r["summary"] or "").strip()),
-            "tags": flatten_tags_list(r["tags_json"]),
-            "project_name": str(r["project_name"] or "").strip(),
-            "summarized_at": str(r["summarized_at"] or "").strip(),
-        }
-        for r in rows
-    }
+    by_id: dict[str, dict] = {}
+    for batch in _chunked(cids, 900):
+        placeholders = ",".join("?" for _ in batch)
+        rows = con.execute(
+            f"SELECT id, COALESCE(source, '') AS source, COALESCE(url, '') AS url, "
+            f"COALESCE(summary, '') AS summary, COALESCE(tags_json, '{{}}') AS tags_json, "
+            f"COALESCE(project_name, '') AS project_name, COALESCE(summarized_at, '') AS summarized_at "
+            f"FROM chats WHERE id IN ({placeholders})",
+            batch,
+        ).fetchall()
+        for r in rows:
+            by_id[str(r["id"])] = {
+                "url": _derive_web_url(r["source"], r["id"], r["url"]),
+                "summary": str(r["summary"] or "").strip(),
+                "has_summary": bool(str(r["summary"] or "").strip()),
+                "tags": flatten_tags_list(r["tags_json"]),
+                "project_name": str(r["project_name"] or "").strip(),
+                "summarized_at": str(r["summarized_at"] or "").strip(),
+            }
     for it in items:
         cid = str(it.get("chat_id") or it.get("id") or "")
         ann = by_id.get(cid)
@@ -5220,72 +5263,76 @@ def _get_chunk_index(con, return_abtt: bool = False, return_scales: bool = False
             _chunk_index = (current_rev, empty_ids, None, None, None)
             return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
 
-        # Pass 1: compute global mean incrementally in 16k batches without retaining float32 matrices
-        sum_vec = np.zeros(384, dtype=np.float64)
-        total_valid = 0
-        last_id = -1
-        while True:
-            rows = con.execute(batch_sql, (last_id,)).fetchall()
-            if not rows:
-                break
-            last_id = int(rows[-1][0])
-            blobs = [r[1] for r in rows]
-            f32_b, vmask = _decode_fn(blobs)
-            if vmask is not None and not bool(np.all(vmask)):
-                f32_b = f32_b[vmask]
-            if len(f32_b) > 0:
-                sum_vec += f32_b.sum(axis=0, dtype=np.float64)
-                total_valid += len(f32_b)
-            del rows, blobs, f32_b, vmask
+        try:
+            # Pass 1: compute global mean incrementally in 16k batches without retaining float32 matrices
+            sum_vec = np.zeros(384, dtype=np.float64)
+            total_valid = 0
+            last_id = -1
+            while True:
+                rows = con.execute(batch_sql, (last_id,)).fetchall()
+                if not rows:
+                    break
+                last_id = int(rows[-1][0])
+                blobs = [r[1] for r in rows]
+                f32_b, vmask = _decode_fn(blobs)
+                if vmask is not None and not bool(np.all(vmask)):
+                    f32_b = f32_b[vmask]
+                if len(f32_b) > 0:
+                    sum_vec += f32_b.sum(axis=0, dtype=np.float64)
+                    total_valid += len(f32_b)
+                del rows, blobs, f32_b, vmask
 
-        if total_valid == 0:
+            if total_valid == 0:
+                empty_ids = np.zeros(0, dtype=np.int64)
+                _chunk_index = (current_rev, empty_ids, None, None, None)
+                return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
+
+            abtt_mean = (sum_vec / float(total_valid)).astype(np.float32) if total_valid >= 4 else np.zeros(384, dtype=np.float32)
+
+            # Pass 2: quantize directly into pre-allocated int8 arrays in 16k batches
+            ids = np.empty(total_valid, dtype=np.int64)
+            mat = np.empty((total_valid, 384), dtype=np.int8)
+            scales_f32 = np.empty(total_valid, dtype=np.float32)
+            write_pos = 0
+            last_id = -1
+            while write_pos < total_valid:
+                rows = con.execute(batch_sql, (last_id,)).fetchall()
+                if not rows:
+                    break
+                last_id = int(rows[-1][0])
+                blobs = [r[1] for r in rows]
+                f32_b, vmask = _decode_fn(blobs)
+                if vmask is None:
+                    vidx = np.arange(len(rows), dtype=np.int64)
+                else:
+                    vidx = np.flatnonzero(vmask)
+                if len(vidx) > 0:
+                    rem = total_valid - write_pos
+                    if len(vidx) > rem:
+                        vidx = vidx[:rem]
+                    k = len(vidx)
+                    batch_f32 = f32_b[vidx].copy()
+                    batch_f32 -= abtt_mean
+                    norms = np.linalg.norm(batch_f32, axis=1, keepdims=True) + np.float32(1e-12)
+                    batch_f32 /= norms
+                    max_abs = np.max(np.abs(batch_f32), axis=1).astype(np.float32)
+                    b_scales = np.where(max_abs > 1e-12, max_abs / np.float32(127.0), np.float32(1.0 / 127.0)).astype(np.float32)
+                    batch_f32 /= b_scales[:, None]
+                    mat[write_pos : write_pos + k] = np.clip(np.rint(batch_f32), -127.0, 127.0).astype(np.int8)
+                    scales_f32[write_pos : write_pos + k] = b_scales
+                    ids[write_pos : write_pos + k] = [int(rows[int(i)][0]) for i in vidx.tolist()]
+                    write_pos += k
+                    del batch_f32, norms, max_abs, b_scales
+                del rows, blobs, f32_b, vmask, vidx
+
+            if write_pos < total_valid:
+                ids = ids[:write_pos]
+                mat = mat[:write_pos]
+                scales_f32 = scales_f32[:write_pos]
+        except Exception as exc:
+            logger.warning("Chunk index scan failed: %s", exc)
             empty_ids = np.zeros(0, dtype=np.int64)
-            _chunk_index = (current_rev, empty_ids, None, None, None)
             return _format_chunk_index_return(empty_ids, None, None, None, return_abtt, return_scales)
-
-        abtt_mean = (sum_vec / float(total_valid)).astype(np.float32) if total_valid >= 4 else np.zeros(384, dtype=np.float32)
-
-        # Pass 2: quantize directly into pre-allocated int8 arrays in 16k batches
-        ids = np.empty(total_valid, dtype=np.int64)
-        mat = np.empty((total_valid, 384), dtype=np.int8)
-        scales_f32 = np.empty(total_valid, dtype=np.float32)
-        write_pos = 0
-        last_id = -1
-        while write_pos < total_valid:
-            rows = con.execute(batch_sql, (last_id,)).fetchall()
-            if not rows:
-                break
-            last_id = int(rows[-1][0])
-            blobs = [r[1] for r in rows]
-            f32_b, vmask = _decode_fn(blobs)
-            if vmask is None:
-                vidx = np.arange(len(rows), dtype=np.int64)
-            else:
-                vidx = np.flatnonzero(vmask)
-            if len(vidx) > 0:
-                rem = total_valid - write_pos
-                if len(vidx) > rem:
-                    vidx = vidx[:rem]
-                k = len(vidx)
-                batch_f32 = f32_b[vidx].copy()
-                batch_f32 -= abtt_mean
-                norms = np.linalg.norm(batch_f32, axis=1, keepdims=True) + np.float32(1e-12)
-                batch_f32 /= norms
-                max_abs = np.max(np.abs(batch_f32), axis=1).astype(np.float32)
-                b_scales = np.where(max_abs > 1e-12, max_abs / np.float32(127.0), np.float32(1.0 / 127.0)).astype(np.float32)
-                batch_f32 /= b_scales[:, None]
-                mat[write_pos : write_pos + k] = np.clip(np.rint(batch_f32), -127.0, 127.0).astype(np.int8)
-                scales_f32[write_pos : write_pos + k] = b_scales
-                ids[write_pos : write_pos + k] = [int(rows[int(i)][0]) for i in vidx.tolist()]
-                write_pos += k
-                del batch_f32, norms, max_abs, b_scales
-            del rows, blobs, f32_b, vmask, vidx
-
-        if write_pos < total_valid:
-            ids = ids[:write_pos]
-            mat = mat[:write_pos]
-            scales_f32 = scales_f32[:write_pos]
-        gc.collect()
 
         _chunk_index = (current_rev, ids, mat, abtt_mean, scales_f32)
         return _format_chunk_index_return(ids, mat, abtt_mean, scales_f32, return_abtt, return_scales)
@@ -6107,10 +6154,25 @@ def _get_production_search_engine():
 
 from concurrent.futures import ThreadPoolExecutor as _EmbedPoolExecutor, TimeoutError as _EmbedTimeoutError
 _QUERY_EMBED_POOL = _EmbedPoolExecutor(max_workers=1)
+_QUERY_EMBED_INFLIGHT = threading.Event()
 
 
 def _embed_query_bounded(text: str, timeout_s: float = 3.5):
-    fut = _QUERY_EMBED_POOL.submit(embed_query, text)
+    if _QUERY_EMBED_INFLIGHT.is_set():
+        raise TimeoutError("Embedding model warming/busy; degraded to lexical_only")
+    _QUERY_EMBED_INFLIGHT.set()
+
+    def _run():
+        try:
+            return embed_query(text)
+        finally:
+            _QUERY_EMBED_INFLIGHT.clear()
+
+    try:
+        fut = _QUERY_EMBED_POOL.submit(_run)
+    except Exception:
+        _QUERY_EMBED_INFLIGHT.clear()
+        raise
     try:
         return fut.result(timeout=timeout_s)
     except _EmbedTimeoutError:
@@ -6164,11 +6226,12 @@ def search(
     if engine is not None:
         try:
             pdx_idx = _get_pdx_index(con)
-            if (
+            use_pdx = bool(
                 pdx_idx is not None
                 and getattr(pdx_idx, "is_fitted", False)
                 and getattr(pdx_idx, "active_count", 0) > 0
-            ):
+            )
+            if use_pdx:
                 emb_ids, emb_mat, abtt_mean, emb_scales = (np.zeros(0, dtype=np.int64), None, None, None)
             else:
                 emb_ids, emb_mat, abtt_mean, emb_scales = _get_chunk_index(con, return_abtt=True, return_scales=True)
@@ -6182,10 +6245,12 @@ def search(
                     embed_failed["error"] = str(exc)
                     return None
 
+            sp = get_scribe_db_path()
+            query_scribe = bool(sp.exists() and sp != DB_PATH and (not source or source.lower() == "scribe"))
             search_kwargs = dict(
                 mode=mode,
-                limit=k,
-                offset=offset,
+                limit=(k + offset) if query_scribe else k,
+                offset=0 if query_scribe else offset,
                 group_by=group_by,
                 source=source,
                 workspace=workspace,
@@ -6212,8 +6277,7 @@ def search(
             res = engine.search(con, q_str, **search_kwargs)
             items = list(res.get("results") or [])
             scribe_total_extra = 0
-            sp = get_scribe_db_path()
-            if sp.exists() and sp != DB_PATH and (not source or source.lower() == "scribe"):
+            if query_scribe:
                 s_con = None
                 try:
                     s_con = connect_scribe(init=False)
@@ -6263,9 +6327,9 @@ def search(
                                 items.sort(key=lambda x: (x.get("updated") or "", x.get("score", 0.0)), reverse=True)
                             else:
                                 items.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
-                            items = items[:k]
+                    items = items[offset : offset + k]
                 except Exception:
-                    pass
+                    items = items[offset : offset + k]
                 finally:
                     if s_con is not None:
                         s_con.close()
@@ -6282,16 +6346,17 @@ def search(
                         it["rerank_score"] = round(float(rs), 4)
                     items.sort(key=lambda x: x.get("rerank_score", x.get("score", 0.0)), reverse=True)
             domain_tokens = _fts5_safe_tokens(q_str)
+            main_items = [it for it in items if it.get("db") != "scribe"]
             missing_cids = [
                 int(it["chunk_id"])
-                for it in items
+                for it in main_items
                 if it.get("chunk_id") is not None
                 and (not str(it.get("snippet") or "").strip() or (include_text and not str(it.get("text") or "").strip()))
             ]
             if missing_cids:
                 try:
                     recon_map = reconstruct_chunks(con, missing_cids)
-                    for it in items:
+                    for it in main_items:
                         cid_val = it.get("chunk_id")
                         if cid_val is None:
                             continue
@@ -6314,15 +6379,16 @@ def search(
                 con, domain_tokens, phrase=phrase, workspace=workspace, limit=20
             )
             degraded = res.get("degraded")
-            if degraded is None and (embed_failed["flag"] or (mode != "exact" and (emb_mat is None or len(emb_ids) == 0))):
+            if degraded is None and (embed_failed["flag"] or (mode != "exact" and not use_pdx and (emb_mat is None or len(emb_ids) == 0))):
                 degraded = "lexical_only"
             diagnostics = dict(res.get("diagnostics") or {})
             if embed_failed["error"]:
                 diagnostics["embed_error"] = embed_failed["error"]
-            _attach_chat_artifacts_summary(con, items)
+            _attach_chat_artifacts_summary(con, main_items)
+            _attach_chat_annotations(con, main_items)
             total_count = int(res.get("total_count", len(items))) + int(locals().get("scribe_total_extra", 0))
             return {
-                "results": _attach_chat_annotations(con, items),
+                "results": items,
                 "total": total_count,
                 "total_count": total_count,
                 "offset": offset,
@@ -6330,8 +6396,8 @@ def search(
                 "diagnostics": diagnostics,
                 "canvases": canvas_list,
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("ProductionSearchEngine failed, falling back to _search: %s", exc)
 
     return _search(
         con,
@@ -6761,13 +6827,15 @@ def _run_once():
         STATUS.update(state="ingesting", done=0, total=0, error=None)
         con = connect()
         try:
-            new_ag, skip_ag, fail_ag = ingest_antigravity(con)
-            new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
-            new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
-            INBOX.mkdir(parents=True, exist_ok=True)
-            new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
-            if con.in_transaction:
-                con.commit()
+            from .db import CHATS_WRITE_LOCK
+            with CHATS_WRITE_LOCK:
+                new_ag, skip_ag, fail_ag = ingest_antigravity(con)
+                new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
+                new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
+                INBOX.mkdir(parents=True, exist_ok=True)
+                new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
+                if con.in_transaction:
+                    con.commit()
 
             new = new_ag + new_ai + new_gchat + new_inbox
             skip = skip_ag + skip_ai + skip_gchat + skip_inbox
@@ -6807,7 +6875,6 @@ def _run_once():
             # recluster() leaves singleton chats with topic_id=NULL (~39 in this corpus), so never
             # trigger full 5k x 5k recluster() on small unassigned counts — assign them to nearest
             # existing centroids instead. Full recluster() runs only on fresh DB, manual force, or >= 150 unassigned.
-            from .db import CHATS_WRITE_LOCK
             if not has_topics or _force_now.is_set() or unassigned_count >= 150:
                 STATUS["state"] = "grouping"
                 with CHATS_WRITE_LOCK:
@@ -7789,10 +7856,16 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
             _bump_rev()
         return {"ok": True, "total_imported": total_imported, "results": results}
 
+    writable_keys = {_norm_folder_key(w) for w in (cfg.get("writable_folders") or []) if str(w).strip()}
     out_folders = []
     for f in folders:
         p = Path(f).expanduser()
-        out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir()})
+        fk = {_norm_folder_key(f)}
+        try:
+            fk.add(_norm_folder_key(str(p.resolve())))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        out_folders.append({"path": f, "resolved": str(p), "exists": p.is_dir(), "writable": bool(fk & writable_keys)})
     return {"ok": True, "source_folders": out_folders}
 
 
@@ -7992,11 +8065,17 @@ async def api_import_upload(
             raise HTTPException(400, "At least one file is required")
 
         def _extract_and_import() -> dict:
+            import shutil
             extract_root = root / "files"
             extract_root.mkdir(parents=True, exist_ok=True)
             saved = 0
+            _win_reserved = {
+                "CON", "PRN", "AUX", "NUL",
+                *(f"COM{i}" for i in range(1, 10)),
+                *(f"LPT{i}" for i in range(1, 10)),
+            }
 
-            def _save_part(raw_fname: str, data: bytes) -> bool:
+            def _resolve_dest(raw_fname: str) -> Optional[Path]:
                 raw_name = raw_fname.replace("\\", "/")
                 safe_parts = [
                     part
@@ -8004,9 +8083,18 @@ async def api_import_upload(
                     if part and part not in (".", "..") and ":" not in part and "\x00" not in part
                 ]
                 if not safe_parts:
-                    return False
+                    return None
+                for part in safe_parts:
+                    if part.split(".", 1)[0].strip().upper() in _win_reserved:
+                        return None
                 dest = extract_root.joinpath(*safe_parts).resolve()
                 if not dest.is_relative_to(extract_root):
+                    return None
+                return dest
+
+            def _save_part(raw_fname: str, data: bytes) -> bool:
+                dest = _resolve_dest(raw_fname)
+                if dest is None:
                     return False
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
@@ -8027,7 +8115,10 @@ async def api_import_upload(
                         if _save_part(str(fname), payload):
                             saved += 1
             else:
-                if _save_part(str(fallback_fname), spool_path.read_bytes()):
+                dest = _resolve_dest(str(fallback_fname))
+                if dest is not None:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(spool_path), str(dest))
                     saved += 1
 
             try:
@@ -8442,8 +8533,8 @@ def api_continue_chat_post(payload: dict = Body(default={})):
     return api_continue_chat(
         chat_name=chat_name,
         include_related_sessions=bool(payload.get("include_related_sessions", True)),
-        related_limit=int(payload.get("related_limit", 4) or 4),
-        token_budget=int(payload.get("token_budget", 3500) or 3500),
+        related_limit=_parse_int(payload.get("related_limit"), 4, min_val=0, max_val=20, name="related_limit"),
+        token_budget=_parse_int(payload.get("token_budget"), 3500, min_val=256, max_val=32000, name="token_budget"),
         workspace=payload.get("workspace"),
         engine=str(payload.get("engine") or "paragon"),
     )
@@ -8862,7 +8953,10 @@ def api_download_pack_file(filename: str):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
     packs_dir = _TMP_PACKS_DIR.resolve()
-    target = (packs_dir / filename).resolve()
+    raw_target = packs_dir / filename
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=404, detail="Pack file not found")
+    target = raw_target.resolve()
     if target.parent != packs_dir or not target.is_relative_to(packs_dir):
         raise HTTPException(status_code=400, detail="Path traversal is not allowed")
     if target.is_symlink() or not target.is_file():
@@ -9128,7 +9222,7 @@ def api_chats_browse(
         where = []
         params: list = []
         if workspace:
-            where.append("c.workspace = ?")
+            where.append("COALESCE(c.workspace, 'default') = ?")
             params.append(workspace)
         if source and source.lower() != "all":
             where.append("LOWER(COALESCE(c.source, '')) = ?")
@@ -9136,8 +9230,8 @@ def api_chats_browse(
         elif not include_canvas_containers:
             where.append("LOWER(COALESCE(c.source, '')) != 'local-canvas'")
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            where.append("(c.title LIKE ? OR c.id LIKE ? OR COALESCE(t.name, '') LIKE ?)")
+            like = f"%{_escape_like(q.strip())}%"
+            where.append("(c.title LIKE ? ESCAPE '\\' OR c.id LIKE ? ESCAPE '\\' OR COALESCE(t.name, '') LIKE ? ESCAPE '\\')")
             params.extend([like, like, like])
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
         total = con.execute(

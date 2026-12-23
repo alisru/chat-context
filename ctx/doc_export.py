@@ -388,6 +388,8 @@ def _export_pdf_browser(html_str: str, out_file: Path, browser_bin: str) -> dict
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=35,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
@@ -663,11 +665,14 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
         return rid
 
     def inline_runs_xml(text: str, base_rpr: str = "") -> str:
+        _ctrl_re = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+        def _clean_esc(s: str) -> str:
+            return _xml_esc(_ctrl_re.sub("", s))
         parts: list[str] = []
         pos = 0
         for m in _INLINE_TOKEN_RE.finditer(text):
             if m.start() > pos:
-                chunk = _xml_esc(text[pos : m.start()])
+                chunk = _clean_esc(text[pos : m.start()])
                 parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{chunk}</w:t></w:r>')
             tok = m.group(0)
             if tok.startswith("["):
@@ -678,10 +683,10 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
                     parts.append(
                         f'<w:hyperlink r:id="{rid}" w:history="1">'
                         f'<w:r><w:rPr><w:color w:val="1D4ED8"/><w:u w:val="single"/></w:rPr>'
-                        f'<w:t xml:space="preserve">{_xml_esc(lbl)}</w:t></w:r></w:hyperlink>'
+                        f'<w:t xml:space="preserve">{_clean_esc(lbl)}</w:t></w:r></w:hyperlink>'
                     )
                 else:
-                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_xml_esc(tok)}</w:t></w:r>')
+                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(tok)}</w:t></w:r>')
             elif tok.startswith("http://") or tok.startswith("https://"):
                 url = tok.rstrip(".,;:")
                 trail = tok[len(url) :]
@@ -689,22 +694,22 @@ def _export_docx_builtin(md_text: str, title: str, out_file: Path) -> dict[str, 
                 parts.append(
                     f'<w:hyperlink r:id="{rid}" w:history="1">'
                     f'<w:r><w:rPr><w:color w:val="1D4ED8"/><w:u w:val="single"/></w:rPr>'
-                    f'<w:t xml:space="preserve">{_xml_esc(url)}</w:t></w:r></w:hyperlink>'
+                    f'<w:t xml:space="preserve">{_clean_esc(url)}</w:t></w:r></w:hyperlink>'
                 )
                 if trail:
-                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_xml_esc(trail)}</w:t></w:r>')
+                    parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{_clean_esc(trail)}</w:t></w:r>')
             elif tok.startswith("**") and tok.endswith("**"):
                 parts.append(
-                    f'<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">{_xml_esc(tok[2:-2])}</w:t></w:r>'
+                    f'<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">{_clean_esc(tok[2:-2])}</w:t></w:r>'
                 )
             elif tok.startswith("`") and tok.endswith("`"):
                 parts.append(
                     f'<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr>'
-                    f'<w:t xml:space="preserve">{_xml_esc(tok[1:-1])}</w:t></w:r>'
+                    f'<w:t xml:space="preserve">{_clean_esc(tok[1:-1])}</w:t></w:r>'
                 )
             pos = m.end()
         if pos < len(text):
-            chunk = _xml_esc(text[pos:])
+            chunk = _clean_esc(text[pos:])
             parts.append(f'<w:r>{base_rpr}<w:t xml:space="preserve">{chunk}</w:t></w:r>')
         return "".join(parts)
 
@@ -877,14 +882,25 @@ def export_document(
     if canvas_id and not src_text:
         if con is None:
             return {"ok": False, "error": "Database connection required when loading by canvas_id."}
-        row = con.execute(
-            "SELECT id, title, content, type FROM canvases WHERE id = ?",
-            (canvas_id.strip(),),
-        ).fetchone()
+        try:
+            row = con.execute(
+                "SELECT id, title, content, type, file_path FROM canvases WHERE id = ?",
+                (canvas_id.strip(),),
+            ).fetchone()
+            row_file_path = row["file_path"] if row else None
+        except Exception:
+            row = con.execute(
+                "SELECT id, title, content, type FROM canvases WHERE id = ?",
+                (canvas_id.strip(),),
+            ).fetchone()
+            row_file_path = None
         if not row:
             return {"ok": False, "error": f"Canvas not found: {canvas_id}"}
+        from .db import resolve_canvas_content
+        from .storage_codec import decompress_text
         src_title = src_title or str(row["title"] or row["id"])
-        src_text = str(row["content"] or "")
+        raw_content = resolve_canvas_content(row_file_path, row["content"])
+        src_text = decompress_text(raw_content) if isinstance(raw_content, (bytes, bytearray, memoryview)) else str(raw_content or "")
         src_type = src_type or str(row["type"] or "")
 
     if not src_text.strip():

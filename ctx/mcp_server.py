@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from . import db
@@ -132,7 +133,11 @@ _PROTECTED_FILENAMES = {
     "rclone.conf",
     ".env",
 }
-_PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".db")
+_PROTECTED_SUFFIXES = (
+    ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".db", ".db-wal", ".db-shm", ".db-journal", "-journal",
+    ".pem", ".key",
+)
 
 
 def _is_protected_path(p: Path) -> bool:
@@ -145,7 +150,10 @@ def _is_protected_path(p: Path) -> bool:
 
 
 def _resolve_safe_export_path(raw_out: str, default_dir: Path) -> tuple[Path | None, str | None]:
-    out_p = Path(str(raw_out)).expanduser()
+    raw_str = str(raw_out)
+    if "\x00" in raw_str:
+        return None, "Invalid export path: null byte not allowed"
+    out_p = Path(raw_str).expanduser()
     if not out_p.is_absolute():
         out_p = default_dir / out_p
     resolved = out_p.resolve()
@@ -1517,7 +1525,7 @@ CORE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["list", "get", "save", "focus", "delete", "merge", "audit_cleanup", "export", "outline", "get_node", "patch_node", "diff", "merge_preview", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
+                "mode": {"type": "string", "enum": ["list", "get", "save", "focus", "delete", "merge", "audit_cleanup", "export", "outline", "get_node", "patch_node", "search", "diff", "merge_preview", "upload_zip", "queue_unsummarized", "save_annotation", "assign_project", "list_by_project", "get_taxonomy", "hydrate_gdrive"], "default": "list"},
                 "line": {"type": "integer", "default": 0, "description": "1-based line number to scroll/highlight for mode='focus'"},
                 "end_line": {"type": "integer", "default": 0, "description": "Optional inclusive end line number for mode='focus'"},
                 "lines": {"type": "array", "items": {"type": "integer"}, "description": "Optional list of 1-based line numbers to highlight (supports multiple non-contiguous hunks) for mode='focus'"},
@@ -1563,6 +1571,9 @@ CORE_TOOLS = [
                 "preset": {"type": "string", "default": "general"},
                 "items": {"type": "array", "items": {"type": "object"}},
                 "query": {"type": "string", "default": ""},
+                "match_mode": {"type": "string", "enum": ["keyword", "exact", "regex"], "default": "keyword", "description": "Match mode for mode='search'"},
+                "span": {"type": "string", "enum": ["word", "sentence", "line"], "default": "word", "description": "Window unit around each match for mode='search'"},
+                "span_size": {"type": "integer", "description": "Optional window radius for mode='search': word (default 12), sentence (default 1), or line (default 1)"},
                 "prefix_chars": {"type": "integer", "default": 200, "description": "Max characters of content prefix returned per duplicate group in audit_cleanup"},
                 "include_ids": {"type": "boolean", "default": True, "description": "Whether to return full comma-separated canvas IDs in audit_cleanup"},
                 "chat_id": {"type": "string", "default": ""},
@@ -1823,7 +1834,7 @@ def get_compact_tools():
     return core + grouped
 
 
-_SECRET_MASKED_TOOLS = frozenset("""list_recent get_recent_turns search_chats get_chat_by_url get_chat get_chats_bulk get_context_pack get_related continue_chat graph_context concept_evolution unfinished_ideas explain_retrieval find_serendipity_bridges compare_ai_council trace_concept_lineage past_self_critic cross_ai_insights idea_and_lineage fast_recall_draft pack_clipboard_context get_digest build_baton_handoff find_stalled_ideas get_morning_radar""".split())
+_SECRET_MASKED_TOOLS = frozenset("""list_recent list_open_tabs get_recent_turns search_chats get_chat_by_url get_chat get_chats_bulk get_context_pack get_related continue_chat graph_context concept_evolution unfinished_ideas explain_retrieval find_serendipity_bridges compare_ai_council trace_concept_lineage past_self_critic cross_ai_insights idea_and_lineage fast_recall_draft pack_clipboard_context get_digest build_baton_handoff find_stalled_ideas get_morning_radar search_canvas_snippets""".split())
 
 
 def _mask_secrets_deep(obj):
@@ -1837,14 +1848,70 @@ def _mask_secrets_deep(obj):
     return obj
 
 
+def _est_tokens_chars(text: str) -> int:
+    return max(1, (len(text) + 3) // 4) if text else 0
+
+
+def _safe_int(val, default: int = 0) -> int:
+    if val in (None, ""):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _attach_token_estimate(out: object, raw_json: str | None = None) -> tuple[object, int, int, str | None]:
+    """Attach _meta.est_tokens and _meta.chars to dict tool outputs with a single JSON serialization."""
+    if isinstance(out, dict) and isinstance(out.get("_mcp_content"), list):
+        total_chars = sum(
+            len(str(item.get("text") or ""))
+            for item in out["_mcp_content"]
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        return out, _est_tokens_chars(" " * total_chars) if total_chars else 0, total_chars, None
+    raw = raw_json if raw_json is not None else json.dumps(out, ensure_ascii=False, default=str)
+    chars = len(raw)
+    est = _est_tokens_chars(raw)
+    if isinstance(out, dict):
+        meta = dict(out.get("_meta") or {}) if isinstance(out.get("_meta"), dict) else {}
+        meta["est_tokens"] = est
+        meta["chars"] = chars
+        out["_meta"] = meta
+        return out, est, chars, None
+    return out, est, chars, raw
+
+
+def _format_tool_result(out: object) -> dict:
+    """Wrap any MCP tool output into a JSON-RPC result with est_tokens metadata."""
+    out, est, chars, pre_raw = _attach_token_estimate(out)
+    if isinstance(out, dict) and isinstance(out.get("_mcp_content"), list):
+        content = list(out["_mcp_content"])
+        content.append({"type": "text", "text": json.dumps({"_meta": {"est_tokens": est, "chars": chars}}, ensure_ascii=False)})
+        res_payload = {"content": content}
+    elif isinstance(out, dict):
+        res_payload = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
+    else:
+        res_payload = {
+            "content": [
+                {"type": "text", "text": pre_raw if pre_raw is not None else json.dumps(out, ensure_ascii=False, default=str)},
+                {"type": "text", "text": json.dumps({"_meta": {"est_tokens": est, "chars": chars}, "est_tokens": est}, ensure_ascii=False)},
+            ]
+        }
+    if isinstance(out, dict) and out.get("error"):
+        res_payload["isError"] = True
+    return res_payload
+
+
 def _call_tool(name: str, args: dict):
-    """Defense in depth: mask secrets in chat-reading tool output, whatever was stored."""
+    """Defense in depth: mask secrets in chat-reading tool output, failing closed on errors."""
     out = _call_tool_raw(name, args)
     if str(name) in _SECRET_MASKED_TOOLS:
         try:
             return _mask_secrets_deep(out)
-        except Exception:
-            return out
+        except Exception as exc:
+            print(f"[mcp_server._call_tool] secret masking failed for {name}: {exc}", file=sys.stderr)
+            return {"error": f"Output withheld: secret redaction failed for {name}"}
     return out
 
 
@@ -1932,6 +1999,8 @@ def _call_tool_raw(name: str, args: dict):
             name = "setup_app_shortcuts"
         elif _mode == "outline":
             name = "get_canvas_outline"
+        elif _mode == "search":
+            name = "search_canvas_snippets"
         elif _mode == "get_node":
             name = "get_canvas_node"
         elif _mode == "patch_node":
@@ -2024,29 +2093,50 @@ def _call_tool_raw(name: str, args: dict):
         from .self_dev import request_server_restart
         return request_server_restart(reason=str(args.get("reason") or ""))
 
-    if name == "list_open_tabs":
-        from .server import api_get_open_tabs
-        return api_get_open_tabs()
-
-    if name == "focus_tab":
-        from .server import api_focus_open_tab
-        payload = {}
-        if args.get("tab_id") is not None:
-            payload["tab_id"] = args.get("tab_id")
-        if args.get("window_id") is not None:
-            payload["window_id"] = args.get("window_id")
-        if args.get("chat_id"):
-            payload["chat_id"] = str(args.get("chat_id")).strip()
-        if args.get("url"):
-            payload["url"] = str(args.get("url")).strip()
-        res = api_focus_open_tab(payload)
-        if hasattr(res, "body") and hasattr(res, "status_code"):
+    if name in ("list_open_tabs", "focus_tab"):
+        import urllib.error
+        import urllib.request
+        port = 8767
+        try:
+            pf = db.ROOT / "data" / "server_port.txt"
+            if pf.is_file():
+                raw_p = pf.read_text(encoding="utf-8").strip()
+                if raw_p.isdigit():
+                    port = int(raw_p)
+        except (OSError, ValueError):
+            pass
+        base = f"http://127.0.0.1:{port}"
+        try:
+            if name == "list_open_tabs":
+                req = urllib.request.Request(f"{base}/api/open-tabs", method="GET")
+            else:
+                payload = {}
+                if args.get("tab_id") is not None:
+                    payload["tab_id"] = args.get("tab_id")
+                if args.get("window_id") is not None:
+                    payload["window_id"] = args.get("window_id")
+                if args.get("chat_id"):
+                    payload["chat_id"] = str(args.get("chat_id")).strip()
+                if args.get("url"):
+                    payload["url"] = str(args.get("url")).strip()
+                if not payload:
+                    return {"ok": False, "error": "Provide at least one of tab_id, chat_id, or url."}
+                req = urllib.request.Request(
+                    f"{base}/api/open-tabs/focus",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
             try:
-                body = json.loads(res.body.decode("utf-8"))
+                return json.loads(body)
             except Exception:
-                body = {"ok": False, "error": f"HTTP {res.status_code}"}
-            return body
-        return res
+                return {"ok": False, "error": f"HTTP {exc.code}: {body[:200]}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to reach {base}: {exc}"}
 
     con = connect()
     try:
@@ -2735,32 +2825,46 @@ def _call_tool_raw(name: str, args: dict):
             deleted = []
             not_found = []
             files_deleted = []
-            for cid in cids:
-                row = con.execute("SELECT id, title, file_path FROM canvases WHERE id=? LIMIT 1", (cid,)).fetchone()
-                if not row:
-                    not_found.append(cid)
-                    continue
-                fp = str(row["file_path"] or "").strip()
-                con.execute("DELETE FROM canvases WHERE id=?", (cid,))
-                try:
-                    con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (cid,))
-                except Exception:
-                    pass
-                try:
-                    con.execute("DELETE FROM canvases_fts WHERE rowid NOT IN (SELECT rowid FROM canvases)")
-                except Exception:
-                    pass
-                deleted.append({"id": cid, "title": str(row["title"] or ""), "file_path": fp})
-                if delete_file and fp:
+            warnings = []
+            from .config import get_allowed_folders
+            _del_roots = [(db.ROOT / "canvases").resolve(), *(p.resolve() for p in get_allowed_folders())]
+            with _write_tx(con):
+                for cid in cids:
+                    row = con.execute("SELECT id, title, file_path FROM canvases WHERE id=? LIMIT 1", (cid,)).fetchone()
+                    if not row:
+                        not_found.append(cid)
+                        continue
+                    fp = str(row["file_path"] or "").strip()
+                    con.execute("DELETE FROM canvases WHERE id=?", (cid,))
                     try:
-                        p = Path(fp)
-                        if p.is_file():
-                            p.unlink()
-                            files_deleted.append(fp)
-                    except Exception:
-                        pass
-            con.commit()
-            return {"ok": True, "deleted": deleted, "not_found": not_found, "files_deleted": files_deleted}
+                        con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (cid,))
+                    except Exception as exc:
+                        print(f"[mcp_server.delete_canvas] canvas_versions cleanup failed for {cid}: {exc}", file=sys.stderr)
+                        warnings.append(f"canvas_versions cleanup failed for {cid}")
+                    deleted.append({"id": cid, "title": str(row["title"] or ""), "file_path": fp})
+                    if delete_file and fp:
+                        try:
+                            p = Path(fp).expanduser().resolve()
+                            if _is_protected_path(p) or p.name.lower().endswith(_PROTECTED_SUFFIXES):
+                                warnings.append(f"Refused to delete protected path: {p}")
+                            elif not any(p != r and p.is_relative_to(r) for r in _del_roots):
+                                warnings.append(f"Refused to delete path outside allowed folders: {p}")
+                            elif p.is_file():
+                                p.unlink()
+                                files_deleted.append(str(p))
+                        except Exception as exc:
+                            print(f"[mcp_server.delete_canvas] unlink failed for {fp}: {exc}", file=sys.stderr)
+                            warnings.append(f"Failed to delete file for {cid}: {exc}")
+                if deleted:
+                    try:
+                        con.execute("DELETE FROM canvases_fts WHERE rowid NOT IN (SELECT rowid FROM canvases)")
+                    except Exception as exc:
+                        print(f"[mcp_server.delete_canvas] canvases_fts cleanup failed: {exc}", file=sys.stderr)
+                        warnings.append("canvases_fts cleanup failed")
+            res_del = {"ok": True, "deleted": deleted, "not_found": not_found, "files_deleted": files_deleted}
+            if warnings:
+                res_del["warnings"] = warnings
+            return res_del
 
         if name == "merge_canvases":
             from .app_harness import save_hosted_canvas
@@ -2799,14 +2903,19 @@ def _call_tool_raw(name: str, args: dict):
             )
             deleted_sources = []
             if bool(args.get("delete_sources", False)):
-                for ms in merged_sources:
-                    con.execute("DELETE FROM canvases WHERE id=?", (ms["id"],))
-                    try:
-                        con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (ms["id"],))
-                    except Exception:
-                        pass
-                    deleted_sources.append(ms["id"])
-                con.commit()
+                with _write_tx(con):
+                    for ms in merged_sources:
+                        con.execute("DELETE FROM canvases WHERE id=?", (ms["id"],))
+                        try:
+                            con.execute("DELETE FROM canvas_versions WHERE canvas_id=?", (ms["id"],))
+                        except Exception as exc:
+                            print(f"[mcp_server.merge_canvases] canvas_versions cleanup failed for {ms['id']}: {exc}", file=sys.stderr)
+                        deleted_sources.append(ms["id"])
+                    if deleted_sources:
+                        try:
+                            con.execute("DELETE FROM canvases_fts WHERE rowid NOT IN (SELECT rowid FROM canvases)")
+                        except Exception as exc:
+                            print(f"[mcp_server.merge_canvases] canvases_fts cleanup failed: {exc}", file=sys.stderr)
             return {"ok": True, "target": saved, "merged_sources": merged_sources, "deleted_sources": deleted_sources}
 
         if name == "merge_canvas_preview":
@@ -2848,6 +2957,26 @@ def _call_tool_raw(name: str, args: dict):
             res = get_canvas_outline(con, canvas_id=key, **o_kw)
             if res.get("error"):
                 res = get_canvas_outline(con, title=key, **o_kw)
+            return res
+
+        if name == "search_canvas_snippets":
+            from .canvas_tree import search_canvas_snippets
+            key = (args.get("canvas_id") or args.get("title") or "").strip()
+            if not key:
+                return {"error": "canvas_id is required"}
+            _span_raw = args.get("span_size")
+            _span_size = _safe_int(_span_raw, 0) if _span_raw not in (None, "") else None
+            s_kw = {
+                "query": str(args.get("query") or ""),
+                "match_mode": str(args.get("match_mode") or "keyword"),
+                "span": str(args.get("span") or "word"),
+                "span_size": _span_size,
+                "limit": max(1, _safe_int(args.get("limit"), 25)),
+                "workspace": args.get("workspace") or None,
+            }
+            res = search_canvas_snippets(con, canvas_id=key, **s_kw)
+            if res.get("error") and "Canvas not found" in str(res.get("error")):
+                res = search_canvas_snippets(con, title=key, **s_kw)
             return res
 
         if name == "get_canvas_node":
@@ -3364,6 +3493,16 @@ def _call_tool_raw(name: str, args: dict):
                 }
 
             if gate_action == "flip_opposite":
+                _is_task_or_bug = (
+                    str(category or "").strip().lower() == "bug"
+                    or any(args.get(k) is not None for k in ("project_name", "sub_project", "task_status", "priority", "gluon_vertex", "depends_on"))
+                    or bool(re.search(r"^\s*bug_id\s*:", str(content or ""), re.M | re.I))
+                )
+                if _is_task_or_bug and not entity_key:
+                    gate_action = "save"
+
+            result_payload: dict = {}
+            if gate_action == "flip_opposite":
                 superseded_ids: list[int] = []
                 with _write_tx(con):
                     if gate_target_id is not None:
@@ -3390,14 +3529,7 @@ def _call_tool_raw(name: str, args: dict):
                     new_id = cur.lastrowid
                     for sid in superseded_ids:
                         con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, sid))
-
-                demoted_ids: list[int] = []
-                if guard is not None and hasattr(guard, "enforce_room_cap"):
-                    try:
-                        demoted_ids = list(guard.enforce_room_cap(room_id, workspace=workspace, max_slots=7) or [])
-                    except Exception:
-                        demoted_ids = []
-                return {
+                result_payload = {
                     "ok": True,
                     "id": new_id,
                     "created": now,
@@ -3405,58 +3537,56 @@ def _call_tool_raw(name: str, args: dict):
                     "superseded_id": int(gate_target_id) if gate_target_id is not None else (superseded_ids[0] if superseded_ids else None),
                     "room_id": room_id,
                     "omega_tier": omega_tier,
-                    "demoted_ids": demoted_ids,
                     "reason": gate_reason,
                 }
-
-            result_payload: dict = {}
-            with _write_tx(con):
-                if entity_key:
-                    existing = con.execute(
-                        "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
-                        (entity_key,),
-                    ).fetchone()
-                else:
-                    existing = con.execute(
-                        "SELECT id FROM memory_notes WHERE lower(title)=lower(?) AND COALESCE(workspace,'default')=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
-                        (title, workspace),
-                    ).fetchone()
-                if existing and not supersede_prev:
-                    con.execute(
-                        "UPDATE memory_notes SET title=?, content=?, tags=COALESCE(NULLIF(?,''), tags), category=?, entity_key=COALESCE(NULLIF(?,''), entity_key), workspace=?, valid_from=?, valid_to=?, expires_at=?, room_id=?, omega_tier=?, memory_tier='active', updated=? WHERE id=?",
-                        (title, content, tags, category, entity_key, workspace, valid_from, valid_to, expires_at, room_id, omega_tier, now, existing["id"]),
-                    )
-                    result_payload = {
-                        "ok": True,
-                        "id": existing["id"],
-                        "updated": now,
-                        "mode": "upserted",
-                        "action": gate_action,
-                        "room_id": room_id,
-                        "omega_tier": omega_tier,
-                    }
-                else:
-                    if existing and supersede_prev:
+            else:
+                with _write_tx(con):
+                    if entity_key:
+                        existing = con.execute(
+                            "SELECT id FROM memory_notes WHERE entity_key=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                            (entity_key,),
+                        ).fetchone()
+                    else:
+                        existing = con.execute(
+                            "SELECT id FROM memory_notes WHERE lower(title)=lower(?) AND COALESCE(workspace,'default')=? AND COALESCE(status,'active')='active' ORDER BY id DESC LIMIT 1",
+                            (title, workspace),
+                        ).fetchone()
+                    if existing and not supersede_prev:
                         con.execute(
-                            "UPDATE memory_notes SET status='superseded', valid_to=COALESCE(valid_to, ?), updated=? WHERE id=?",
-                            (now, now, existing["id"]),
+                            "UPDATE memory_notes SET title=?, content=?, tags=COALESCE(NULLIF(?,''), tags), category=?, entity_key=COALESCE(NULLIF(?,''), entity_key), workspace=?, valid_from=?, valid_to=?, expires_at=?, room_id=?, omega_tier=?, memory_tier='active', updated=? WHERE id=?",
+                            (title, content, tags, category, entity_key, workspace, valid_from, valid_to, expires_at, room_id, omega_tier, now, existing["id"]),
                         )
-                    cur = con.execute(
-                        "INSERT INTO memory_notes(title, content, tags, category, entity_key, status, valid_from, valid_to, expires_at, workspace, room_id, omega_tier, memory_tier, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (title, content, tags, category, entity_key, "active", valid_from, valid_to, expires_at, workspace, room_id, omega_tier, "active", now, now),
-                    )
-                    new_id = cur.lastrowid
-                    if existing and supersede_prev:
-                        con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, existing["id"]))
-                    result_payload = {
-                        "ok": True,
-                        "id": new_id,
-                        "created": now,
-                        "action": gate_action,
-                        "superseded_id": existing["id"] if (existing and supersede_prev) else None,
-                        "room_id": room_id,
-                        "omega_tier": omega_tier,
-                    }
+                        result_payload = {
+                            "ok": True,
+                            "id": existing["id"],
+                            "updated": now,
+                            "mode": "upserted",
+                            "action": gate_action,
+                            "room_id": room_id,
+                            "omega_tier": omega_tier,
+                        }
+                    else:
+                        if existing and supersede_prev:
+                            con.execute(
+                                "UPDATE memory_notes SET status='superseded', valid_to=COALESCE(valid_to, ?), updated=? WHERE id=?",
+                                (now, now, existing["id"]),
+                            )
+                        cur = con.execute(
+                            "INSERT INTO memory_notes(title, content, tags, category, entity_key, status, valid_from, valid_to, expires_at, workspace, room_id, omega_tier, memory_tier, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (title, content, tags, category, entity_key, "active", valid_from, valid_to, expires_at, workspace, room_id, omega_tier, "active", now, now),
+                        )
+                        new_id = cur.lastrowid
+                        if existing and supersede_prev:
+                            con.execute("UPDATE memory_notes SET superseded_by=? WHERE id=?", (new_id, existing["id"]))
+                        result_payload = {
+                            "ok": True,
+                            "id": new_id,
+                            "created": now,
+                            "action": gate_action,
+                            "superseded_id": existing["id"] if (existing and supersede_prev) else None,
+                            "room_id": room_id,
+                            "omega_tier": omega_tier,
+                        }
 
             if guard is not None and hasattr(guard, "enforce_room_cap"):
                 try:
@@ -4075,8 +4205,7 @@ def _call_tool_raw(name: str, args: dict):
             truncation_reason = ""
             files_only = bool(args.get("files_only", False))
             compact_grep = bool(args.get("compact", False))
-            skip_long_lines = int(args.get("skip_long_lines") or 0)
-            dry_run_patch = bool(args.get("dry_run", False))
+            skip_long_lines = _safe_int(args.get("skip_long_lines"), 0)
             zoom_mode = str(args.get("zoom") or "line").strip().lower()
             if zoom_mode not in ("line", "word", "sentence", "block"):
                 zoom_mode = "line"
@@ -4182,6 +4311,9 @@ def _call_tool_raw(name: str, args: dict):
                         content = fp.read_text(encoding="utf-8", errors="replace")
                         pos = 0
                         for ln, line in enumerate(content.splitlines(keepends=True), 1):
+                            if skip_long_lines > 0 and len(line) > skip_long_lines:
+                                pos += len(line)
+                                continue
                             m = rx.search(line)
                             if m:
                                 sliced = slice_match_span(
@@ -4700,7 +4832,8 @@ def _inject_default_agent_id(tname: str, targs: dict, default_agent_id: str) -> 
     mode = str(targs.get("mode") or "").strip().lower()
     if (
         (tname == "canvases" and mode in ("patch_file", "apply_staged", "drop_staged", "save", "patch_node"))
-        or tname in ("patch_file", "save_canvas", "patch_canvas_node")
+        or (tname == "local_dev" and mode in ("patch_file", "apply_staged", "drop_staged"))
+        or tname in ("patch_file", "patch_local_file", "save_canvas", "patch_canvas_node")
     ):
         out = dict(targs)
         out["agent_id"] = d
@@ -4733,7 +4866,14 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None, d
             "result": {
                 "protocolVersion": params.get("protocolVersion") or "2025-11-25",
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                "serverInfo": {"name": "chat-context-compact" if compact else "chat-context", "version": _read_app_version()},
+                "serverInfo": {
+                    "name": "chat-context-compact" if compact else "chat-context",
+                    "version": _read_app_version(),
+                    "icons": [
+                        {"src": "/icon.png", "mimeType": "image/png", "sizes": ["any"]},
+                        {"src": "/icon.svg", "mimeType": "image/svg+xml", "sizes": ["any"]},
+                    ],
+                },
             },
         }
     if method == "tools/list":
@@ -4796,9 +4936,7 @@ def handle_jsonrpc(req: dict, compact: bool = False, full: bool | None = None, d
         try:
             call_args = _inject_default_agent_id(tname, targs, default_agent_id)
             out = _call_tool(tname, call_args)
-            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
-            if isinstance(out, dict) and out.get("error"):
-                res_payload["isError"] = True
+            res_payload = _format_tool_result(out)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -4942,6 +5080,10 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 "serverInfo": {
                     "name": "chat-context-readonly",
                     "version": _read_app_version(),
+                    "icons": [
+                        {"src": "/icon.png", "mimeType": "image/png", "sizes": ["any"]},
+                        {"src": "/icon.svg", "mimeType": "image/svg+xml", "sizes": ["any"]},
+                    ],
                 },
             },
         }
@@ -4993,6 +5135,8 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 },
             }
         raw_targs = params.get("arguments")
+        if raw_targs is not None and not isinstance(raw_targs, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
         targs = dict(raw_targs) if isinstance(raw_targs, dict) else {}
         # Force workspace pin so callers cannot escape to other workspaces
         targs["workspace"] = str((key_rec or {}).get("workspace") or "default")
@@ -5076,14 +5220,35 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                 out = _call_tool(tname, targs)
                 if tname in ("search_chats", "list_recent") and (ro_topics or ro_chats or ro_ws):
                     allowed_tset = set(ro_topics)
+                    topic_lookup_map: dict[str, int | None] = {}
+                    if allowed_tset:
+                        _cand_items = out if isinstance(out, list) else (
+                            [it for lk in ("results", "chats", "items") if isinstance(out, dict) and isinstance(out.get(lk), list) for it in out[lk]]
+                        )
+                        _missing_cids = [
+                            str(it.get("chat_id") or it.get("id") or "").strip()
+                            for it in _cand_items
+                            if isinstance(it, dict) and it.get("topic_id") is None and str(it.get("chat_id") or it.get("id") or "").strip()
+                        ]
+                        if _missing_cids:
+                            _lcon = con_override if con_override is not None else connect(workspace=targs["workspace"])
+                            try:
+                                _ph = ",".join("?" for _ in _missing_cids)
+                                for _r in _lcon.execute(f"SELECT id, topic_id FROM chats WHERE id IN ({_ph})", _missing_cids).fetchall():
+                                    topic_lookup_map[str(_r[0])] = int(_r[1]) if _r[1] is not None else None
+                            finally:
+                                if con_override is None:
+                                    _lcon.close()
                     def _keep_chat_item(item: Any) -> bool:
                         if not isinstance(item, dict):
                             return False
                         item_cid = str(item.get("chat_id") or item.get("id") or "").strip()
                         if ro_chats and item_cid not in ro_chats:
                             return False
-                        if allowed_tset and (item.get("topic_id") is None or int(item["topic_id"]) not in allowed_tset):
-                            return False
+                        if allowed_tset:
+                            tid = item.get("topic_id") if item.get("topic_id") is not None else topic_lookup_map.get(item_cid)
+                            if tid is None or int(tid) not in allowed_tset:
+                                return False
                         if ro_ws and item.get("workspace") is not None and str(item.get("workspace") or "default") != ro_ws:
                             return False
                         return True
@@ -5115,9 +5280,7 @@ def handle_readonly_jsonrpc(req: dict, key_rec: dict, con_override=None):
                     ]
                     if "count" in out:
                         out["count"] = len(out["skills"])
-            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
-            if isinstance(out, dict) and out.get("error"):
-                res_payload["isError"] = True
+            res_payload = _format_tool_result(out)
             return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}
         except Exception as e:
             return {
@@ -5219,6 +5382,10 @@ _TIER_FILE_DIRECT_TOOLS = _TIER_CANVAS_DIRECT_TOOLS | frozenset({
     "read_file",
     "grep_files",
     "patch_local_file",
+    "read_edit_ledger",
+    "list_staged_edits",
+    "apply_staged_edit",
+    "drop_staged_edit",
     "drive_bridge",
 })
 
@@ -5273,6 +5440,8 @@ def get_scoped_tools(tier: str) -> list[dict]:
                 out.append(_clone_tool_with_modes(tool, _TIER_GIT_MODES, "[Tier: git — local files & Git enabled, no restart]"))
         elif name == "drive_bridge" and t in ("files", "git"):
             out.append(tool)
+        elif name == "local_dev" and t in ("files", "git"):
+            out.append(_clone_tool_with_modes(tool, _TIER_FILE_MODES if t == "files" else _TIER_GIT_MODES, f"[Tier: {t} — local file/staging tools enabled, no restart/tests/logs/capture]"))
         elif name == "git" and t == "git":
             out.append(tool)
     return out
@@ -5292,7 +5461,16 @@ def _check_tier_permission(tier: str, tname: str, targs: dict) -> tuple[bool, st
     if tname in ("request_server_restart", "run_local_tests", "read_console_logs", "capture_frames", "capture_dom", "setup_app_shortcuts"):
         return False, f"Tool '{tname}' is not permitted on /mcp/{t} (requires full /mcp admin endpoint)"
 
-    # Unified canvases tool: strictly enforce mode allowlist
+    # Unified canvases / local_dev tools: strictly enforce mode allowlist
+    if tname == "local_dev":
+        if t not in ("files", "git"):
+            return False, f"Tool 'local_dev' is not permitted on /mcp/{t} (requires /mcp/files or /mcp/git)"
+        mode = str((targs or {}).get("mode") or "list_files").strip().lower()
+        allowed_modes = _TIER_FILE_MODES if t == "files" else _TIER_GIT_MODES
+        if mode not in allowed_modes:
+            return False, f"local_dev mode '{mode}' is not permitted on /mcp/{t}. Allowed modes: {sorted(allowed_modes)}"
+        return True, ""
+
     if tname == "canvases":
         if t == "chats":
             return False, "Tool 'canvases' is not permitted on /mcp/chats (chats only)"
@@ -5359,6 +5537,10 @@ def handle_scoped_jsonrpc(req: dict, tier: str, default_agent_id: str = ""):
                 "serverInfo": {
                     "name": f"chat-context-{t}",
                     "version": _read_app_version() if "_read_app_version" in globals() else "2.11.6",
+                    "icons": [
+                        {"src": "/icon.png", "mimeType": "image/png", "sizes": ["any"]},
+                        {"src": "/icon.svg", "mimeType": "image/svg+xml", "sizes": ["any"]},
+                    ],
                 },
             },
         }
@@ -5386,9 +5568,7 @@ def handle_scoped_jsonrpc(req: dict, tier: str, default_agent_id: str = ""):
         try:
             call_args = _inject_default_agent_id(tname, targs, default_agent_id)
             out = _call_tool(tname, call_args)
-            res_payload = {"content": out["_mcp_content"]} if (isinstance(out, dict) and isinstance(out.get("_mcp_content"), list)) else {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, default=str)}]}
-            if isinstance(out, dict) and out.get("error"):
-                res_payload["isError"] = True
+            res_payload = _format_tool_result(out)
             return {"jsonrpc": "2.0", "id": req_id, "result": res_payload}
         except Exception as e:
             return {

@@ -16,7 +16,7 @@ import hashlib
 import sqlite3
 from typing import Any
 
-from .storage_codec import decompress_text
+from .storage_codec import compress_text, decompress_text
 
 META_MODEL_ID = "embedding_model_id"
 META_VECTOR_DIM = "embedding_vector_dim"
@@ -397,7 +397,7 @@ class IndexProvenanceGuard:
             if has_split_embs:
                 existing_rows = self.con.execute(
                     """
-                    SELECT c.id, c.idx, c.text, COALESCE(c.emb, ce.emb), h.sha256, h.model_id
+                    SELECT c.id, c.idx, c.text, COALESCE(ce.emb, c.emb), h.sha256, h.model_id
                     FROM chunks c
                     LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id
                     LEFT JOIN chunk_hashes h ON h.chunk_id = c.id
@@ -522,7 +522,7 @@ class IndexProvenanceGuard:
                     INSERT INTO chunks (chat_id, idx, text, emb)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (chat_id, idx, text, chunk_emb),
+                    (chat_id, idx, compress_text(text), chunk_emb),
                 )
                 new_chunk_id = int(cur.lastrowid)
 

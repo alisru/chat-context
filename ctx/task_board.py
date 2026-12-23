@@ -14,6 +14,14 @@ import re
 import sqlite3
 from typing import Any
 
+from .storage_codec import decompress_text
+
+
+def _col(row: Any, key: str, idx: int) -> Any:
+    if isinstance(row, sqlite3.Row) or isinstance(row, dict):
+        return row[key]
+    return row[idx]
+
 VALID_TASK_STATUSES = ("backlog", "todo", "in_progress", "blocked", "done", "cancelled")
 VALID_PRIORITIES = ("p0", "p1", "p2", "p3")
 VALID_GLUON_VERTICES = (
@@ -178,17 +186,22 @@ def check_gluon_conflicts(
         ).fetchall()
 
         for r in rows:
-            opp_toks = _tokens(f"{r['title']} {r['content']}")
+            r_id = _col(r, "id", 0)
+            r_title = _col(r, "title", 1)
+            r_content = decompress_text(_col(r, "content", 2))
+            r_sub = _col(r, "sub_project", 4)
+            r_gv = _col(r, "gluon_vertex", 5)
+            opp_toks = _tokens(f"{r_title} {r_content}")
             overlap = sorted(my_toks & opp_toks)
             min_needed = 2 if len(opp_toks) >= 2 else 1
             if len(overlap) >= min_needed:
                 conflicts.append({
                     "vector": vec_name,
                     "severity": sev,
-                    "against_note_id": r["id"],
-                    "against_title": r["title"],
-                    "against_vertex": r["gluon_vertex"],
-                    "inherited_from_parent": bool(sub_low and not (r["sub_project"] or "").strip()),
+                    "against_note_id": r_id,
+                    "against_title": r_title,
+                    "against_vertex": r_gv,
+                    "inherited_from_parent": bool(sub_low and not (r_sub or "").strip()),
                     "overlap_tokens": overlap[:8],
                 })
                 if candidate_status == "cancelled":
@@ -223,12 +236,12 @@ def get_trello_board(
     ).fetchall()
     project_tree: dict[str, dict[str, Any]] = {}
     for tr in tree_rows:
-        p_key = str(tr["proj"])
-        s_key = str(tr["sub"])
+        p_key = str(_col(tr, "proj", 0))
+        s_key = str(_col(tr, "sub", 1))
         node = project_tree.setdefault(p_key, {"total": 0, "sub_projects": {}})
-        node["total"] += int(tr["cnt"])
+        node["total"] += int(_col(tr, "cnt", 2))
         if s_key:
-            node["sub_projects"][s_key] = node["sub_projects"].get(s_key, 0) + int(tr["cnt"])
+            node["sub_projects"][s_key] = node["sub_projects"].get(s_key, 0) + int(_col(tr, "cnt", 2))
 
     # Fetch matching active notes
     where = ["status = 'active'", "(task_status != '' OR gluon_vertex != '' OR LOWER(category) = 'task')"]
@@ -256,8 +269,8 @@ def get_trello_board(
     needed_dep_ids: set[int] = set()
     parsed_deps: dict[int, list[int]] = {}
     for r in rows:
-        rid = int(r["id"])
-        deps = normalize_depends_on(r["depends_on_json"])
+        rid = int(_col(r, "id", 0))
+        deps = normalize_depends_on(_col(r, "depends_on_json", 11))
         parsed_deps[rid] = deps
         needed_dep_ids.update(deps)
 
@@ -271,7 +284,7 @@ def get_trello_board(
                 f"SELECT id, task_status FROM memory_notes WHERE status='active' AND id IN ({ph})",
                 tuple(batch),
             ).fetchall():
-                all_status_map[int(r["id"])] = str(r["task_status"] or "").lower()
+                all_status_map[int(_col(r, "id", 0))] = str(_col(r, "task_status", 1) or "").lower()
 
     columns: dict[str, list[dict[str, Any]]] = {
         "backlog": [],
@@ -285,25 +298,27 @@ def get_trello_board(
     ready_tasks: list[dict[str, Any]] = []
 
     for r in rows:
-        gv = str(r["gluon_vertex"] or "").strip().lower()
-        st = str(r["task_status"] or "").strip().lower()
-        deps = parsed_deps.get(int(r["id"]), [])
-        unmet_deps = [d for d in deps if all_status_map.get(d) != "done"]
+        r_id = _col(r, "id", 0)
+        gv = str(_col(r, "gluon_vertex", 10) or "").strip().lower()
+        st = str(_col(r, "task_status", 8) or "").strip().lower()
+        deps = parsed_deps.get(int(r_id), [])
+        # Deleted/archived dependencies absent from all_status_map do not permanently lock dependents
+        unmet_deps = [d for d in deps if d in all_status_map and all_status_map[d] != "done"]
 
         item = {
-            "id": r["id"],
-            "title": r["title"],
-            "content": r["content"],
-            "project_name": r["project_name"] or "",
-            "sub_project": r["sub_project"] or "",
+            "id": r_id,
+            "title": _col(r, "title", 1),
+            "content": decompress_text(_col(r, "content", 2)),
+            "project_name": _col(r, "project_name", 6) or "",
+            "sub_project": _col(r, "sub_project", 7) or "",
             "task_status": st,
-            "priority": r["priority"] or "p2",
+            "priority": _col(r, "priority", 9) or "p2",
             "gluon_vertex": gv,
             "depends_on": deps,
             "unmet_dependencies": unmet_deps,
             "is_ready": (st in ("todo", "backlog") and len(unmet_deps) == 0),
-            "tags": r["tags"] or "",
-            "updated": r["updated"] or "",
+            "tags": _col(r, "tags", 3) or "",
+            "updated": _col(r, "updated", 12) or "",
         }
 
         if gv in ("is_not", "cant_be", "wont_be"):

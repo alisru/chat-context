@@ -22,6 +22,37 @@ import sqlite3
 from typing import Any, Callable, Sequence
 import zlib
 
+try:
+    from .db import decompress_text
+except ImportError:  # pragma: no cover
+    def decompress_text(val: Any) -> str:
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            raw = bytes(val)
+            try:
+                return zlib.decompress(raw).decode("utf-8", errors="replace")
+            except Exception:
+                return raw.decode("utf-8", errors="replace")
+        return "" if val is None else str(val)
+
+_ITEM_ID_TITLE_RE = re.compile(r"^\s*\[([A-Za-z][A-Za-z0-9_]*-\d+[A-Za-z0-9_-]*)\]")
+_ITEM_ID_BODY_RE = re.compile(r"(?im)^\s*(?:bug_id|task_id|issue_id)\s*:\s*([A-Za-z][A-Za-z0-9_]*-\d+[A-Za-z0-9_-]*)")
+
+
+def _extract_explicit_item_id(title: str, content: str) -> str:
+    m = _ITEM_ID_TITLE_RE.match(title or "")
+    if m:
+        return m.group(1).lower()
+    m = _ITEM_ID_BODY_RE.search(content or "")
+    if m:
+        return m.group(1).lower()
+    return ""
+
+
+def _decode_content(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return decompress_text(val)
+    return "" if val is None else str(val)
+
 _STOPWORDS: frozenset[str] = frozenset(
     {
         "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "for",
@@ -391,10 +422,12 @@ class PolarityAnalyzer:
                     out.append((neg, toks))
             return out
 
-        for en, et in parse(ex):
+        ex_clauses = parse(ex)
+        ca_clauses = parse(ca)
+        for en, et in ex_clauses:
             if len(et) < 2:
                 continue
-            for cn, ct in parse(ca):
+            for cn, ct in ca_clauses:
                 if len(ct) < 2 or en == cn:
                     continue
                 sh = et & ct
@@ -793,13 +826,23 @@ class MemoryLifecycleGuard:
             params.append(exclude_id)
         rows = _fetch_dicts(cur.execute(sql, params))
 
-        cand_text = f"{title or ''}\n{content or ''}".strip()
+        cand_text = f"{title or ''}\n{_decode_content(content)}".strip()
         cand_toks = set(_tokenize(cand_text))
+        cand_title_toks = set(_tokenize(title or ""))
+        cand_item_id = _extract_explicit_item_id(title or "", _decode_content(content))
         proposals: list[ConflictProposal] = []
 
         for row in rows:
-            ex_text = f"{row['title'] or ''}\n{row['content'] or ''}".strip()
+            ex_title = str(row["title"] or "")
+            ex_body = _decode_content(row["content"])
+            ex_item_id = _extract_explicit_item_id(ex_title, ex_body)
+            ekey_match = bool(norm_ekey and norm_ekey == (row.get("entity_key") or "").strip().lower())
+            # Distinct explicit bug/task IDs (e.g. [B08-10] vs [B08-22]) are never duplicates/flips of each other
+            if not ekey_match and cand_item_id and ex_item_id and cand_item_id != ex_item_id:
+                continue
+            ex_text = f"{ex_title}\n{ex_body}".strip()
             ex_toks = set(_tokenize(ex_text))
+            ex_title_toks = set(_tokenize(ex_title))
             union = cand_toks | ex_toks
             jaccard = (len(cand_toks & ex_toks) / len(union)) if union else 0.0
             overlap_ratio = (
@@ -807,15 +850,17 @@ class MemoryLifecycleGuard:
                 if cand_toks and ex_toks
                 else 0.0
             )
-            ekey_match = bool(norm_ekey and norm_ekey == (row.get("entity_key") or "").strip().lower())
             sim = min(1.0, max(jaccard, overlap_ratio * 0.85) + (self.entity_match_boost if ekey_match else 0.0))
 
             pol = self.polarity.analyze(ex_text, cand_text)
             if not pol.has_conflict and sim < self.similarity_threshold:
                 continue
-            # Avoid false antonym collisions (e.g. 'on'/'off') between topically unrelated notes
-            if not ekey_match and sim < self.similarity_threshold and set(pol.signals) == {"antonym_flip"}:
-                continue
+            # Avoid false antonym collisions (e.g. 'on'/'off', 'include'/'exclude') between topically unrelated notes
+            if not ekey_match and set(pol.signals) == {"antonym_flip"}:
+                if sim < self.similarity_threshold or (
+                    cand_title_toks and ex_title_toks and not (cand_title_toks & ex_title_toks) and sim < self.duplicate_threshold
+                ):
+                    continue
 
             reasons: list[str] = []
             signals: list[str] = list(pol.signals)
@@ -893,7 +938,9 @@ class MemoryLifecycleGuard:
             # 1. Direct parent_id children
             children = _fetch_dicts(
                 cur.execute(
-                    "SELECT id, title FROM memory_notes WHERE parent_id = ?", (curr_id,)
+                    "SELECT id, title FROM memory_notes WHERE parent_id = ? "
+                    "AND LOWER(COALESCE(status, 'active')) = 'active'",
+                    (curr_id,),
                 )
             )
             for ch in children:

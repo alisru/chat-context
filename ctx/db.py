@@ -760,7 +760,7 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
             is not None
         )
         if not has_active_entity_idx:
-            # Normalize NULL/empty status and deduplicate before unique index creation
+            # Normalize NULL/empty status and deduplicate per workspace before unique index creation
             con.execute("UPDATE memory_notes SET status = 'active' WHERE status IS NULL OR status = ''")
             con.execute("""
                 UPDATE memory_notes
@@ -769,12 +769,12 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
                   AND id NOT IN (
                       SELECT MAX(id) FROM memory_notes
                       WHERE entity_key != '' AND status = 'active'
-                      GROUP BY entity_key
+                      GROUP BY COALESCE(workspace, 'default'), entity_key
                   )
             """)
             con.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_notes_active_entity
-                ON memory_notes(entity_key)
+                ON memory_notes(workspace, entity_key)
                 WHERE entity_key != '' AND status = 'active'
             """)
         con.commit()
@@ -932,14 +932,13 @@ def is_separate_canvases_db() -> bool:
         return True
     if env_v in ("0", "false", "no", "off"):
         return False
-    cfg_file = ROOT / "config.json"
-    if cfg_file.exists():
-        try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict) and "separate_canvases_db" in cfg:
-                return bool(cfg["separate_canvases_db"])
-        except Exception:
-            pass
+    try:
+        from .config import load_config
+        cfg = load_config()
+        if isinstance(cfg, dict) and "separate_canvases_db" in cfg:
+            return bool(cfg["separate_canvases_db"])
+    except Exception:
+        pass
     return False
 
 
@@ -1162,8 +1161,18 @@ def get_write_mode(scope: str = "memory", root_dir: Path | None = None) -> str:
     key = WRITE_MODE_SCOPES.get(str(scope or "memory").strip().lower())
     if not key:
         return "auto"
-    base = Path(root_dir) if root_dir is not None else ROOT
-    cfg_path = base / "config.json"
+    if root_dir is None:
+        try:
+            from .config import load_config
+            cfg = load_config()
+            if isinstance(cfg, dict):
+                raw = str(cfg.get(key) or "").strip().lower()
+                if raw in ("auto", "review"):
+                    return raw
+        except Exception:
+            pass
+        return "auto"
+    cfg_path = Path(root_dir) / "config.json"
     if cfg_path.is_file():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -1181,25 +1190,54 @@ def get_all_write_modes(root_dir: Path | None = None) -> dict[str, str]:
 
 
 def set_write_mode(scope: str, mode: str, root_dir: Path | None = None) -> str:
-    """Persist write mode ('auto' or 'review') for a given scope into config.json."""
+    """Persist write mode ('auto' or 'review') for a given scope into config.json atomically."""
+    import tempfile
     key = WRITE_MODE_SCOPES.get(str(scope or "").strip().lower())
     if not key:
         raise ValueError(f"Unknown write mode scope: {scope}")
     norm = str(mode or "").strip().lower()
     if norm not in ("auto", "review"):
         norm = "auto"
-    base = Path(root_dir) if root_dir is not None else ROOT
-    cfg_path = base / "config.json"
+    if root_dir is None:
+        from .config import CONFIG_PATH, load_config, save_config
+        if CONFIG_PATH.is_file():
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Refusing to overwrite non-object config: {CONFIG_PATH}")
+        cfg = load_config()
+        cfg[key] = norm
+        save_config(cfg)
+        return norm
+    cfg_path = Path(root_dir) / "config.json"
     cfg: dict = {}
     if cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except Exception:
-            cfg = {}
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Refusing to overwrite non-object config: {cfg_path}")
+        cfg = loaded
     cfg[key] = norm
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(cfg, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(cfg_path.parent))
+    fd_closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_closed = True
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, cfg_path)
+    except Exception:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return norm
 
 
@@ -1300,19 +1338,32 @@ def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict
                         )
                         migrated += 1
                     dst.commit()
+                src_count = int(src.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
+                dst_count = int(dst.execute("SELECT COUNT(*) FROM canvases").fetchone()[0])
+                if dst_count < src_count:
+                    raise RuntimeError(
+                        f"Canvas migration count mismatch (src={src_count}, dst={dst_count}); aborting before dropping source tables"
+                    )
+                cfg = load_config()
+                cfg["separate_canvases_db"] = True
+                save_config(cfg)
                 for trig in ("canvases_ai", "canvases_ad", "canvases_au"):
                     src.execute(f"DROP TRIGGER IF EXISTS {trig}")
                 src.execute("DROP TABLE IF EXISTS canvases_fts")
                 src.execute("DROP TABLE IF EXISTS canvases")
                 src.commit()
-                src.execute("VACUUM")
+                try:
+                    src.execute("VACUUM")
+                except sqlite3.OperationalError:
+                    pass
+            else:
+                cfg = load_config()
+                cfg["separate_canvases_db"] = True
+                save_config(cfg)
         finally:
             src.close()
             dst.close()
 
-        cfg = load_config()
-        cfg["separate_canvases_db"] = True
-        save_config(cfg)
         after_chats_mb = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.exists() else 0.0
         canvases_mb = round(cv_db.stat().st_size / (1024 * 1024), 2) if cv_db.exists() else 0.0
         return {
@@ -1372,14 +1423,13 @@ def get_scribe_db_path() -> Path:
     env_p = os.environ.get("CHAT_CONTEXT_SCRIBE_DB", "").strip()
     if env_p:
         return Path(env_p).expanduser()
-    cfg_file = ROOT / "config.json"
-    if cfg_file.exists():
-        try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict) and str(cfg.get("scribe_db_path") or "").strip():
-                return Path(str(cfg["scribe_db_path"]).strip()).expanduser()
-        except Exception:
-            pass
+    try:
+        from .config import load_config
+        cfg = load_config()
+        if isinstance(cfg, dict) and str(cfg.get("scribe_db_path") or "").strip():
+            return Path(str(cfg["scribe_db_path"]).strip()).expanduser()
+    except Exception:
+        pass
     return DB_PATH.parent / "scribe.sqlite"
 
 

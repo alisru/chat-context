@@ -776,9 +776,9 @@ class FastRecallService:
             try:
                 or_rows = active_con.execute(sql, p_or).fetchall()
                 if rows:
-                    seen_r = {(r[0], str(r[7] or "")[:40]) for r in rows}
+                    seen_r = {(str(r[0]), int(r[9])) for r in rows}
                     for r in or_rows:
-                        rk = (r[0], str(r[7] or "")[:40])
+                        rk = (str(r[0]), int(r[9]))
                         if rk not in seen_r:
                             rows.append(r)
                             seen_r.add(rk)
@@ -971,11 +971,18 @@ class FastRecallService:
             snip = title
             try:
                 c_row = active_con.execute(
-                    "SELECT text FROM chunks WHERE chat_id = ? ORDER BY idx ASC LIMIT 1",
+                    "SELECT id, text FROM chunks WHERE chat_id = ? ORDER BY idx ASC LIMIT 1",
                     (chat_id,),
                 ).fetchone()
-                if c_row and c_row[0]:
-                    snip, _ = _extract_assistant_focus(str(c_row[0]), keywords, max_chars=190)
+                if c_row:
+                    raw_ct = decompress_text(c_row[1])
+                    if not raw_ct and c_row[0] is not None:
+                        try:
+                            raw_ct = reconstruct_chunks(active_con, [int(c_row[0])]).get(int(c_row[0]), "")
+                        except Exception:
+                            raw_ct = ""
+                    if raw_ct:
+                        snip, _ = _extract_assistant_focus(raw_ct, keywords, max_chars=190)
             except sqlite3.OperationalError:
                 pass
             hits.append(

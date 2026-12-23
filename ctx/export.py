@@ -36,7 +36,7 @@ def sanitize_filename(name: str, max_len: int = 80) -> str:
     s = re.sub(r'\s+', ' ', s)
     s = s.strip('. ')
     s = s[:max_len].strip('. ')
-    if not s or s.upper() in _WIN_RESERVED_NAMES:
+    if not s or s.upper() in _WIN_RESERVED_NAMES or s.split(".", 1)[0].strip().upper() in _WIN_RESERVED_NAMES:
         return f"_{s}" if s else "untitled"
     return s
 

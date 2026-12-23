@@ -542,7 +542,14 @@ def build_fractal_v7_sidecar(db_path: str | Path = DB_PATH, out_dir: str | Path 
             if old_dir.exists():
                 shutil.rmtree(old_dir, ignore_errors=True)
             dest_dir.rename(old_dir)
-            tmp_dir.rename(dest_dir)
+            try:
+                tmp_dir.rename(dest_dir)
+            except OSError:
+                try:
+                    old_dir.rename(dest_dir)
+                except OSError:
+                    pass
+                raise
             shutil.rmtree(old_dir, ignore_errors=True)
             _STAGED_SIDECAR_DIRS.discard(norm_dest)
         except OSError:
@@ -662,8 +669,8 @@ def optimize_database(
                     if orig_jm == "wal":
                         try:
                             con.execute("PRAGMA journal_mode=WAL")
-                        except Exception:
-                            pass
+                        except Exception as jm_err:
+                            print(f"[storage_migrate] Warning: failed to restore journal_mode=WAL: {jm_err}", file=sys.stderr, flush=True)
             if not did_change_ps and (
                 embeddings_migrated > 0
                 or embeddings_split > 0
@@ -672,9 +679,19 @@ def optimize_database(
                 or chunks_compressed > 0
                 or kg_pruned > 0
             ):
-                con.execute("VACUUM")
-                if orig_jm == "wal":
-                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                try:
+                    free_bytes = shutil.disk_usage(target.parent).free
+                except OSError:
+                    free_bytes = -1
+                if free_bytes >= 0 and free_bytes < int(before_bytes * 2.1):
+                    print(f"[storage_migrate] Warning: skipping VACUUM due to low free disk space ({free_bytes} < {int(before_bytes * 2.1)} bytes).", file=sys.stderr, flush=True)
+                else:
+                    try:
+                        con.execute("VACUUM")
+                        if orig_jm == "wal":
+                            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.OperationalError as vac_err:
+                        print(f"[storage_migrate] Warning: VACUUM deferred ({vac_err}).", file=sys.stderr, flush=True)
 
         page_size_after = int(con.execute("PRAGMA page_size").fetchone()[0])
     except Exception:

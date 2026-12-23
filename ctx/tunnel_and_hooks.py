@@ -36,7 +36,7 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 _PUBLIC_TUNNEL_URL_RE = re.compile(
     r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
-    r"\.(?:trycloudflare\.com|ts\.net|zrok\.io)"
+    r"\.(?:trycloudflare\.com|ts\.net|zrok\.io|ngrok-free\.app|ngrok\.app|ngrok\.io)"
     r"(?::\d{1,5})?"
     r"(?:/[^\s|\"'<>)\]]*)?",
     re.IGNORECASE,
@@ -239,7 +239,7 @@ class SecretScanHook(MemoryHook):
             "private_key",
             re.compile(
                 r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"
-                r"(?:[\s\S]*?-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----)?"
+                r"(?:[\s\S]*?-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----|[\s\S]*)"
             ),
         ),
         ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
@@ -281,7 +281,13 @@ class SecretScanHook(MemoryHook):
         value: Any,
         field_path: str,
         findings: list[tuple[str, str]],
+        _seen: set[int] | None = None,
+        _depth: int = 0,
+        _max_depth: int = 32,
     ) -> Any:
+        if _seen is None:
+            _seen = set()
+
         if isinstance(value, str):
             updated = value
             for label, pattern in self._patterns:
@@ -292,17 +298,34 @@ class SecretScanHook(MemoryHook):
                         updated = pattern.sub(replacement, updated)
             return updated
 
+        if _depth >= _max_depth:
+            return value
+
         if isinstance(value, list):
-            return [
-                self._scan_value(item, f"{field_path}[{idx}]", findings)
-                for idx, item in enumerate(value)
-            ]
+            obj_id = id(value)
+            if obj_id in _seen:
+                return value
+            _seen.add(obj_id)
+            try:
+                return [
+                    self._scan_value(item, f"{field_path}[{idx}]", findings, _seen, _depth + 1, _max_depth)
+                    for idx, item in enumerate(value)
+                ]
+            finally:
+                _seen.discard(obj_id)
 
         if isinstance(value, dict):
-            return {
-                k: self._scan_value(v, f"{field_path}.{k}", findings)
-                for k, v in value.items()
-            }
+            obj_id = id(value)
+            if obj_id in _seen:
+                return value
+            _seen.add(obj_id)
+            try:
+                return {
+                    k: self._scan_value(v, f"{field_path}.{k}", findings, _seen, _depth + 1, _max_depth)
+                    for k, v in value.items()
+                }
+            finally:
+                _seen.discard(obj_id)
 
         return value
 
@@ -495,14 +518,14 @@ class GitAutoCommitHook(MemoryHook):
     @staticmethod
     def _extract_target_files(context: dict[str, Any] | None) -> list[str]:
         if not context:
-            return ["."]
+            return []
         files = context.get("files")
         if isinstance(files, (list, tuple)) and files:
             return [str(f) for f in files]
         file_path = context.get("file_path")
         if file_path:
             return [str(file_path)]
-        return ["."]
+        return []
 
     def execute(
         self,
@@ -536,9 +559,17 @@ class GitAutoCommitHook(MemoryHook):
             )
 
         paths_to_add = self._extract_target_files(context)
+        if not paths_to_add:
+            warning = "GitAutoCommitHook skipped: no explicit target files specified."
+            return HookResult(
+                allowed=True,
+                record=record,
+                warnings=[warning],
+                metadata={"committed": False, "reason": "no_target_files"},
+            )
         commit_message = self._build_commit_message(record)
         add_cmd = ["git", "-C", str(target_dir), "add", "--", *paths_to_add]
-        commit_cmd = ["git", "-C", str(target_dir), "commit", "-m", commit_message]
+        commit_cmd = ["git", "-C", str(target_dir), "commit", "--only", "-m", commit_message, "--", *paths_to_add]
 
         if self.dry_run:
             return HookResult(

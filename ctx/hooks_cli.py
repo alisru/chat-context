@@ -144,22 +144,28 @@ def handle_hook_event(con, event: str, payload: dict | None = None) -> dict:
             tp = Path(t_path)
             if tp.is_file():
                 msgs = []
-                for line in tp.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    inner = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-                    role = str(inner.get("role") or obj.get("role") or obj.get("type") or "user").lower()
-                    if role in ("user", "assistant"):
-                        raw_content = inner.get("content") if "content" in inner else (inner.get("text") if "text" in inner else obj.get("text"))
-                        txt = _extract_transcript_text(raw_content)
-                        if txt:
-                            msgs.append({"role": role, "text": txt})
+                max_bytes = 50 * 1024 * 1024
+                bytes_read = 0
+                with tp.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        bytes_read += len(line)
+                        if bytes_read > max_bytes:
+                            break
+                        if not line.strip():
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        inner = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                        role = str(inner.get("role") or obj.get("role") or obj.get("type") or "user").lower()
+                        if role in ("user", "assistant"):
+                            raw_content = inner.get("content") if "content" in inner else (inner.get("text") if "text" in inner else obj.get("text"))
+                            txt = _extract_transcript_text(raw_content)
+                            if txt:
+                                msgs.append({"role": role, "text": txt})
                 if msgs:
                     ok, _ = ingest_payload(con, {
                         "id": f"hook-{session_id}",

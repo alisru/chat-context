@@ -1092,19 +1092,47 @@ async function _loadCanvasPatchSeq() {
 
 let _canvasPatchOfflineUntil = 0;
 let _canvasPatchOfflineLoaded = false;
+let _serverOfflineStreak = 0;
 let _lastCanvasPatchPollTs = 0;
-async function pollPendingCanvasPatches(force = false) {
-  const now = Date.now();
-  if (_canvasPatchPolling) return;
+
+async function _isServerOffline() {
   if (!_canvasPatchOfflineLoaded) {
     _canvasPatchOfflineLoaded = true;
     try {
-      const st = await chrome.storage?.session?.get(['canvasPatchOfflineUntil']);
+      const st = await chrome.storage?.session?.get(['canvasPatchOfflineUntil', 'serverOfflineStreak']);
       if (typeof st?.canvasPatchOfflineUntil === 'number') _canvasPatchOfflineUntil = st.canvasPatchOfflineUntil;
+      if (typeof st?.serverOfflineStreak === 'number') _serverOfflineStreak = st.serverOfflineStreak;
     } catch (_) {}
   }
+  return Date.now() < _canvasPatchOfflineUntil;
+}
+
+async function _markServerOffline() {
+  _serverOfflineStreak = Math.min(_serverOfflineStreak + 1, 4);
+  const backoffMs = Math.min(120000, 20000 * Math.pow(2, _serverOfflineStreak - 1));
+  _canvasPatchOfflineUntil = Date.now() + backoffMs;
+  try {
+    await chrome.storage?.session?.set({
+      canvasPatchOfflineUntil: _canvasPatchOfflineUntil,
+      serverOfflineStreak: _serverOfflineStreak,
+    });
+  } catch (_) {}
+}
+
+async function _markServerOnline() {
+  if (_canvasPatchOfflineUntil === 0 && _serverOfflineStreak === 0) return;
+  _canvasPatchOfflineUntil = 0;
+  _serverOfflineStreak = 0;
+  try {
+    await chrome.storage?.session?.set({ canvasPatchOfflineUntil: 0, serverOfflineStreak: 0 });
+  } catch (_) {}
+}
+
+async function pollPendingCanvasPatches(force = false) {
+  if (_canvasPatchPolling) return;
+  if (await _isServerOffline()) return;
+  const now = Date.now();
   const recoveringFromOffline = _canvasPatchOfflineUntil > 0 && now >= _canvasPatchOfflineUntil;
-  if (now < _canvasPatchOfflineUntil) return;
   if (!force && (now - _lastCanvasPatchPollTs) < 1500) return;
   _lastCanvasPatchPollTs = now;
   _canvasPatchPolling = true;
@@ -1113,11 +1141,11 @@ async function pollPendingCanvasPatches(force = false) {
     if (!tabs || tabs.length === 0) return;
     await _loadCanvasPatchSeq();
     const r = await apiFetch(`/api/canvas-patches/pending?since_seq=${_canvasPatchLastSeq}`, { skipPortProbe: !recoveringFromOffline }, 4000);
-    if (!r.ok) return;
-    if (_canvasPatchOfflineUntil !== 0) {
-      _canvasPatchOfflineUntil = 0;
-      try { await chrome.storage?.session?.set({ canvasPatchOfflineUntil: 0 }); } catch (_) {}
+    if (!r.ok) {
+      if (r.status >= 500) await _markServerOffline();
+      return;
     }
+    await _markServerOnline();
     const d = await r.json();
     const patches = Array.isArray(d.patches) ? d.patches : [];
     if (typeof d.latest_seq === 'number' && d.latest_seq > _canvasPatchLastSeq) {
@@ -1142,9 +1170,8 @@ async function pollPendingCanvasPatches(force = false) {
       }
     }
   } catch (_) {
-    // Local server offline or sleeping; back off for 20s to avoid polling storms
-    _canvasPatchOfflineUntil = Date.now() + 20000;
-    try { await chrome.storage?.session?.set({ canvasPatchOfflineUntil: _canvasPatchOfflineUntil }); } catch (__) {}
+    // Local server offline or sleeping; exponential backoff to avoid polling storms
+    await _markServerOffline();
   } finally {
     _canvasPatchPolling = false;
   }
@@ -1182,7 +1209,23 @@ async function _captureTabDomWithFallback(tabId, selector = '') {
         target: { tabId },
         args: [String(selector || '').trim()],
         func: (sel) => {
-          const root = (sel && document.querySelector(sel)) || document.querySelector('main') || document.body;
+          let selRoot = null;
+          if (sel) {
+            try {
+              selRoot = document.querySelector(sel);
+            } catch (err) {
+              return {
+                ok: false,
+                error: 'invalid_selector',
+                detail: String(err?.message || err),
+                url: window.location.href,
+                host: window.location.hostname,
+                title: document.title || '',
+                selector: sel,
+              };
+            }
+          }
+          const root = selRoot || document.querySelector('main') || document.body;
           const clone = root ? root.cloneNode(true) : null;
           if (clone) {
             clone.querySelectorAll('script, style, svg, path, img, video, canvas, noscript, #chat-context-drawer').forEach(n => n.remove());
@@ -1200,7 +1243,7 @@ async function _captureTabDomWithFallback(tabId, selector = '') {
         },
       });
       const res = Array.isArray(results) && results[0] ? results[0].result : null;
-      if (res && res.ok && res.html) return res;
+      if (res && ((res.ok && res.html) || res.error === 'invalid_selector')) return res;
     } catch (_) {}
   }
   return null;
@@ -1208,11 +1251,16 @@ async function _captureTabDomWithFallback(tabId, selector = '') {
 
 let _domReqPolling = false;
 async function pollPendingDomRequests() {
-  if (_domReqPolling || Date.now() < _canvasPatchOfflineUntil) return;
+  if (_domReqPolling) return;
+  if (await _isServerOffline()) return;
   _domReqPolling = true;
   try {
     const r = await apiFetch('/api/dom-snapshot/pending?wait_s=20', { skipPortProbe: true }, 24000);
-    if (!r.ok) return;
+    if (!r.ok) {
+      if (r.status >= 500) await _markServerOffline();
+      return;
+    }
+    await _markServerOnline();
     const d = await r.json().catch(() => ({}));
     const reqs = Array.isArray(d.requests) ? d.requests : [];
     if (reqs.length === 0) return;
@@ -1230,7 +1278,7 @@ async function pollPendingDomRequests() {
       if (!targetTab || !targetTab.id) continue;
       try {
         const snap = await _captureTabDomWithFallback(targetTab.id, req.selector || '');
-        if (snap && snap.ok && snap.html) {
+        if (snap && ((snap.ok && snap.html) || snap.error === 'invalid_selector')) {
           await apiFetch('/api/dom-snapshot/save', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1240,7 +1288,7 @@ async function pollPendingDomRequests() {
       } catch (_) {}
     }
   } catch (_) {
-    // Ignore when server offline
+    await _markServerOffline();
   } finally {
     _domReqPolling = false;
   }
@@ -1248,11 +1296,16 @@ async function pollPendingDomRequests() {
 
 let _tabCmdPolling = false;
 async function pollPendingTabCommands() {
-  if (_tabCmdPolling || Date.now() < _canvasPatchOfflineUntil) return;
+  if (_tabCmdPolling) return;
+  if (await _isServerOffline()) return;
   _tabCmdPolling = true;
   try {
     const r = await apiFetch('/api/open-tabs/pending?wait_s=20', { skipPortProbe: true }, 24000);
-    if (!r.ok) return;
+    if (!r.ok) {
+      if (r.status >= 500) await _markServerOffline();
+      return;
+    }
+    await _markServerOnline();
     const d = await r.json().catch(() => ({}));
     const cmds = Array.isArray(d.commands) ? d.commands : [];
     for (const cmd of cmds) {
@@ -1268,7 +1321,7 @@ async function pollPendingTabCommands() {
       }
     }
   } catch (_) {
-    // Ignore when server offline
+    await _markServerOffline();
   } finally {
     _tabCmdPolling = false;
   }
@@ -1312,32 +1365,119 @@ function _arrayBufferToBase64(buffer) {
   return btoa(parts.join(''));
 }
 
+function _isPrivateIpv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function _isBlockedMediaUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch (_) {
+    return true;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  const host = (u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) && _isPrivateIpv4(host)) return true;
+  // Block loopback, link-local, ULA, unspecified, and IPv4-mapped private IPv6 literals
+  if (host === '::' || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+    return true;
+  }
+  const v4Mapped = host.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (v4Mapped && _isPrivateIpv4(v4Mapped[1])) return true;
+  return false;
+}
+
+const TRUSTED_MEDIA_CRED_RE = /(?:^|\.)(?:googleusercontent\.com|gstatic\.com|google\.com|oaiusercontent\.com|openai\.com|chatgpt\.com|claude\.ai|claudeusercontent\.com|anthropic\.com|perplexity\.ai|x\.ai|grok\.com|deepseek\.com|mistral\.ai|poe\.com|poecdn\.net|qwen\.ai|moonshot\.cn|kimi\.com|kimi\.ai|meta\.ai|fbcdn\.net|huggingface\.co|duckduckgo\.com|duck\.ai|bing\.com|microsoft\.com)$/i;
+
+function _isTrustedMediaOrigin(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'https:' && TRUSTED_MEDIA_CRED_RE.test(u.hostname.toLowerCase());
+  } catch (_) {
+    return false;
+  }
+}
+
+async function _readResponseBytesCapped(resp, maxBytes) {
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          return { exceeded: true, buffer: null };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { exceeded: false, buffer: merged.buffer };
+  }
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > maxBytes) return { exceeded: true, buffer: null };
+  return { exceeded: false, buffer: buf };
+}
+
 async function _fetchAndUploadMedia(payload) {
   const src = String(payload?.source_url || '');
-  if (!/^https?:\/\//i.test(src)) {
-    return { ok: false, error: 'Unsupported source_url for background fetch' };
+  if (!/^https?:\/\//i.test(src) || _isBlockedMediaUrl(src)) {
+    return { ok: false, error: 'Unsupported or blocked source_url for background fetch' };
   }
   const maxMb = Math.max(1, Math.min(100, Number(payload?.max_image_mb) || 15));
   const maxBytes = maxMb * 1024 * 1024;
+  const allowCreds = _isTrustedMediaOrigin(src);
   let resp = null;
   try {
-    resp = await fetchWithTimeout(src, { credentials: 'include' }, 20000);
-    if (!resp.ok) {
+    resp = await fetchWithTimeout(src, { credentials: allowCreds ? 'include' : 'omit' }, 20000);
+    if (!resp.ok && allowCreds) {
       resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
     }
   } catch (_) {
-    resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+    if (allowCreds) {
+      resp = await fetchWithTimeout(src, { credentials: 'omit' }, 20000);
+    }
   }
   if (!resp || !resp.ok) {
     return { ok: false, error: `Image fetch failed (HTTP ${resp ? resp.status : 0})` };
   }
+  const cl = Number(resp.headers.get('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    return { ok: true, skipped: true, reason: `Image exceeds max_image_mb (${maxMb} MB)` };
+  }
   const mime = (resp.headers.get('content-type') || payload?.mime_type || 'image/png').split(';')[0].trim();
-  const buf = await resp.arrayBuffer();
+  const { exceeded, buffer: buf } = await _readResponseBytesCapped(resp, maxBytes);
+  if (exceeded) {
+    return { ok: true, skipped: true, reason: `Image exceeds max_image_mb (${maxMb} MB)` };
+  }
   if (!buf || buf.byteLength === 0) {
     return { ok: false, error: 'Fetched image was empty' };
-  }
-  if (buf.byteLength > maxBytes) {
-    return { ok: true, skipped: true, reason: `Image exceeds max_image_mb (${maxMb} MB)` };
   }
   const b64 = _arrayBufferToBase64(buf);
   const upResp = await apiFetch('/api/media/upload', {

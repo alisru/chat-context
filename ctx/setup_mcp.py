@@ -1,13 +1,15 @@
-"""Zero-friction MCP client configurator for Chat Context v2.10.0.
+"""Zero-friction MCP client configurator for Chat Context.
 
 Safely backs up existing client configs (`.bak`) and atomically merges the
 `"chat-context"` stdio server entry into Claude Desktop (standard + Windows MSIX),
-Cursor, Windsurf, Claude Code, VS Code (Copilot MCP), and Gemini CLI.
+Antigravity, Cursor, Windsurf, Claude Code, Gemini CLI, Cline, Roo Code, Kilo Code,
+VS Code (Copilot MCP), and LM Studio.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import shutil
@@ -174,13 +176,19 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _backup_file(path: Path) -> Path | None:
+def _backup_file(path: Path, *, force_timestamped: bool = False) -> Path | None:
     if not path.is_file():
         return None
     backup_path = path.with_name(f"{path.name}.bak")
+    if force_timestamped:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts_path = path.with_name(f"{path.name}.{ts}.bak")
+        shutil.copy2(path, ts_path)
+        return ts_path
     if not backup_path.exists():
         shutil.copy2(path, backup_path)
-    return backup_path
+        return backup_path
+    return None
 
 
 def _load_json_object(path: Path) -> dict[str, Any]:
@@ -222,11 +230,15 @@ def get_mcp_client_status(project_root: Path = PROJECT_ROOT) -> list[dict[str, A
                 if isinstance(servers, dict) and SERVER_KEY in servers:
                     configured = True
                     entry = servers[SERVER_KEY]
+                    entry_env = entry.get("env") if isinstance(entry, dict) else None
+                    env_ok = isinstance(entry_env, dict) and all(
+                        entry_env.get(k) == v for k, v in expected["env"].items()
+                    )
                     up_to_date = (
                         isinstance(entry, dict)
                         and entry.get("command") == expected["command"]
                         and entry.get("args") == expected["args"]
-                        and entry.get("env") == expected["env"]
+                        and env_ok
                         and (target.id != "vscode" or entry.get("type") == expected.get("type"))
                     )
             except Exception as exc:
@@ -262,11 +274,21 @@ def setup_client(
     try:
         data = _load_json_object(target.config_path)
     except Exception as exc:
+        bak_path: Path | None = None
+        bak_status = "backup failed"
         try:
-            _backup_file(target.config_path)
+            bak_path = _backup_file(target.config_path, force_timestamped=True)
+            bak_status = f"backed up original to {bak_path.name}" if bak_path else "no original file to back up"
         except OSError as bak_exc:
             print(f"[setup_mcp] Warning: Failed to back up {target.config_path}: {bak_exc}", file=sys.stderr)
-        return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "error", "reason": f"invalid JSON ({exc}); backed up original"}
+        return {
+            "id": target.id,
+            "name": target.name,
+            "config_path": str(target.config_path),
+            "status": "error",
+            "reason": f"invalid JSON ({exc}); {bak_status}",
+            "backup_path": str(bak_path) if bak_path else None,
+        }
 
     servers = data.get(top_key)
     if servers is None:
@@ -275,14 +297,21 @@ def setup_client(
     elif not isinstance(servers, dict):
         return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "error", "reason": f"'{top_key}' is {type(servers).__name__}, expected object"}
 
-    if servers.get(SERVER_KEY) == entry:
+    existing = servers.get(SERVER_KEY)
+    merged_entry = dict(entry)
+    if isinstance(existing, dict) and isinstance(existing.get("env"), dict):
+        merged_env = dict(existing["env"])
+        merged_env.update(entry["env"])
+        merged_entry["env"] = merged_env
+
+    if existing == merged_entry:
         return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "unchanged", "backup_path": None}
 
     if dry_run:
-        return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "would_update", "entry": entry}
+        return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "would_update", "entry": merged_entry}
 
     backup_path = _backup_file(target.config_path)
-    servers[SERVER_KEY] = entry
+    servers[SERVER_KEY] = merged_entry
     _atomic_write_json(target.config_path, data)
     return {"id": target.id, "name": target.name, "config_path": str(target.config_path), "status": "updated", "backup_path": str(backup_path) if backup_path else None}
 

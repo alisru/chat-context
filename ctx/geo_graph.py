@@ -311,10 +311,13 @@ class ImprovedGapJumpingGraph:
             "CREATE INDEX IF NOT EXISTS idx_chat_geo_edges_type_weight ON chat_geo_edges(edge_type, weight DESC)"
         )
 
-    def save_to_sqlite(self, con: sqlite3.Connection) -> None:
+    def save_to_sqlite(self, con: sqlite3.Connection, preserve_shortcuts: bool = True) -> None:
         """Self-bootstrapping persistence of graph edges and landmarks to SQLite."""
         self.ensure_tables(con)
-        con.execute("DELETE FROM chat_geo_edges")
+        if preserve_shortcuts:
+            con.execute("DELETE FROM chat_geo_edges WHERE edge_type IN ('knn', 'bridge')")
+        else:
+            con.execute("DELETE FROM chat_geo_edges")
         con.execute("DELETE FROM chat_geo_landmarks")
 
         now = _utc_now_iso()

@@ -1148,6 +1148,7 @@ def _get_cached_abtt_chat_vectors(con, rev: int) -> Tuple[List[str], Optional[np
         if (
             db_key is not None
             and _ABTT_CACHE["db_key"] == db_key
+            and _ABTT_CACHE["rev"] == rev
             and prev_df
             and prev_n > 0
             and (now_m - prev_df_ts) < 300.0

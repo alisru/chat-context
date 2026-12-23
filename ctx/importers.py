@@ -495,6 +495,16 @@ def import_takeout_html(path: Path, con=None, semantic_split: bool = True, repla
     except OSError as exc:
         return {"ok": False, "error": str(exc), "chats_found": 0, "imported": 0, "censored": 0, "failed": 0}
     payloads = parse_gemini_takeout_html(text, semantic_split=semantic_split)
+    if replace_unlinked:
+        if not payloads or not all(isinstance(p, dict) and p.get("id") and p.get("messages") for p in payloads):
+            return {
+                "ok": False,
+                "error": "Refusing replace_unlinked: parsed Takeout payload is empty or invalid",
+                "chats_found": len(payloads),
+                "imported": 0,
+                "censored": 0,
+                "failed": 0,
+            }
     own_con = con is None
     if own_con:
         con = connect()
@@ -819,12 +829,13 @@ def import_canvases_folder(con, folder_path, workspace: str = "default") -> dict
                 # Deduplicate identical content imported from a different path/folder under the same title.
                 content_digest = _hl.sha1(content.encode("utf-8", errors="replace")).hexdigest()
                 same_title_rows = con.execute(
-                    "SELECT id, content FROM canvases WHERE lower(COALESCE(title, '')) = lower(?) AND COALESCE(workspace, 'default') = ?",
+                    "SELECT id, content, file_path FROM canvases WHERE lower(COALESCE(title, '')) = lower(?) AND COALESCE(workspace, 'default') = ?",
                     (title, ws),
                 ).fetchall()
                 is_dup = False
-                for _sid, _sc in same_title_rows:
-                    _existing_text = decompress_text(_sc).strip()
+                from .db import resolve_canvas_content
+                for _sid, _sc, _sfp in same_title_rows:
+                    _existing_text = resolve_canvas_content(_sfp, _sc).strip()
                     if _existing_text == content or _hl.sha1(_existing_text.encode("utf-8", errors="replace")).hexdigest() == content_digest:
                         is_dup = True
                         break
@@ -868,9 +879,12 @@ def import_claude_export_zip(zip_path, con=None) -> dict:
     zp = Path(zip_path).expanduser().resolve()
     try:
         with zipfile.ZipFile(zp) as z:
-            raw_bytes = z.read("conversations.json")
+            info_entry = z.getinfo("conversations.json")
+            if (info_entry.external_attr >> 16) & 0o170000 == 0o120000:
+                return {"ok": False, "error": "Refusing symlink entry conversations.json in ZIP", "conversations": 0, "imported": 0, "canvases_found": 0, "failed": 0}
+            raw_bytes = _read_zip_member_capped(z, "conversations.json")
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": str(exc), "conversations": 0, "imported": 0, "canvases_found": 0, "failed": 0}
     if not isinstance(data, list):
         return {"ok": False, "error": "conversations.json is not a list", "conversations": 0, "imported": 0, "canvases_found": 0, "failed": 0}

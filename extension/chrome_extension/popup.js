@@ -172,7 +172,8 @@
   }
   if (optScribeMin) {
     optScribeMin.addEventListener('change', () => {
-      const n = Math.max(10, Math.min(500, parseInt(optScribeMin.value, 10) || 30));
+      const raw = parseInt(optScribeMin.value, 10);
+      const n = Math.max(10, Math.min(500, Number.isNaN(raw) ? 30 : raw));
       saveScribePatch({ minChars: n });
     });
   }

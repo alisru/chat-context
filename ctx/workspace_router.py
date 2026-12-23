@@ -16,6 +16,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 from typing import Any
 
 ENV_WORKSPACE_PIN = "CHAT_CONTEXT_WORKSPACE"
@@ -100,11 +101,9 @@ class WorkspaceRouter:
 
     def resolve_workspace(self, requested: str | None = None) -> tuple[str, bool]:
         """Resolve the effective workspace and whether a pin override occurred."""
-        normalized_req = (
-            self.slugify(requested)
-            if isinstance(requested, str) and requested.strip()
-            else None
-        )
+        normalized_req: str | None = None
+        if isinstance(requested, str) and requested.strip():
+            normalized_req = self.slugify(requested)
 
         if self.pinned_workspace is not None:
             was_override = bool(
@@ -116,11 +115,12 @@ class WorkspaceRouter:
         effective = normalized_req or DEFAULT_WORKSPACE
         return effective, False
 
-    def get_db_path(self, workspace: str | None = None) -> Path:
+    def get_db_path(self, workspace: str | None = None, *, create_dirs: bool = True) -> Path:
         """Return the SQLite database path for the resolved workspace."""
         effective, _ = self.resolve_workspace(workspace)
         if effective == DEFAULT_WORKSPACE:
-            self.default_db_path.parent.mkdir(parents=True, exist_ok=True)
+            if create_dirs:
+                self.default_db_path.parent.mkdir(parents=True, exist_ok=True)
             return self.default_db_path
 
         if self.workspaces_dir.is_symlink():
@@ -139,7 +139,8 @@ class WorkspaceRouter:
             resolved_db.relative_to(ws_root)
         except ValueError as exc:
             raise ValueError(f"Workspace path escapes workspaces root: {effective!r}") from exc
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if create_dirs:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
 
     def list_workspaces(self) -> list[dict[str, Any]]:
@@ -312,7 +313,14 @@ class WorkspaceRouter:
                 tmp_file.write(serialized)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-            os.replace(tmp_path, target)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
             tmp_path = None
         finally:
             if tmp_path is not None and tmp_path.exists():

@@ -499,7 +499,25 @@ class BatonHandoffBuilder:
             elif len(packet.locked_decisions) > 2:
                 packet.locked_decisions.pop()
             else:
-                text = truncate_text(text, max(64, token_budget * 4))
+                char_limit = max(0, token_budget * 4)
+                if char_limit <= 0:
+                    text = ""
+                elif text.lstrip().startswith("<") and "</" in text:
+                    # Preserve valid XML by dropping inner lines/elements before hard slicing
+                    lines = text.splitlines()
+                    while len(lines) > 2 and estimate_tokens("\n".join(lines)) > token_budget:
+                        lines.pop(len(lines) // 2)
+                    text = "\n".join(lines)
+                    if estimate_tokens(text) > token_budget:
+                        text = truncate_text(text, char_limit)
+                        # Close any unclosed top-level root tag if sliced mid-document
+                        m_root = re.match(r"\s*<([a-zA-Z_][a-zA-Z0-9_-]*)\b", text)
+                        if m_root and f"</{m_root.group(1)}>" not in text:
+                            close_tag = f"</{m_root.group(1)}>"
+                            keep = max(0, char_limit - len(close_tag))
+                            text = text[:keep].rsplit("<", 1)[0] + close_tag if "<" in text[keep - 16 : keep] else text[:keep] + close_tag
+                else:
+                    text = truncate_text(text, char_limit)
                 break
             text = formatter.format(packet)
         packet.formatted_text = text

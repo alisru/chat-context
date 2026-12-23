@@ -56,6 +56,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
             fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -475,7 +476,7 @@ class CanvasCloudSync:
                             with open(gi_path, "a", encoding="utf-8") as gf:
                                 gf.write(header + "\n".join(new_ignores) + "\n")
                             for rel_gi in new_ignores:
-                                _run_quiet([git_bin, "rm", "--cached", "--ignore-unmatch", rel_gi], cwd=git_repo_dir, capture_output=True, timeout=10)
+                                _run_quiet([git_bin, "rm", "--cached", "--ignore-unmatch", "--", rel_gi], cwd=git_repo_dir, capture_output=True, timeout=10)
 
                         status_res = _run_quiet(
                             [git_bin, "status", "--porcelain", "--", git_add_target],
@@ -922,9 +923,19 @@ def is_remote_drive_newer(rclone_remote: str, remote_path: str, local_file: Path
     """Check via rclone lsf if remote Drive file has a newer mtime than local_file."""
     if not local_file.exists():
         return False
+    clean_remote = (rclone_remote or "").strip().rstrip(":")
+    clean_path = (remote_path or "").strip().lstrip("/")
+    if (
+        not clean_remote
+        or clean_remote.startswith("-")
+        or clean_path.startswith("-")
+        or ".." in clean_path.replace("\\", "/").split("/")
+        or any(ch in f"{clean_remote}{clean_path}" for ch in ("\x00", "\n", "\r"))
+    ):
+        return False
     try:
         res = _run_quiet(
-            [(resolve_tool("rclone") or "rclone"), "lsf", "--format", "t", f"{rclone_remote.rstrip(':')}:{remote_path}"],
+            [(resolve_tool("rclone") or "rclone"), "lsf", "--format", "t", "--", f"{clean_remote}:{clean_path}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         if res.returncode != 0 or not res.stdout.strip():

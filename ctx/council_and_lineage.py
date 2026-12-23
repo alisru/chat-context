@@ -1077,21 +1077,43 @@ class ConceptLineageEngine:
             )
             has_blobs = self.con.execute("SELECT 1 FROM messages WHERE typeof(text) = 'blob' LIMIT 1").fetchone()
             if has_blobs:
-                b_params: list[Any] = [workspace] if workspace else []
-                blob_cur = self.con.execute(
-                    f"""
-                    SELECT m.chat_id, m.idx, m.ts, m.text, c.source, c.title, c.started, c.updated
-                    FROM messages m
-                    JOIN chats c ON c.id = m.chat_id
-                    WHERE typeof(m.text) = 'blob'{ws_clause}
-                    ORDER BY COALESCE(m.ts, c.started, c.updated, '') ASC, m.idx ASC
-                    """,
-                    b_params,
-                )
-                for br in blob_cur:
-                    dec = decompress_text(br[3])
-                    if term_low in dec.lower():
-                        rows.append((br[0], br[1], br[2], dec, br[4], br[5], br[6], br[7]))
+                blob_cids: list[str] | None = None
+                try:
+                    fts_term = '"' + clean_term.replace('"', '""') + '"'
+                    fts_rows = self.con.execute(
+                        "SELECT DISTINCT chat_id FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 200",
+                        (fts_term,),
+                    ).fetchall()
+                    blob_cids = [str(fr[0]) for fr in fts_rows if fr[0]]
+                except sqlite3.OperationalError:
+                    blob_cids = None
+
+                if blob_cids is None or blob_cids:
+                    b_where = ["typeof(m.text) = 'blob'"]
+                    b_params: list[Any] = []
+                    if blob_cids:
+                        ph = ",".join("?" for _ in blob_cids)
+                        b_where.append(f"m.chat_id IN ({ph})")
+                        b_params.extend(blob_cids)
+                    if workspace:
+                        b_where.append("c.workspace = ?")
+                        b_params.append(workspace)
+                    b_params.append(2000)
+                    blob_cur = self.con.execute(
+                        f"""
+                        SELECT m.chat_id, m.idx, m.ts, m.text, c.source, c.title, c.started, c.updated
+                        FROM messages m
+                        JOIN chats c ON c.id = m.chat_id
+                        WHERE {' AND '.join(b_where)}
+                        ORDER BY COALESCE(m.ts, c.started, c.updated, '') DESC, m.idx ASC
+                        LIMIT ?
+                        """,
+                        b_params,
+                    )
+                    for br in blob_cur:
+                        dec = decompress_text(br[3])
+                        if term_low in dec.lower():
+                            rows.append((br[0], br[1], br[2], dec, br[4], br[5], br[6], br[7]))
         except sqlite3.OperationalError:
             rows = []
 
@@ -1142,6 +1164,7 @@ class ConceptLineageEngine:
             ).fetchone()
             if has_cv_blobs:
                 cb_params: list[Any] = [workspace] if workspace else []
+                cb_params.append(500)
                 seen_cv_ids = {str(r[0]) for r in c_rows}
                 for br in self.con.execute(
                     f"""
@@ -1149,7 +1172,8 @@ class ConceptLineageEngine:
                     FROM canvases cv
                     LEFT JOIN chats c ON c.id = cv.chat_id
                     WHERE (typeof(cv.content) = 'blob' OR typeof(cv.title) = 'blob'){c_ws}
-                    ORDER BY COALESCE(cv.updated, '') ASC
+                    ORDER BY COALESCE(cv.updated, '') DESC
+                    LIMIT ?
                     """,
                     cb_params,
                 ):

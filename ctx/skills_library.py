@@ -15,11 +15,21 @@ scattered across separate folders.
 """
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_log = logging.getLogger(__name__)
+
+
+def _row_val(row: Any, key: str, idx: int) -> Any:
+    if isinstance(row, sqlite3.Row) or isinstance(row, dict):
+        return row[key]
+    return row[idx]
 
 from . import db as _db
 from .db import DATA_ROOT, ROOT
@@ -240,7 +250,8 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
     con: Optional[sqlite3.Connection] = None
     try:
         con = _db.connect(target_db)
-    except Exception:
+    except Exception as exc:
+        _log.warning("skills_library: failed to open archive DB %s: %s", target_db, exc)
         return []
 
     try:
@@ -259,9 +270,16 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                 (max_canvases,),
             ).fetchall()
             for r in cv_rows:
-                content = decompress_text(r["content"]) if r["content"] is not None else ""
+                raw_content = _row_val(r, "content", 3)
+                content = decompress_text(raw_content) if raw_content is not None else ""
                 if not content:
                     continue
+                r_id = _row_val(r, "id", 0)
+                r_chat_id = _row_val(r, "chat_id", 1)
+                r_title = _row_val(r, "title", 2)
+                r_updated = _row_val(r, "updated", 4)
+                r_chat_title = _row_val(r, "chat_title", 5)
+                r_source = _row_val(r, "source", 6)
                 for raw_name, desc, skill_md in _extract_skill_blocks(content, require_fence=False):
                     slug = _safe_slug(raw_name)
                     key = slug.lower()
@@ -272,20 +290,22 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                         "name": raw_name,
                         "description": desc,
                         "source": "archive:canvas",
-                        "path": f"archive:canvas:{r['id']}",
+                        "path": f"archive:canvas:{r_id}",
                         "uri": f"skill://{slug}",
-                        "chat_id": str(r["chat_id"] or ""),
-                        "canvas_id": str(r["id"] or ""),
-                        "chat_title": str(r["chat_title"] or r["title"] or ""),
-                        "platform": str(r["source"] or ""),
-                        "updated": str(r["updated"] or ""),
+                        "chat_id": str(r_chat_id or ""),
+                        "canvas_id": str(r_id or ""),
+                        "chat_title": str(r_chat_title or r_title or ""),
+                        "platform": str(r_source or ""),
+                        "updated": str(r_updated or ""),
                         "has_resources": False,
                         "resource_files": [],
                         "bytes": len(skill_md.encode("utf-8")),
                         "_content": skill_md,
                     }
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            _log.debug("skills_library: canvases_fts scan skipped: %s", exc)
+        except Exception as exc:
+            _log.warning("skills_library: canvases_fts scan failed: %s", exc)
 
         # 2. Scraped Gemini inline Skill Cards (id LIKE 'skill-card-%' or type = 'skill')
         try:
@@ -304,10 +324,17 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                 (max_canvases,),
             ).fetchall()
             for r in card_rows:
-                content = decompress_text(r["content"]) if r["content"] is not None else ""
+                raw_content = _row_val(r, "content", 4)
+                content = decompress_text(raw_content) if raw_content is not None else ""
                 if not content:
                     continue
-                parsed = _skill_md_from_card(str(r["title"] or ""), content)
+                r_id = _row_val(r, "id", 0)
+                r_chat_id = _row_val(r, "chat_id", 1)
+                r_title = _row_val(r, "title", 2)
+                r_updated = _row_val(r, "updated", 5)
+                r_chat_title = _row_val(r, "chat_title", 6)
+                r_source = _row_val(r, "source", 7)
+                parsed = _skill_md_from_card(str(r_title or ""), content)
                 if not parsed:
                     continue
                 slug, raw_name, desc, skill_md = parsed
@@ -319,20 +346,22 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                     "name": raw_name,
                     "description": desc,
                     "source": "archive:skill_card",
-                    "path": f"archive:skill_card:{r['id']}",
+                    "path": f"archive:skill_card:{r_id}",
                     "uri": f"skill://{slug}",
-                    "chat_id": str(r["chat_id"] or ""),
-                    "canvas_id": str(r["id"] or ""),
-                    "chat_title": str(r["chat_title"] or r["title"] or ""),
-                    "platform": str(r["source"] or ""),
-                    "updated": str(r["updated"] or ""),
+                    "chat_id": str(r_chat_id or ""),
+                    "canvas_id": str(r_id or ""),
+                    "chat_title": str(r_chat_title or r_title or ""),
+                    "platform": str(r_source or ""),
+                    "updated": str(r_updated or ""),
                     "has_resources": False,
                     "resource_files": [],
                     "bytes": len(skill_md.encode("utf-8")),
                     "_content": skill_md,
                 }
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            _log.debug("skills_library: skill card scan skipped: %s", exc)
+        except Exception as exc:
+            _log.warning("skills_library: skill card scan failed: %s", exc)
 
         # 3. Archived assistant chat turns with fenced SKILL.md blocks via chunks_fts
         try:
@@ -348,7 +377,7 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                 """,
                 (min(max_messages, 80),),
             ).fetchall()
-            cand_cids = [str(r["chat_id"]) for r in chat_hits if r["chat_id"]]
+            cand_cids = [str(_row_val(r, "chat_id", 0)) for r in chat_hits if _row_val(r, "chat_id", 0)]
             msg_rows = []
             if cand_cids:
                 ph = ",".join("?" for _ in cand_cids)
@@ -365,9 +394,15 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                     (*cand_cids, max_messages * 2),
                 ).fetchall()
             for r in msg_rows:
-                text = decompress_text(r["text"]) if r["text"] is not None else ""
+                raw_text = _row_val(r, "text", 2)
+                text = decompress_text(raw_text) if raw_text is not None else ""
                 if not text:
                     continue
+                r_idx = _row_val(r, "idx", 0)
+                r_chat_id = _row_val(r, "chat_id", 1)
+                r_chat_title = _row_val(r, "chat_title", 3)
+                r_source = _row_val(r, "source", 4)
+                r_updated = _row_val(r, "updated", 5)
                 for raw_name, desc, skill_md in _extract_skill_blocks(text, require_fence=True):
                     slug = _safe_slug(raw_name)
                     key = slug.lower()
@@ -378,19 +413,21 @@ def _scan_archive_db(db_path: Optional[Path] = None, max_canvases: int = 250, ma
                         "name": raw_name,
                         "description": desc,
                         "source": "archive:chat",
-                        "path": f"archive:chat:{r['chat_id']}:{r['idx']}",
+                        "path": f"archive:chat:{r_chat_id}:{r_idx}",
                         "uri": f"skill://{slug}",
-                        "chat_id": str(r["chat_id"] or ""),
-                        "chat_title": str(r["chat_title"] or ""),
-                        "platform": str(r["source"] or ""),
-                        "updated": str(r["updated"] or ""),
+                        "chat_id": str(r_chat_id or ""),
+                        "chat_title": str(r_chat_title or ""),
+                        "platform": str(r_source or ""),
+                        "updated": str(r_updated or ""),
                         "has_resources": False,
                         "resource_files": [],
                         "bytes": len(skill_md.encode("utf-8")),
                         "_content": skill_md,
                     }
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            _log.debug("skills_library: chunks_fts scan skipped: %s", exc)
+        except Exception as exc:
+            _log.warning("skills_library: chunks_fts scan failed: %s", exc)
 
         return list(seen.values())
     finally:
@@ -925,13 +962,34 @@ def sync_skills_to_local_agents(
     synced: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
 
+    allowed_roots = [
+        p.resolve()
+        for p in (
+            *DEFAULT_AGENT_DIRS.values(),
+            DATA_ROOT,
+            Path.home(),
+            Path(tempfile.gettempdir()),
+        )
+    ]
+
     for t in chosen_targets:
-        t_key = t.strip().lower()
-        dest_base = DEFAULT_AGENT_DIRS.get(t_key) or Path(t).expanduser()
+        t_raw = (t or "").strip()
+        t_key = t_raw.lower()
+        if t_key in DEFAULT_AGENT_DIRS:
+            dest_base = DEFAULT_AGENT_DIRS[t_key].resolve()
+        else:
+            cand_path = Path(t_raw).expanduser()
+            if ".." in cand_path.parts:
+                raise ValueError(f"Invalid sync target path (traversal rejected): {t_raw}")
+            dest_base = cand_path.resolve()
+            if not any(dest_base == root or root in dest_base.parents for root in allowed_roots):
+                raise ValueError(f"Sync target path outside allowed directories: {dest_base}")
         dest_base.mkdir(parents=True, exist_ok=True)
 
         for s in lib_skills:
-            dest_dir = dest_base / s["slug"]
+            dest_dir = (dest_base / s["slug"]).resolve()
+            if dest_base not in dest_dir.parents:
+                raise ValueError(f"Refusing to write skill outside target root: {dest_dir}")
             dest_md = dest_dir / "SKILL.md"
             if dest_md.exists() and not overwrite:
                 skipped.append({"target": t, "skill": s["slug"], "reason": "exists"})
