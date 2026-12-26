@@ -1,13 +1,13 @@
 <!-- mcp-name: io.github.alisru/chat-context -->
-# Chat Context `v2.11.7`
+# Chat Context `v2.11.9`
 
 > *Developed by and for people with short-term memory loss — and that includes AI.*
 
-**Local-first AI memory, cross-platform chat & Canvas archive, Gen-7 Fractal vector search, surgical Canvas tree patching, read-only public share keys, and a 12-tool MCP server** for Gemini, Claude, ChatGPT, Antigravity, Cursor, Windsurf, and NotebookLM.
+**Local-first AI memory, cross-platform chat & Canvas archive, Gen-7 Fractal vector search, surgical Canvas tree patching, read-only public share keys, and an 18-tool compact MCP server (15 core + 3 routers; 69 full tools)** for Gemini, Claude, ChatGPT, Antigravity, Cursor, Windsurf, and NotebookLM.
 
 Everything runs on your own machine in SQLite + compact local indexes — zero cloud lock-in, zero surveillance daemons, zero background API bills.
 
-## Highlights in `v2.11.7`
+## Highlights in `v2.11.9`
 
 - **Native Desktop Control Panel (`ctx/control_panel.py`)**: Dedicated desktop window with live server/MCP logs, Start/Restart/Stop, ngrok tunnel management, MCP dev safety toggles, Git checkpoint/rollback, and clean shutdown on close.
 - **Multi-Account Google Drive Stub Hydration (`ctx/sync_setup_helper.py`, `ctx/ingest.py`)**: Automatically hydrates `gdrive_link` stubs at ingest time (plus parallel bulk hydration across all linked `rclone` Drive accounts).
@@ -24,7 +24,7 @@ Everything runs on your own machine in SQLite + compact local indexes — zero c
 - **Gen-7 Fractal SearchBody (`ctx/fractal_v7/`, default `fractal_v7_pdx74_simd`)**: Upgrades Gen-6 with Kadanoff-Baker C-SIMD PDX-74 (`pdx_tail_simd.c`), Ion-Channel Organelle gates (`AnisotropyIonGate` + `TombstoneGate`), and VFT Duality Motion chunking (**229/229** unit tests passing).
 - **Gen-6 Fractal SearchBody (`ctx/fractal_v6/`)**: Pure NumPy + SQLite vector search reaching **0.9980 Recall@10** at **1,000,000 × 384-d** vectors in **1.35 ms** p50 (`FractalInt8`) or **2.31 ms** p50 in just **70.6 MB** RAM (`FractalPDX`, 74 B/vector), strictly single-threaded (`OPENBLAS_NUM_THREADS=1`).
 - **Context-Window Circuit-Breakers**: Hard character caps and offset pagination on `get_canvas`, `get_chat`, `get_chats_bulk`, `read_file`, and `get_context_pack` so no single MCP call can blow up an AI's context window.
-- **12-Tool Default MCP Surface**: Keeps default tool schema overhead to **10,897 chars (~2,724 tokens)** while packing all 59 capabilities (including `--full` mode) behind clean mode routers.
+- **18-Tool Compact Default MCP Surface (15 Core + 3 Routers)**: Packs all **69 full tools** (available via `--full`) behind a compact default schema surface with 15 core tools and 3 mode routers.
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ python -m ctx.setup_mcp
 ```
 For web-based AI clients that require a remote HTTPS MCP endpoint (such as Gemini web custom MCP), run a tunnel (`cloudflared tunnel --url http://127.0.0.1:8767`) and paste the generated HTTPS URL into your client's MCP settings. See [`docs/install.html`](docs/install.html) for step-by-step screenshots and tunnel setup.
 
-## The 12 Core MCP Tools
+## The Compact MCP Tool Surface (18 Tools: 15 Core + 3 Routers)
 
 | Tool | Modes / Actions | Purpose |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ For web-based AI clients that require a remote HTTPS MCP endpoint (such as Gemin
 | `idea_and_lineage` | `radar`, `stalled`, `unfinished`, `concept_evolution` | Surface open loops, stalled threads, unbuilt ideas, and concept evolution. |
 | `graph_context` | — | 1–2 hop knowledge-graph traversal from a chat, canvas, file path, or concept. |
 
-Run `python -m ctx.mcp_server --full` to expose all 64 flat tools instead of the default 13-tool compact core.
+Run `python -m ctx.mcp_server --full` to expose all 69 full tools instead of the default 18-tool compact surface (15 core + 3 routers).
 
 ## Documentation
 

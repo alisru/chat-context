@@ -1008,7 +1008,7 @@ class MemoryLifecycleGuard:
                 locked_ids.add(int(lid))
 
         skipped_locked_ids: list[int] = []
-        if not force and locked_ids:
+        if not force and not dry_run and locked_ids:
             skipped_locked_ids = sorted(locked_ids)
             archived_ids = [nid for nid in all_ids if nid not in locked_ids]
         else:

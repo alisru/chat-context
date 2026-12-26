@@ -138,3 +138,47 @@ Each entry records **5 fields** so future agents keep what works, avoid repeatin
   - Assuming `WEBP` files are bloated — measured `1344×756` / `864×1152` Gemini WebP renders (`131–216 KB`) are **7.1–7.6× smaller** than PNG (`937–1,544 KB`) and smaller than JPG q85 (`141–232 KB`).
   - Note: Gemini occasionally serves identical pixel images with different container metadata (same exact byte size, different SHA-256), causing byte-hash dedup to store both.
 - **Current Mechanism:** `extension/chrome_extension/content.js` (strictly `role === 'assistant'`), `ctx/media_store.py` (hard-blocks non-assistant roles; UI checkbox removed), `ui/index.html` (`#sys-img-user` removed).
+
+---
+
+## 10. MCP Connector Icons (`serverInfo.icons` / SEP-2127 Server Card) & Gemini `@`-Mentions Broken-Icon Fix
+- **Goal:** Advertise lightweight, standards-compliant MCP icons (SEP-973 + SEP-2127) without bloating `initialize` handshakes or hitting `ngrok-free.dev` interstitials, and render the real Chat Context icon cleanly in Gemini's `@`-mentions connector menu.
+- **Known Traps / Anti-Goals:**
+  1. **Relative icon paths (`/icon.png`, `/icon.svg`) in `serverInfo.icons`:** Web AI clients resolve relative URLs against their own host (`gemini.google.com/icon.png` → `404`) rather than the MCP tunnel origin.
+  2. **Tunnel-hosted icon URLs (`https://<sub>.ngrok-free.dev/icon.png`) on `ngrok-free.dev`:** Browser `<img>` fetches cannot send `ngrok-skip-browser-warning`, so ngrok intercepts them with an HTML interstitial (`text/html`) that Chrome renders as a broken image (requests never reach FastAPI).
+  3. **Inline base64 `data:` URIs in `serverInfo.icons`:** Embedding `ui/icon.png` (`10,158` B raw → ~13.5 KB base64) + `ui/icon.svg` (`1,507` B raw) inflated every `initialize` response to **`~4,318` tokens (~17.3 KB)** — exceeding typical host icon/metadata caps and wasting handshake tokens on every reconnect.
+  4. **Misdiagnosing Gemini's broken `@`-menu icon as an ngrok/hosting failure:** Moving off ngrok to full cloud hosting does **not** fix Gemini's broken icon. Live DOM inspection proved Gemini's `@`-mentions menu mounts `<button class="at-mentions-v2-item" ...><img class="at-mentions-v2-item-icon" src="">` with an **empty `src=""`** for custom MCP apps (`custom_mcp__*`). While Gemini's **Save your custom app** dialog falls back to a generic puzzle-piece icon, its `@`-mentions component lacks that fallback check and renders Chrome's broken-image placeholder.
+  5. **Using **Disconnect** instead of **Remove** to refresh Gemini connector metadata:** Disconnect toggles the session while preserving cached registration metadata; **Remove** → hard-reload (`Ctrl+Shift+R`) → re-add forces a fresh `initialize` + `tools/list` sync.
+  6. **Removing Angular's `<img>` node or using `innerHTML` in Gemini's DOM:** Deleting Angular-managed nodes breaks view teardown, and `innerHTML` violates Gemini's Trusted Types CSP. Also, mutating the DOM inside `MutationObserver` without filtering self-mutations creates feedback loops and spurious sync timers.
+- **Current Mechanism:**
+  - `ctx/mcp_server.py` (`_SERVER_ICON_PNG_URL`, `_SERVER_ICON_SVG_URL`, `_get_server_icons()`, `_get_server_info()`): Returns SEP-973 `serverInfo.icons` pointing to public GitHub raw HTTPS URLs (`https://raw.githubusercontent.com/alisru/chat-context/main/ui/icon.png` with IHDR-probed dimensions and `.../ui/icon.svg` with `sizes: ["any"]`) across all three JSON-RPC handlers (`handle_jsonrpc`, `handle_readonly_jsonrpc`, `handle_scoped_jsonrpc`).
+  - `ctx/server.py` (`_build_mcp_server_card()`): Unconditionally reuses `_get_server_icons()` on `/.well-known/mcp.json`, `/.well-known/mcp/server-card.json`, and `/.well-known/mcp/server-cards.json` (eliminating tunnel-domain `/icon.png` URLs when `is_tunnel=True`). Public unauthenticated `/favicon.ico`, `/icon.png`, and `/icon.svg` routes remain available for direct local/browser access.
+  - `extension/chrome_extension/content.js` (`createChatContextInlineSvg`, `isChatContextMentionButton`, `patchGeminiChatContextMentionIcons`, `isSelfMentionIconMutation`): On `gemini.google.com`, watches `button.at-mentions-v2-item` items matching **Chat Context** (`aria-label`, `.at-mentions-v2-item-title`, or `data-item-key` containing `::chat context`) whose `img.at-mentions-v2-item-icon` has an empty `src=""`. Builds the exact `ui/icon.svg` graphic via `document.createElementNS('http://www.w3.org/2000/svg', ...)` (Trusted-Types safe), copies `_ngcontent-*` attributes and computed icon dimensions (`20px` fallback), inserts the `<svg>` before the `<img>`, hides the broken `<img>` with `display: none !important`, auto-restores if Angular recycles the button or Gemini later provides a real `src`, and filters `[data-cc-gemini-mention-icon]` mutations out of the main `MutationObserver`.
+- **Alternatives Evaluated & Why Rejected:**
+  - *Inline base64 `data:` URIs*: Rejected due to `~4,318`-token handshake bloat and host size/CSP limits while Gemini still ignored `serverInfo.icons`.
+  - *Tunnel-hosted `/icon.png` or full cloud hosting for Gemini*: Rejected — live server logs (`server_console.log`, 2026-12-23) showed Gemini requested `POST /mcp`, `GET /mcp`, `HEAD /mcp`, and `GET /.well-known/oauth-protected-resource*` (`401`), with **0 hits** to `/favicon.ico`, `/icon.png`, `/icon.svg`, or `/.well-known/mcp*`. (Note: Claude.ai's `eTLD+1` favicon fallback is the only major web client affected by shared tunnel domains like `ngrok-free.dev`; ChatGPT reads connector icons from its own app registration metadata.)
+  - *Replacing `<img src="">` with a remote URL or `chrome-extension://` URL inside Gemini's DOM*: Rejected in favor of inline `<svg>` via `createElementNS`, which has zero `img-src` CSP risk, zero extra network requests, and works offline.
+- **Measured Proof:**
+  - Live `server_console.log` (`22:38–22:43`): `initialize` response dropped from `tok_out=~4318` to **`tok_out=~248`** (~94% reduction) across `client=mcp 0.1.0` and `client=Gemini 1.0.0`.
+  - `tests/test_mcp_icons_and_init_log.py` + `tests/test_student_share_and_server_card.py`: **`8/8` passed** (`0.673s`), covering public GitHub raw icon URLs across all `initialize` handlers and `/.well-known/mcp*` cards, compact serialized icon payload (`< 512` chars), and `test_extension_gemini_mention_inline_svg_matches_ui_icon` (DOM selectors, `createElementNS`, and `<path>` parity with `ui/icon.svg`).
+
+---
+
+## 11. Virtual Tab Landscape (`ui/tabs.html`): Closed-Tab Buttons, Terminology & Tab-Order Invariants
+- **Goal:** Keep Virtual Tab Landscape actions unambiguous, RAM-safe, and visually faithful to Brave's live tab order.
+- **Known Traps / Anti-Goals:**
+  - Labeling ghost window reconciliation as **`Sync (N)`** (unclear whether it pulls, opens, or deletes).
+  - Labeling individual `CLOSED` tab restoration as **`Open`** instead of **`Re-open`**.
+  - Conflating **`×` (Delete)** and **`Slay` (Ghost)** — `×` must delete permanently (closing live tab and removing from ghost roster); `Slay` closes the live tab while keeping it in place as a dotted `CLOSED` ghost card.
+  - Turning a whole `LIVE` window into an `ACTIVE GHOST` when slaying a single tab.
+  - Wiping `world.innerHTML = ''` on `render()` without preserving per-card `.node-body` `scrollTop`.
+  - Ignoring Chrome tab `index` order — tab cards must stay sorted in real browser tab order and update when tabs are reordered.
+- **Current Mechanism & Spec:**
+  - **Closed-tab card buttons (`gs === 'closed'`):** `↳` (assign sub-aspect) · **`Re-open`** (awake) · **`💤`** (spawn sleeping via `active: false, discard: true`) · **`×`** (remove from ghost roster).
+  - **Live/elsewhere tab card buttons:** `↳` (sub-aspect) · `Pull` (if elsewhere) · `Focus` · `Handover` (AI tabs) · **`Slay`** (close & keep dotted `CLOSED` ghost in place) · **`×`** (delete permanently).
+  - **Ghost window header:** **`Resurrect (N)`** (replaces `Sync (N)`).
+  - **Tab-order invariant:** `background.js` should report `t.index` (plus `chrome.tabs.onMoved` / `onAttached` / `onDetached` / `onCreated` / `windows.onCreated` / `onRemoved`), and `ui/tabs.html` sorts live window tabs by `index` so reordering in Brave updates the card order.
+- **Token-Efficiency Plan (Docs & Edits):**
+  - Append compact ADRs/invariants directly via `patch_file` (one targeted tail match, ~184 tok) rather than rewriting whole docs.
+  - Keep `docs/DESIGN_DECISIONS.md` as the single invariants log (there is no `INVARIANTS.json` in this repo), mirror a 1-line summary in `CHANGELOG.md`, and track open implementation work in `memory_notes` (`chat-context/mcp-self-dev`).
+  - Prefer `grep_files` with narrow `path` + `read_file` with exact `start_line`/`lines` before patching; avoid whole-file reads of `ui/tabs.html` (~2.9k lines) or `background.js` (~3.6k lines).

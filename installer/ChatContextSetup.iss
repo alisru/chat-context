@@ -6,7 +6,7 @@
   #define MyAppVersion Trim(FileRead(VerFile))
   #expr FileClose(VerFile)
 #else
-  #define MyAppVersion "2.11.8"
+  #define MyAppVersion "2.11.9"
 #endif
 #define MyAppPublisher "Chat Context"
 #define MyAppExe ".venv\Scripts\pythonw.exe"

@@ -102,20 +102,26 @@ def decode_emb_blob(blob: bytes | memoryview) -> np.ndarray:
     n = len(mv)
     if n == EMB_BYTES_I8_SYM:
         scale = struct.unpack_from("<f", mv, 0)[0]
-        if not np.isfinite(scale) or scale == 0.0:
+        if not np.isfinite(scale) or scale <= 0.0:
             return np.zeros(EMB_DIM, dtype=np.float32)
         q = np.frombuffer(mv, dtype=np.int8, count=EMB_DIM, offset=4)
         return q.astype(np.float32) * np.float32(scale)
     if n == EMB_BYTES_F32:
-        return np.frombuffer(mv, dtype="<f4", count=EMB_DIM).astype(np.float32, copy=True)
+        arr = np.frombuffer(mv, dtype="<f4", count=EMB_DIM).astype(np.float32, copy=True)
+        if not np.all(np.isfinite(arr)):
+            return np.zeros(EMB_DIM, dtype=np.float32)
+        return arr
     if n == EMB_BYTES_I8_F16:
         scale = float(np.frombuffer(mv, dtype="<f2", count=1, offset=0)[0])
-        if not np.isfinite(scale) or scale == 0.0:
+        if not np.isfinite(scale) or scale <= 0.0:
             return np.zeros(EMB_DIM, dtype=np.float32)
         q = np.frombuffer(mv, dtype=np.int8, count=EMB_DIM, offset=2)
         return q.astype(np.float32) * np.float32(scale)
     if n == EMB_BYTES_F16:
-        return np.frombuffer(mv, dtype="<f2", count=EMB_DIM).astype(np.float32)
+        arr = np.frombuffer(mv, dtype="<f2", count=EMB_DIM).astype(np.float32)
+        if not np.all(np.isfinite(arr)):
+            return np.zeros(EMB_DIM, dtype=np.float32)
+        return arr
     if n == EMB_BYTES_I8_LEGACY:
         return np.frombuffer(mv, dtype=np.int8, count=EMB_DIM).astype(np.float32) / np.float32(127.0)
     raise ValueError(f"Unsupported embedding blob length: {n}")
@@ -159,7 +165,10 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
         mat = np.empty((n, EMB_DIM), dtype=np.float32)
         for i, b in enumerate(blobs):
             mat[i] = np.frombuffer(b, dtype="<f4", count=EMB_DIM)  # type: ignore[arg-type]
-        return mat, np.ones(n, dtype=bool)
+        valid_mask = np.all(np.isfinite(mat), axis=1)
+        if not np.all(valid_mask):
+            mat[~valid_mask] = 0.0
+        return mat, valid_mask
 
     # Mixed / general path: group by length for vectorized decoding per format
     mat = np.zeros((n, EMB_DIM), dtype=np.float32)
@@ -182,9 +191,12 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
             mat[idxs] = decoded
             valid[idxs] = ok
         elif ln == EMB_BYTES_F32:
-            decoded = buf.view("<f4").reshape(k, EMB_DIM).astype(np.float32, copy=False)
+            decoded = buf.view("<f4").reshape(k, EMB_DIM).astype(np.float32, copy=True)
+            ok = np.all(np.isfinite(decoded), axis=1)
+            if not np.all(ok):
+                decoded[~ok] = 0.0
             mat[idxs] = decoded
-            valid[idxs] = True
+            valid[idxs] = ok
         elif ln == EMB_BYTES_I8_F16:
             scales = buf[:, :2].view("<f2").astype(np.float32)
             ok = np.isfinite(scales[:, 0]) & (scales[:, 0] > 0)
@@ -194,8 +206,11 @@ def decode_emb_batch(blobs: list[bytes | memoryview | None]) -> tuple[np.ndarray
             valid[idxs] = ok
         elif ln == EMB_BYTES_F16:
             decoded = buf.view("<f2").reshape(k, EMB_DIM).astype(np.float32)
+            ok = np.all(np.isfinite(decoded), axis=1)
+            if not np.all(ok):
+                decoded[~ok] = 0.0
             mat[idxs] = decoded
-            valid[idxs] = True
+            valid[idxs] = ok
         else:  # EMB_BYTES_I8_LEGACY (384)
             decoded = buf.view(np.int8).reshape(k, EMB_DIM).astype(np.float32) / np.float32(127.0)
             mat[idxs] = decoded

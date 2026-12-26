@@ -425,6 +425,7 @@ def extract_semantic_state(packet_text: str, max_per_bucket: int = 2) -> str:
 def build_v57_packet(
     name: str,
     raw_turns: Sequence[tuple[int, str, str]],
+    token_budget: int | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Builds a deterministic zero-LLM v5.7 continuation packet."""
     t0 = time.perf_counter()
@@ -445,7 +446,9 @@ def build_v57_packet(
     clean_full_len = sum(1 + len(str(i)) + 1 + len(r) + 2 + len(t) for i, r, t in turns) + max(0, len(turns) - 1)
     clean_full_tok = clean_full_len // 4
 
-    if clean_full_tok <= PASS_THROUGH_TOKEN_LIMIT:
+    budget_tok = int(token_budget) if (token_budget is not None and token_budget > 0) else None
+    effective_pt_limit = min(PASS_THROUGH_TOKEN_LIMIT, budget_tok) if budget_tok is not None else PASS_THROUGH_TOKEN_LIMIT
+    if clean_full_tok <= effective_pt_limit:
         clean_full_txt = "\n".join(f"#{i} {r}: {t}" for i, r, t in turns)
         ms = (time.perf_counter() - t0) * 1000.0
         return clean_full_txt, "PASS_THROUGH", {
@@ -547,6 +550,13 @@ def build_v57_packet(
     else:
         max_tl_turns, max_tl_chars = 17, 3050
 
+    max_total_chars = budget_tok * 4 if budget_tok is not None else None
+    if max_total_chars is not None:
+        est_fixed = len(anc_disp) + sum(len(r) + 3 for r in rules) + 220 + min(len(tail_ts) * 520, 1080)
+        budget_tl_chars = max(0, max_total_chars - est_fixed)
+        if budget_tl_chars < max_tl_chars:
+            max_tl_chars = budget_tl_chars
+
     selected: list[dict[str, Any]] = []
     used_ids: set[int] = set()
     for c in sorted(scored_turns, key=lambda x: -x["score"]):
@@ -645,7 +655,30 @@ def build_v57_packet(
         lines.insert(insert_at, state_line)
 
     lines = _collapse_near_dup_timeline_lines(lines)
+    if max_total_chars is not None:
+        while len("\n".join(lines)) > max_total_chars:
+            # Drop the earliest non-tail timeline line first to preserve anchor/rules/state/latest.
+            drop_at = -1
+            in_tl = False
+            tl_indices: list[int] = []
+            for i, ln in enumerate(lines):
+                if ln == "[TIMELINE]":
+                    in_tl = True
+                    continue
+                if in_tl and ln.startswith("[") and not ln.startswith("[#"):
+                    in_tl = False
+                    continue
+                if in_tl and re.match(r"^#\d+[UA]:\s+", ln):
+                    tl_indices.append(i)
+            # Keep the last timeline turn ([LATEST]) intact while shedding earlier entries.
+            if len(tl_indices) > 1:
+                drop_at = tl_indices[0]
+                del lines[drop_at]
+            else:
+                break
     pkt7 = "\n".join(lines)
+    if max_total_chars is not None and len(pkt7) > max_total_chars:
+        pkt7 = pkt7[: max(0, max_total_chars - 3)].rstrip() + ("..." if max_total_chars > 3 else "")
     ms = (time.perf_counter() - t0) * 1000.0
     v57_tok = len(pkt7) // 4
     return pkt7, "COMPRESSED_V5_7", {
@@ -661,4 +694,5 @@ def build_v57_packet(
         "turns_raw": len(raw_turns),
         "turns_clean": len(turns),
         "flips": len(flips),
+        "semantic_state": state_line,
     }

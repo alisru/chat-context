@@ -35,11 +35,13 @@ def _already_current(con, chat_id: str, mtime: float) -> bool:
 
 
 def _mark_mtime(con, chat_id: str, mtime: float, src_path: str, commit: bool = True) -> None:
-    con.execute(
-        "UPDATE chats SET src_mtime=?, src_path=? WHERE id=?",
-        (mtime, src_path, chat_id),
-    )
-    if commit:
+    from .db import CHATS_WRITE_LOCK
+    with CHATS_WRITE_LOCK:
+        con.execute(
+            "UPDATE chats SET src_mtime=?, src_path=? WHERE id=?",
+            (mtime, src_path, chat_id),
+        )
+        # Always commit per item so watchers never hold a write transaction open across multi-file I/O.
         con.commit()
 
 

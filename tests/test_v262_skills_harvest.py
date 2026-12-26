@@ -165,7 +165,7 @@ class TestV262SkillsAutoHarvest(unittest.TestCase):
         self.assertIn("skills_dir", body)
 
         tool_names = [t["name"] for t in mcp_server.TOOLS]
-        self.assertEqual(len(tool_names), 67)
+        self.assertEqual(len(tool_names), 69)
         self.assertIn("list_skills", tool_names)
 
 

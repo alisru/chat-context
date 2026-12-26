@@ -17,12 +17,14 @@ from __future__ import annotations
 import hashlib
 import html as _html
 import json
+import os
 import re
 import secrets
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 HARNESS_CHAT_ID = "local-app-harness"
@@ -206,10 +208,33 @@ def restore_canvas_version(con, canvas_id: str, version_num: int) -> dict[str, A
     if not row:
         return {"ok": False, "error": f"Version v{version_num} not found for {canvas_id}"}
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    con.execute(
-        "UPDATE canvases SET title = ?, content = ?, updated = ? WHERE id = ?",
-        (row["title"], row["content"], now, canvas_id),
-    )
+    existing_cv = con.execute("SELECT file_path FROM canvases WHERE id = ? LIMIT 1", (canvas_id,)).fetchone()
+    fp_val = str(existing_cv["file_path"] or "").strip() if existing_cv and existing_cv["file_path"] else ""
+    db_content_val = row["content"]
+    clear_fp = False
+    if fp_val:
+        from .db import _is_safe_canvas_disk_path, make_canvas_db_content
+        p_fp = Path(fp_val)
+        if _is_safe_canvas_disk_path(p_fp):
+            try:
+                tmp_fp = p_fp.with_suffix(p_fp.suffix + ".tmp")
+                tmp_fp.write_text(str(row["content"] or ""), encoding="utf-8")
+                os.replace(tmp_fp, p_fp)
+                db_content_val = make_canvas_db_content(fp_val, str(row["content"] or ""))
+            except OSError:
+                clear_fp = True
+        else:
+            clear_fp = True
+    if clear_fp:
+        con.execute(
+            "UPDATE canvases SET title = ?, content = ?, file_path = NULL, updated = ? WHERE id = ?",
+            (row["title"], db_content_val, now, canvas_id),
+        )
+    else:
+        con.execute(
+            "UPDATE canvases SET title = ?, content = ?, updated = ? WHERE id = ?",
+            (row["title"], db_content_val, now, canvas_id),
+        )
     con.commit()
     new_v = record_canvas_version(
         con,
@@ -810,6 +835,8 @@ def save_hosted_canvas(
     project_name: str = "",
     tags: Any = None,
     summary: str = "",
+    expected_doc_hash: str = "",
+    base_version_num: int = 0,
 ) -> dict[str, Any]:
     title_clean = (title or "").strip()
     if not title_clean:
@@ -879,9 +906,73 @@ def save_hosted_canvas(
 
         last_err: Exception | None = None
         vnum = 1
+        exp_doc = str(expected_doc_hash or "").strip()
+        exp_ver = int(base_version_num or 0)
         for attempt in range(6):
+            started_tx = False
             try:
                 with CHATS_WRITE_LOCK:
+                    if not con.in_transaction:
+                        con.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    # Re-read inside the write transaction so stale full saves cannot silently overwrite concurrent edits
+                    if cid and not created and (exp_doc or exp_ver):
+                        cur_row = con.execute(
+                            "SELECT content, file_path FROM canvases WHERE id = ? LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        if cur_row is not None:
+                            try:
+                                from .db import resolve_canvas_content
+                                cur_body = str(resolve_canvas_content(cur_row["file_path"], cur_row["content"]) or "")
+                            except Exception:
+                                cur_body = str(cur_row["content"] or "")
+                            cur_hash = compute_content_hash(cur_body)
+                            tbl_v = _cv_versions_table(con)
+                            vrow = con.execute(
+                                f"SELECT version_num FROM {tbl_v} WHERE canvas_id = ? ORDER BY version_num DESC LIMIT 1",
+                                (cid,),
+                            ).fetchone()
+                            cur_vnum = int(vrow[0]) if vrow and vrow[0] is not None else 0
+                            if exp_doc and exp_doc != cur_hash:
+                                if started_tx and con.in_transaction:
+                                    con.rollback()
+                                return {
+                                    "ok": False,
+                                    "conflict": True,
+                                    "reason": "hash_mismatch",
+                                    "error": f"Hash mismatch: canvas '{cid}' changed (expected {exp_doc}, actual {cur_hash}).",
+                                    "actual_hash": cur_hash,
+                                    "current_version_num": cur_vnum,
+                                }
+                            if exp_ver and cur_vnum and cur_vnum != exp_ver:
+                                if started_tx and con.in_transaction:
+                                    con.rollback()
+                                return {
+                                    "ok": False,
+                                    "conflict": True,
+                                    "reason": "version_mismatch",
+                                    "error": f"Version mismatch: canvas '{cid}' is at v{cur_vnum}, expected v{exp_ver}.",
+                                    "actual_hash": cur_hash,
+                                    "current_version_num": cur_vnum,
+                                }
+                            prev_content = cur_body
+                    _prev_fp_row = con.execute("SELECT file_path FROM canvases WHERE id = ? LIMIT 1", (cid,)).fetchone()
+                    _existing_fp = str(_prev_fp_row["file_path"] or "").strip() if _prev_fp_row and _prev_fp_row["file_path"] else ""
+                    _db_text_val = text
+                    _keep_fp: str | None = None
+                    if _existing_fp:
+                        from .db import _is_safe_canvas_disk_path, make_canvas_db_content
+                        _p_ex = Path(_existing_fp)
+                        if _is_safe_canvas_disk_path(_p_ex):
+                            try:
+                                _tmp_ex = _p_ex.with_suffix(_p_ex.suffix + ".tmp")
+                                _tmp_ex.write_text(text, encoding="utf-8")
+                                os.replace(_tmp_ex, _p_ex)
+                                _db_text_val = make_canvas_db_content(_existing_fp, text)
+                                _keep_fp = _existing_fp
+                            except OSError:
+                                _keep_fp = None
                     con.execute(
                         """
                         INSERT INTO canvases (id, chat_id, title, content, type, file_path, workspace, updated)
@@ -890,10 +981,11 @@ def save_hosted_canvas(
                             title = excluded.title,
                             content = excluded.content,
                             type = excluded.type,
+                            file_path = ?,
                             workspace = excluded.workspace,
                             updated = excluded.updated
                         """,
-                        (cid, host_chat_id, title_clean, text, resolved_type, ws, now),
+                        (cid, host_chat_id, title_clean, _db_text_val, resolved_type, ws, now, _keep_fp),
                     )
                     if proj_clean or norm_tags or summary_clean:
                         set_parts: list[str] = []
@@ -926,17 +1018,19 @@ def save_hosted_canvas(
                         editor_chat_id=(chat_id or (host_chat_id if host_chat_id != HARNESS_CHAT_ID else "")),
                         commit=False,
                     )
-                    con.commit()
+                    if started_tx and con.in_transaction:
+                        con.commit()
                 last_err = None
                 break
             except _sqlite3.OperationalError as exc:
                 last_err = exc
-                if "locked" not in str(exc).lower() or attempt == 5:
+                if started_tx and con.in_transaction:
+                    try:
+                        con.rollback()
+                    except Exception:
+                        pass
+                if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or attempt == 5:
                     raise
-                try:
-                    con.rollback()
-                except Exception:
-                    pass
                 time.sleep(0.08 * (2 ** attempt))
         if last_err is not None:
             raise last_err
@@ -2766,7 +2860,7 @@ if (diffBtn && diffModal) {{
     a.href = URL.createObjectURL(blob);
     a.download = `${{STATE.id}}.patch`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }});
 }}
 </script>
@@ -3117,7 +3211,9 @@ function renderActivity(events) {
   });
 }
 
+let _lastCpSig = "";
 async function pollStatus() {
+  if (document.hidden) return;
   try {
     const res = await fetch("/api/control-panel/status", { cache: "no-store" });
     if (!res.ok) return;
@@ -3133,9 +3229,13 @@ async function pollStatus() {
     const tpill = document.getElementById("tunnel-pill");
     tpill.textContent = data.tunnel_detected ? ("Tunnel: " + base.replace(/^https?:\\/\\//, "")) : "Local :8767";
 
-    allCanvases = data.recent_canvases || [];
-    renderList();
-    renderActivity(data.activity || []);
+    const nextSig = JSON.stringify([data.active_event?.seq, (data.recent_canvases || []).length, (data.recent_canvases || [])[0]?.updated, (data.activity || []).length]);
+    if (nextSig !== _lastCpSig) {
+      _lastCpSig = nextSig;
+      allCanvases = data.recent_canvases || [];
+      renderList();
+      renderActivity(data.activity || []);
+    }
 
     const evt = data.active_event;
     if (evt && evt.seq && evt.seq > lastSeenSeq) {

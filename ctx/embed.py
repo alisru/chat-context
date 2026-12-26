@@ -555,12 +555,20 @@ def lookup_chunk_embeddings_cache(con, shas: list[bytes]) -> dict[bytes, bytes]:
     return found
 
 
-def delete_chat_chunks(con, chat_id: str) -> None:
+def delete_chat_chunks(
+    con,
+    chat_id: str,
+    *,
+    has_ce: bool | None = None,
+    has_fts: bool | None = None,
+    has_chunk_hashes: bool | None = None,
+) -> None:
     """Incrementally remove a chat's chunks across chunks_fts, chunk_embeddings, chunk_hashes, and chunks."""
-    has_ce = (
-        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
-        is not None
-    )
+    if has_ce is None:
+        has_ce = (
+            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
+            is not None
+        )
     if has_ce:
         old_rows = con.execute(
             "SELECT c.id, c.text, c.chat_id, COALESCE(ce.emb, c.emb) "
@@ -574,10 +582,11 @@ def delete_chat_chunks(con, chat_id: str) -> None:
             (chat_id,),
         ).fetchall()
     if old_rows:
-        has_fts = (
-            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
-            is not None
-        )
+        if has_fts is None:
+            has_fts = (
+                con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
+                is not None
+            )
         texts: dict[int, str] = {}
         empty_ids: list[int] = []
         for r in old_rows:
@@ -603,7 +612,12 @@ def delete_chat_chunks(con, chat_id: str) -> None:
         id_params = [(int(r[0]),) for r in old_rows]
         if has_ce:
             con.executemany("DELETE FROM chunk_embeddings WHERE chunk_id=?", id_params)
-        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_hashes'").fetchone():
+        if has_chunk_hashes is None:
+            has_chunk_hashes = (
+                con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_hashes'").fetchone()
+                is not None
+            )
+        if has_chunk_hashes:
             con.executemany("DELETE FROM chunk_hashes WHERE chunk_id=?", id_params)
         con.execute("DELETE FROM chunks WHERE chat_id=?", (chat_id,))
 
@@ -614,15 +628,22 @@ def insert_chat_chunks(
     chs: list[str],
     cvecs: np.ndarray,
     spans: list[tuple[int, int, int, int]] | None = None,
+    *,
+    has_ce: bool | None = None,
+    has_fts: bool | None = None,
+    has_chunk_hashes: bool | None = None,
+    has_span_cols: bool | None = None,
 ) -> None:
     """Incrementally insert a chat's chunks into chunks (388B int8_sym_v1 emb or chunk_embeddings) and chunks_fts."""
-    delete_chat_chunks(con, chat_id)
-    cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)").fetchall()}
-    has_span_cols = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
-    has_ce = (
-        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
-        is not None
-    )
+    if has_ce is None:
+        has_ce = (
+            con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'").fetchone()
+            is not None
+        )
+    if has_span_cols is None:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)").fetchall()}
+        has_span_cols = {"m_start", "c_start", "m_end", "c_end"}.issubset(cols)
+    delete_chat_chunks(con, chat_id, has_ce=has_ce, has_fts=has_fts, has_chunk_hashes=has_chunk_hashes)
     use_spans = False
     if has_span_cols and spans is not None and len(spans) == len(chs) and len(chs) > 0:
         row_chk = con.execute(
@@ -709,9 +730,18 @@ def embed_pending(con, progress=None, on_batch=None):
 
         from .db import CHATS_WRITE_LOCK
         with CHATS_WRITE_LOCK:
+            _tbls = {str(x[0]) for x in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            _h_ce = "chunk_embeddings" in _tbls
+            _h_fts = "chunks_fts" in _tbls
+            _h_ch = "chunk_hashes" in _tbls
+            _c_cols = {x[1] for x in con.execute("PRAGMA table_info(chunks)").fetchall()}
+            _h_span = {"m_start", "c_start", "m_end", "c_end"}.issubset(_c_cols)
             for cid, chs, sp, c_shas in slices:
                 cvecs, _valid = decode_emb_batch([cached_blobs[sh] for sh in c_shas])
-                insert_chat_chunks(con, cid, chs, cvecs, spans=sp)
+                insert_chat_chunks(
+                    con, cid, chs, cvecs, spans=sp,
+                    has_ce=_h_ce, has_fts=_h_fts, has_chunk_hashes=_h_ch, has_span_cols=_h_span,
+                )
                 mean = cvecs.mean(axis=0)
                 mean_norm = float(np.linalg.norm(mean))
                 if np.isfinite(mean_norm) and mean_norm > 1e-9:
@@ -734,8 +764,6 @@ def embed_pending(con, progress=None, on_batch=None):
                 on_batch()
 
     for n, r in enumerate(rows):
-        if progress is not None:
-            progress["done"] = n
         cid = r["id"]
         title = r["title"] or ""
         msgs = con.execute(
@@ -752,6 +780,9 @@ def embed_pending(con, progress=None, on_batch=None):
                 delete_chat_chunks(con, cid)
                 con.execute("UPDATE chats SET emb=? WHERE id=?", (b"", cid))
                 con.commit()
+            embedded_count += 1
+            if progress is not None:
+                progress["done"] = embedded_count
             continue
         pending_items.append((cid, chunks, spans))
         pending_chunks_total += len(chunks)
@@ -767,12 +798,14 @@ def embed_pending(con, progress=None, on_batch=None):
         if has_cache_tbl:
             cache_cnt = int(con.execute("SELECT count(*) FROM chunk_emb_cache").fetchone()[0])
             if cache_cnt > _CHUNK_CACHE_MAX:
-                con.execute(
-                    "DELETE FROM chunk_emb_cache WHERE rowid IN "
-                    "(SELECT rowid FROM chunk_emb_cache ORDER BY ts ASC LIMIT ?)",
-                    (_CHUNK_CACHE_PRUNE,),
-                )
-                con.commit()
+                from .db import CHATS_WRITE_LOCK
+                with CHATS_WRITE_LOCK:
+                    con.execute(
+                        "DELETE FROM chunk_emb_cache WHERE rowid IN "
+                        "(SELECT rowid FROM chunk_emb_cache ORDER BY ts ASC LIMIT ?)",
+                        (_CHUNK_CACHE_PRUNE,),
+                    )
+                    con.commit()
     except Exception:
         pass
     if progress is not None:

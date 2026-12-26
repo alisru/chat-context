@@ -258,6 +258,59 @@ class TestSelfDevAndGitCheckpoints(unittest.TestCase):
         self.assertFalse(_check_tier_permission("canvases", "git_push", {})[0])
         self.assertFalse(_check_tier_permission("chats", "git_push", {})[0])
 
+    def test_git_commit_selective_files_and_guards(self):
+        from ctx.self_dev import git_commit
+
+        subprocess.run(["git", "init"], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(self.repo), check=True)
+        (self.repo / "keep_old.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo / "drop_me.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=str(self.repo), check=True, capture_output=True)
+
+        # Validation guards: empty list, non-list, traversal, .git, root
+        self.assertFalse(git_commit(self.repo, message="bad", files=[])["ok"])
+        self.assertFalse(git_commit(self.repo, message="bad", files="hello.py")["ok"])  # type: ignore[arg-type]
+        self.assertFalse(git_commit(self.repo, message="bad", files=["../outside.py"])["ok"])
+        self.assertFalse(git_commit(self.repo, message="bad", files=[".git/config"])["ok"])
+        self.assertFalse(git_commit(self.repo, message="bad", files=["."])["ok"])
+
+        # Prepare: modify hello.py + keep_old.py (pre-staged), add new_a.py + new_b.py, delete drop_me.py
+        (self.repo / "hello.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        (self.repo / "keep_old.py").write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "keep_old.py"], cwd=str(self.repo), check=True)
+        (self.repo / "new_a.py").write_text("a = 1\n", encoding="utf-8")
+        (self.repo / "new_b.py").write_text("b = 1\n", encoding="utf-8")
+        (self.repo / "drop_me.py").unlink()
+
+        # Commit ONLY hello.py, new_a.py, and deleted drop_me.py (leaving staged keep_old.py + untracked new_b.py)
+        res = git_commit(self.repo, message="selective", files=["hello.py", "new_a.py", "drop_me.py"])
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["committed"])
+        self.assertFalse(res["clean"])
+        self.assertEqual(res["files"], ["hello.py", "new_a.py", "drop_me.py"])
+
+        show = subprocess.run(["git", "show", "--name-only", "--format=", "HEAD"], cwd=str(self.repo), check=True, capture_output=True, text=True)
+        committed_names = {ln.strip() for ln in show.stdout.splitlines() if ln.strip()}
+        self.assertEqual(committed_names, {"hello.py", "new_a.py", "drop_me.py"})
+
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(self.repo), check=True, capture_output=True, text=True)
+        self.assertIn("M  keep_old.py", st.stdout)
+        self.assertIn("?? new_b.py", st.stdout)
+
+        # Clean path with no changes reports committed=False and clean=False
+        noop = git_commit(self.repo, message="noop", files=["hello.py"])
+        self.assertTrue(noop["ok"])
+        self.assertFalse(noop["committed"])
+        self.assertFalse(noop["clean"])
+
+        # Absolute path inside repo works; omitting files commits everything remaining
+        full_res = git_commit(self.repo, message="rest")
+        self.assertTrue(full_res["ok"], full_res)
+        self.assertTrue(full_res["committed"])
+        self.assertTrue(full_res["clean"])
+
     def test_create_if_missing_atomic_and_guards(self):
         from ctx.self_dev import patch_local_file, save_self_dev_config
 

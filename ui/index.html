@@ -214,6 +214,65 @@
     border-left:2px solid var(--acc); padding:6px 8px; border-radius:4px;
   }
   .setup-modal-body > * { flex-shrink:0; }
+  /* ── Native Tab Manager Section (#view-tabs) ── */
+  .tm-split { display:grid; grid-template-columns:272px 1fr; flex:1; min-height:0; overflow:hidden; }
+  .tm-side { display:flex; flex-direction:column; border-right:1px solid var(--line); background:#0f1523; min-height:0; overflow:hidden; }
+  .tm-side-head { padding:9px 10px; border-bottom:1px solid var(--line); font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:#64748b; display:flex; justify-content:space-between; align-items:center; }
+  .tm-win-list { flex:1; overflow-y:auto; padding:6px; display:flex; flex-direction:column; gap:4px; }
+  .tm-win-row { background:#141c2c; border:1px solid #222e46; border-radius:7px; padding:7px 8px; cursor:pointer; display:flex; flex-direction:column; gap:4px; color:#e2e8f0; transition:border-color 0.12s, background 0.12s; }
+  .tm-win-row:hover { border-color:var(--acc); background:#182236; }
+  .tm-win-row.active { background:#1a2b44; border-color:#38bdf8; }
+  .tm-win-top { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+  .tm-win-name { font-size:12.5px; font-weight:600; color:#f1f5f9; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .tm-win-meta { display:flex; flex-wrap:wrap; gap:5px; font-size:10.5px; color:#94a3b8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .tm-win-acts { display:flex; gap:3px; flex-shrink:0; }
+  .tm-mini-btn { background:#0b101b; border:1px solid #2b384e; color:#cbd5e1; padding:1px 5px; border-radius:4px; font-size:10.5px; cursor:pointer; line-height:1.3; }
+  .tm-mini-btn:hover { border-color:var(--acc); color:#fff; background:#1c2942; }
+  .tm-mini-btn.danger:hover { border-color:#f87171; color:#fecaca; background:#3a161b; }
+  .tm-main { display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden; background:var(--bg); }
+  .tm-filter-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:8px 12px; background:#0f1523; border-bottom:1px solid var(--line); flex-shrink:0; }
+  .tm-filter-bar input, .tm-filter-bar select, .tm-bulk-bar input, .tm-bulk-bar select, .tm-rule-form input, .tm-rule-form select { background:var(--bg); border:1px solid var(--line); color:var(--text); padding:5px 8px; border-radius:6px; font-size:12px; }
+  .tm-chips { display:flex; flex-wrap:wrap; gap:4px; }
+  .tm-chip { background:#111827; border:1px solid #26334a; color:#94a3b8; padding:3px 8px; border-radius:999px; font-size:11px; font-weight:600; cursor:pointer; }
+  .tm-chip:hover { border-color:var(--acc); color:#e2e8f0; }
+  .tm-chip.active { background:#162c46; border-color:#38bdf8; color:#7dd3fc; }
+  .tm-bulk-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 12px; background:#121928; border-bottom:1px solid var(--line); font-size:12px; flex-shrink:0; }
+  .tm-list { flex:1; overflow-y:auto; padding:8px 12px; display:flex; flex-direction:column; gap:5px; }
+  .tm-row { display:grid; grid-template-columns:auto 1fr auto; gap:10px; align-items:flex-start; background:#101624; border:1px solid #1f2b40; border-radius:8px; padding:8px 10px; transition:border-color 0.12s, background 0.12s; }
+  .tm-row:hover { border-color:#334a6b; background:#131b2c; }
+  .tm-row.sleeping { opacity:0.78; }
+  .tm-row.selected { border-color:#38bdf8; background:#142238; }
+  .tm-row.dup { border-left:3.5px solid var(--dup-color, #f59e0b); }
+  .tm-row-body { min-width:0; display:flex; flex-direction:column; gap:3px; }
+  .tm-row-title-line { display:flex; align-items:center; gap:6px; min-width:0; }
+  .tm-active-dot { width:7px; height:7px; border-radius:50%; background:#38bdf8; flex-shrink:0; box-shadow:0 0 6px #38bdf8; }
+  .tm-row-title { font-size:13px; font-weight:600; color:#f1f5f9; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tm-row-url { font-size:11px; color:#64748b; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .tm-badges { display:flex; flex-wrap:wrap; gap:4px; align-items:center; margin-top:2px; }
+  .tm-pill { font-size:10px; font-weight:700; padding:1px 6px; border-radius:4px; border:1px solid #2c3a52; background:#162033; color:#cbd5e1; white-space:nowrap; letter-spacing:0.02em; }
+  .tm-pill.awake { color:#34d399; border-color:rgba(52,211,153,0.4); background:rgba(52,211,153,0.08); }
+  .tm-pill.sleep { color:#94a3b8; border-color:#334155; background:#0f172a; }
+  .tm-pill.web { color:#38bdf8; border-color:rgba(56,189,248,0.4); background:rgba(56,189,248,0.09); }
+  .tm-pill.ai { color:#c084fc; border-color:rgba(192,132,252,0.4); background:rgba(192,132,252,0.1); }
+  .tm-pill.dup { cursor:pointer; }
+  .tm-pill.win { color:#93c5fd; border-color:#263b5c; background:#0f1829; cursor:pointer; font-weight:600; }
+  .tm-pill.proj { color:#fde68a; border-color:rgba(251,191,36,0.35); background:rgba(251,191,36,0.08); font-weight:600; }
+  .tm-row-acts { display:flex; flex-wrap:wrap; gap:4px; align-items:center; justify-content:flex-end; flex-shrink:0; }
+  .tm-status-bar { font-size:11.5px; color:#7dd3fc; padding:0 4px; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tm-card-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(360px, 1fr)); gap:12px; padding:14px; }
+  .tm-section-pad { padding:14px; display:flex; flex-direction:column; gap:12px; }
+  .tm-dup-card { background:#101624; border:1px solid var(--line); border-left:4px solid var(--dup-color, #f59e0b); border-radius:9px; padding:11px 12px; display:flex; flex-direction:column; gap:8px; }
+  .tm-dup-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .tm-sub-list { display:flex; flex-direction:column; gap:4px; max-height:240px; overflow-y:auto; padding-right:2px; }
+  .tm-sub-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:5px 8px; background:#0b101b; border:1px solid #1e293b; border-radius:6px; font-size:11.5px; }
+  .tm-split-2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; padding:14px; flex:1; min-height:0; overflow:auto; }
+  @media (max-width:960px) { .tm-split-2 { grid-template-columns:1fr; } .tm-split { grid-template-columns:220px 1fr; } }
+  .tm-hist-item { background:#0b101b; border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:7px 9px; display:flex; flex-direction:column; gap:4px; font-size:12px; }
+  .tm-hist-item.close { border-left-color:#f87171; }
+  .tm-hist-item.group { border-left-color:#a78bfa; }
+  .tm-hist-item.staged { border-left-color:#fbbf24; }
+  .tm-hist-item.undone { opacity:0.55; }
+  .tm-rule-form { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -269,6 +328,10 @@
     </button>
     <button type="button" class="rail-btn" data-nav="canvases" title="Canvases, Hosted HTML Apps &amp; Live MCP Activity">
       <span class="rail-ico">🎨</span><span>Canvases</span>
+    </button>
+    <button type="button" class="rail-btn" data-nav="tabs" title="Tab Manager, Duplicates, Project Groups, Saved Windows &amp; Spatial Landscape" style="position:relative;">
+      <span class="rail-ico">🗂️</span><span>Tabs</span>
+      <span id="rail-tabs-badge" style="display:none;position:absolute;top:4px;right:6px;background:#38bdf8;color:#0b1120;font-size:10px;font-weight:700;padding:0 5px;border-radius:999px;line-height:15px;">0</span>
     </button>
     <button type="button" class="rail-btn" id="btn-projects-board" data-nav="projects" title="Kanban Board, Open Loops Queue &amp; Orphan Canvases">
       <span class="rail-ico">📋</span><span>Projects</span>
@@ -421,9 +484,182 @@
             <strong style="color:#f1f5f9;font-size:15px;">Pick a Canvas or HTML App on the left</strong>
             <p style="margin-top:6px;">Every Canvas, Live HTML App, Markdown spec, and MCP-saved document renders directly inside this window with live auto-reload.</p>
           </div>
-          <iframe id="cv-shell-frame" class="sv-iframe" sandbox="allow-scripts" style="display:none;"></iframe>
+          <iframe id="cv-shell-frame" class="sv-iframe" style="display:none;"></iframe>
         </div>
       </div>
+    </div>
+
+    <!-- 2b. TAB MANAGER (Virtual Tab Landscape primary view + Duplicates/Groups/Saved/History/Rules/Optional List) -->
+    <div class="shell-view" id="view-tabs">
+      <div class="sv-bar">
+        <strong>🗂️ Tab Manager</strong>
+        <div class="sv-tabs" id="tm-subtabs">
+          <button type="button" class="sv-tab active" data-sub="landscape">Landscape</button>
+          <button type="button" class="sv-tab" data-sub="dups">Duplicates</button>
+          <button type="button" class="sv-tab" data-sub="groups">Project Groups</button>
+          <button type="button" class="sv-tab" data-sub="saved">Saved Windows</button>
+          <button type="button" class="sv-tab" data-sub="history">History &amp; Rules</button>
+          <button type="button" class="sv-tab" data-sub="manager">List</button>
+        </div>
+        <span class="rt-pill" id="tm-stats-pill">— tabs</span>
+        <span id="tm-status-msg" class="tm-status-bar"></span>
+        <div style="margin-left:auto;display:flex;gap:5px;flex-wrap:wrap;">
+          <button type="button" class="rt-btn" id="tm-btn-refresh" title="Refresh live browser tabs &amp; saved snapshots">↻ Refresh</button>
+          <button type="button" class="rt-btn" id="tm-btn-undo" title="Undo last tab operation (25-step extension stack)">↩ Undo</button>
+          <button type="button" class="rt-btn amber" id="tm-btn-reload-ext" title="Remotely reload the Chrome/Brave extension">⟳ Reload Ext</button>
+          <button type="button" class="rt-btn blue" id="tm-btn-popout" title="Open Virtual Tab Landscape in its own standalone desktop window">Pop Out ↗</button>
+        </div>
+      </div>
+
+      <!-- Sub-pane 1 (DEFAULT): Virtual Tab Landscape Canvas -->
+      <div class="sv-pane active" id="tm-pane-landscape" style="overflow:hidden;">
+        <iframe id="tm-landscape-frame" class="sv-iframe" data-src="/tabs"></iframe>
+      </div>
+
+      <!-- Sub-pane 2: Optional List View -->
+      <div class="sv-pane" id="tm-pane-manager" style="overflow:hidden;">
+        <div class="tm-split">
+          <div class="tm-side">
+            <div class="tm-side-head">
+              <span>Browser Windows</span>
+              <span id="tm-win-count-lbl">0</span>
+            </div>
+            <div class="tm-win-list" id="tm-win-list">
+              <p class="dim" style="padding:8px;font-size:12px;">Loading open windows...</p>
+            </div>
+          </div>
+          <div class="tm-main">
+            <div class="tm-filter-bar">
+              <input id="tm-search" placeholder="Filter by title, URL, domain, chat ID, or tag..." style="flex:1 1 210px;min-width:160px;">
+              <div class="tm-chips" id="tm-filter-chips">
+                <button type="button" class="tm-chip active" data-tmfilter="all">All</button>
+                <button type="button" class="tm-chip" data-tmfilter="awake">Awake</button>
+                <button type="button" class="tm-chip" data-tmfilter="sleeping">Sleeping</button>
+                <button type="button" class="tm-chip" data-tmfilter="ai">AI Chats</button>
+                <button type="button" class="tm-chip" data-tmfilter="web">Web</button>
+                <button type="button" class="tm-chip" data-tmfilter="dup">Duplicates</button>
+                <button type="button" class="tm-chip" data-tmfilter="blank">Blank</button>
+              </div>
+              <select id="tm-sort" title="Sort tabs">
+                <option value="window">Sort: Window Order</option>
+                <option value="title">Sort: Title A-Z</option>
+                <option value="awake">Sort: Awake First</option>
+                <option value="domain">Sort: Domain</option>
+                <option value="dup">Sort: Duplicates First</option>
+              </select>
+            </div>
+            <div class="tm-bulk-bar">
+              <button type="button" class="rt-btn" id="tm-sel-visible">Select Visible</button>
+              <button type="button" class="rt-btn" id="tm-sel-clear">Clear</button>
+              <span class="dim" id="tm-sel-count">0 selected</span>
+              <span style="width:1px;height:18px;background:var(--line);margin:0 2px;"></span>
+              <select id="tm-bulk-target-win" title="Destination window"><option value="">Move to window...</option></select>
+              <button type="button" class="rt-btn blue" id="tm-bulk-move">Move</button>
+              <input id="tm-bulk-group-name" placeholder="Tab group name..." style="width:155px;">
+              <button type="button" class="rt-btn" id="tm-bulk-group" style="border-color:rgba(192,132,252,0.5);color:#d8b4fe;">Group</button>
+              <button type="button" class="rt-btn red" id="tm-bulk-close" style="margin-left:auto;">Close Selected</button>
+            </div>
+            <div class="tm-list" id="tm-tab-list">
+              <p class="dim" style="padding:12px;">Click Refresh or wait for live tabs to load...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-pane 2: Duplicates & Blank Cleanup -->
+      <div class="sv-pane" id="tm-pane-dups">
+        <div class="tm-filter-bar" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">Duplicate Groups &amp; Blank/Utility Tabs</strong>
+            <span class="rt-pill" id="tm-dup-summary">0 dup groups</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="rt-btn amber" id="tm-btn-clean-dups">Close Duplicate Extras (Keep 1 Best)</button>
+            <button type="button" class="rt-btn red" id="tm-btn-clean-blanks">Close Blank / Utility Tabs</button>
+          </div>
+        </div>
+        <div class="tm-section-pad" id="tm-dups-body">
+          <p class="dim">Loading duplicates...</p>
+        </div>
+      </div>
+
+      <!-- Sub-pane 3: Project Groups -->
+      <div class="sv-pane" id="tm-pane-groups">
+        <div class="tm-filter-bar" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">Auto-Grouped Project Buckets</strong>
+            <span class="dim" style="font-size:11.5px;">Uses custom rules from History &amp; Rules first, then built-in project/domain matching.</span>
+          </div>
+          <button type="button" class="rt-btn" id="tm-btn-edit-rules-jump">Edit Rules →</button>
+        </div>
+        <div class="tm-card-grid" id="tm-groups-body">
+          <p class="dim">Loading project groups...</p>
+        </div>
+      </div>
+
+      <!-- Sub-pane 4: Saved Windows -->
+      <div class="sv-pane" id="tm-pane-saved">
+        <div class="tm-filter-bar" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">Archived Windows</strong>
+            <span class="dim" style="font-size:11.5px;">Stored in <code>data/saved_windows.json</code></span>
+          </div>
+          <label class="rt-check" style="font-size:12px;color:#cbd5e1;">
+            <input type="checkbox" id="tm-keep-snapshot"> Keep snapshot after Restore
+          </label>
+        </div>
+        <div class="tm-card-grid" id="tm-saved-body">
+          <p class="dim">Loading saved windows...</p>
+        </div>
+      </div>
+
+      <!-- Sub-pane 5: History & Custom Rules -->
+      <div class="sv-pane" id="tm-pane-history">
+        <div class="tm-split-2">
+          <div class="sv-card" style="min-height:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <div class="sv-card-title">↩ Action History &amp; Undo Log</div>
+                <div class="sv-card-desc">Shared 25-step log with the Spatial Landscape (<code>vtl_action_history_v1</code>).</div>
+              </div>
+              <div style="display:flex;gap:5px;">
+                <button type="button" class="rt-btn blue" id="tm-hist-undo-ext">Undo Last (Ext)</button>
+                <button type="button" class="rt-btn" id="tm-hist-clear">Clear Log</button>
+              </div>
+            </div>
+            <div id="tm-history-list" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;overflow-y:auto;max-height:64vh;"></div>
+          </div>
+          <div class="sv-card" style="min-height:0;">
+            <div>
+              <div class="sv-card-title">🏷️ Custom Tag / Project Rules</div>
+              <div class="sv-card-desc">Route any keyword or domain to a project bucket in both Manager UI and Landscape Canvas (<code>vtl_custom_rules_v1</code>).</div>
+            </div>
+            <form class="tm-rule-form" id="tm-rule-form">
+              <input id="tm-rule-pattern" placeholder="keyword or domain (e.g. council, rust-lang)" style="flex:1 1 160px;" required>
+              <select id="tm-rule-field" title="Where to match">
+                <option value="both">Title or URL</option>
+                <option value="domain">Domain only</option>
+                <option value="title">Title only</option>
+              </select>
+              <select id="tm-rule-project" title="Target project bucket">
+                <option value="welfare|Welfare Survey & ReciproCity|green">Welfare Survey &amp; ReciproCity</option>
+                <option value="chat-context|Chat Context & Dev|blue">Chat Context &amp; Dev</option>
+                <option value="orbcat|ORBCAT & Bible|purple">ORBCAT &amp; Bible</option>
+                <option value="vft|VFT & Value Physics|cyan">VFT &amp; Value Physics</option>
+                <option value="geopolitics|Geopolitics & Econ|red">Geopolitics &amp; Econ</option>
+                <option value="games|Games & Experiments|orange">Games &amp; Experiments</option>
+                <option value="web-dev|Web: Dev & GitHub|blue">Web: Dev &amp; GitHub</option>
+                <option value="web-docs|Web: Docs & Reference|cyan">Web: Docs &amp; Reference</option>
+                <option value="web-media|Web: Media & Social|pink">Web: Media &amp; Social</option>
+                <option value="cleanup|Cleanup (Dup / Blank)|grey">Cleanup (Dup / Blank)</option>
+              </select>
+              <button type="submit" class="rt-btn green">+ Add Rule</button>
+            </form>
+            <div id="tm-rules-list" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;overflow-y:auto;max-height:56vh;"></div>
+          </div>
+        </div>
+      </div>
+
     </div>
 
     <!-- 3. PROJECTS & TRIAGE (Kanban Board + Open Loops + Orphan Canvases) -->
@@ -898,7 +1134,14 @@ const post = (p, b, opts = {}) => api(p, { method:'POST', headers:{'Content-Type
 let initialLoadDone = false;
 async function load() {
   try {
-    data = await (await api('/api/tree')).json();
+    const raw = await (await api('/api/tree?compact=1')).json();
+    if (!Array.isArray(raw.all)) {
+      const merged = [...(raw.unsorted || [])];
+      (raw.topics || []).forEach(t => { if (Array.isArray(t.chats)) merged.push(...t.chats); });
+      merged.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+      raw.all = merged;
+    }
+    data = raw;
     initialLoadDone = true;
     renderList();
   } catch (e) {
@@ -965,7 +1208,29 @@ function renderList() {
   if (view === 'recent') {
     (data.recent || []).forEach(c => box.append(chatRow(c)));
   } else if (view === 'all') {
-    (data.all || []).forEach(c => box.append(chatRow(c)));
+    const allList = data.all || [];
+    const ALL_PAGE = 80;
+    let shown = Math.min(allList.length, ALL_PAGE);
+    const listWrap = el('div');
+    const appendSlice = (from, to) => {
+      for (let i = from; i < to && i < allList.length; i++) {
+        listWrap.append(chatRow(allList[i]));
+      }
+    };
+    appendSlice(0, shown);
+    box.append(listWrap);
+    if (shown < allList.length) {
+      const moreBtn = el('button', 'sec', `Show more (${allList.length - shown} remaining)`);
+      moreBtn.style.cssText = 'width:100%;margin:6px 0;padding:6px;font-size:11px;';
+      moreBtn.onclick = () => {
+        const next = Math.min(allList.length, shown + ALL_PAGE);
+        appendSlice(shown, next);
+        shown = next;
+        if (shown >= allList.length) moreBtn.remove();
+        else moreBtn.textContent = `Show more (${allList.length - shown} remaining)`;
+      };
+      box.append(moreBtn);
+    }
   } else {
     // Semantic Topics Sorting
     let sortedTopics = [...(data.topics || [])];
@@ -996,7 +1261,7 @@ function renderList() {
         const pk = el('button', null, 'pack');
         pk.onclick = async e => {
           e.stopPropagation();
-          copyPack({ topic_id: t.id, query: $('#pq').value });
+          copyPack({ topic_id: t.id, query: $('#pq').value, max_chars: 6000 });
         };
         rightBadges.append(pk);
         h.ondblclick = async () => {
@@ -1957,8 +2222,20 @@ async function renderChat(c, signal) {
   };
   let expandCanvasesTo = null;
   let chatMsgOrder = (localStorage.getItem('cc_chat_msg_order') === 'newest') ? 'newest' : 'oldest';
-  // Pre-scan latest slice so inline canvas badges populate consistently
-  msgsList.slice(Math.max(0, msgsList.length - CHAT_MSG_CHUNK)).forEach(x => buildMsgEl(x));
+  // Pre-scan the initially visible slice (respecting order) so inline canvas badges match
+  const _initOrdered = (chatMsgOrder === 'newest') ? msgsList.slice().reverse() : msgsList;
+  const _scanCanvasesForMsgs = (slice) => {
+    const cvs = c.canvases || [];
+    if (!cvs.length) return;
+    slice.forEach(x => {
+      const txt = String(x.text || '');
+      cvs.forEach(cv => {
+        if (!cv || !cv.id) return;
+        if ((cv.title && txt.includes(cv.title)) || txt.includes(cv.id)) referencedCanvases.add(cv.id);
+      });
+    });
+  };
+  _scanCanvasesForMsgs(_initOrdered.slice(0, CHAT_MSG_CHUNK));
 
   const mountChunkedMessages = (target) => {
     const msgWrap = el('div', 'chat-msgs-wrap');
@@ -2487,7 +2764,7 @@ async function renderChat(c, signal) {
             cpBtn.textContent = '⏳ Copying…';
             try {
               const targetCid = isCanvas ? it.chat_id : it.id;
-              const txt = await (await post('/api/pack', { chat_ids: [targetCid], max_chars: 16000 })).text();
+              const txt = await (await post('/api/pack', { chat_ids: [targetCid], max_chars: 6000 })).text();
               await copyToClipboard(txt);
               flashButtonText(cpBtn, '✓ Copied!', '📋 Copy Source', 1500);
             } catch (e) {
@@ -3109,7 +3386,8 @@ async function doSearch(query, append = false) {
 
 async function copyPack(body) {
   try {
-    const txt = await (await post('/api/pack', body)).text();
+    const payload = { max_chars: 6000, ...(body || {}) };
+    const txt = await (await post('/api/pack', payload)).text();
     await copyToClipboard(txt);
     $('#status').textContent = `copied ${txt.length} chars`;
   } catch (e) {
@@ -3198,7 +3476,7 @@ async function poll() {
     pollTimer = null;
   }
   if (document.hidden) {
-    pollTimer = setTimeout(poll, 3000);
+    pollTimer = null;
     return;
   }
   pollInFlight = true;
@@ -3549,9 +3827,9 @@ load().then(() => {
 
       <div style="padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;">
         <div style="font-weight:600;margin-bottom:4px;">🔑 Read-Only Public Share Keys (MCP &amp; API)</div>
-        <div style="color:#94a3b8;font-size:12px;margin-bottom:8px;">Create scoped, strictly <b>read-only</b> keys to share your canvases via MCP (<code>/mcp/readonly?token=...</code>), Public REST API (<code>/api/public/canvases</code>), or Web Viewer (<code>/public</code>). Guests can never edit, upload, or access unscoped data.</div>
+        <div style="color:#94a3b8;font-size:12px;margin-bottom:8px;">Create scoped, strictly <b>read-only</b> keys to share your canvases via MCP (<code>/mcp/readonly?token=...</code>), Public REST API (<code>/api/public/canvases</code>), or Web Viewer (<code>/public</code>). Enable <b>Student Mode</b> on a link to let the named viewer post questions and comments with spam protection (MCP stays strictly read-only).</div>
         <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
-          <input id="inp-share-label" placeholder="Key label (e.g. Project Canvases for Alex)" style="flex:1;min-width:160px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
+          <input id="inp-share-label" placeholder="Link name / student name (e.g. Alex - Week 1)" style="flex:1;min-width:160px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
           <input id="inp-share-expires" type="number" min="0" placeholder="Expires (days, blank=never)" style="width:155px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:5px 8px;border-radius:5px;font-size:12px;" />
         </div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px;font-size:12px;color:#cbd5e1;">
@@ -3559,7 +3837,13 @@ load().then(() => {
           <label><input type="checkbox" id="chk-scope-chats" /> Chats</label>
           <label><input type="checkbox" id="chk-scope-memory" /> Memory</label>
           <label><input type="checkbox" id="chk-scope-skills" /> Skills</label>
+          <label style="color:#86efac;"><input type="checkbox" id="chk-share-student-mode" /> Student Mode (Q&amp;A)</label>
           <button id="btn-toggle-share-picker" type="button" style="margin-left:auto;background:#1e293b;color:#93c5fd;border:1px solid #334155;padding:3px 9px;border-radius:5px;cursor:pointer;font-size:11px;">🎯 Pick specific items…</button>
+        </div>
+        <div id="share-student-opts" style="display:none;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px;padding:6px 8px;background:#0b1a12;border:1px solid #1f5132;border-radius:5px;font-size:11.5px;color:#cbd5e1;">
+          <input id="inp-share-student-name" placeholder="Student name in comments (blank = link name)" style="flex:1;min-width:170px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:4px 8px;border-radius:4px;font-size:11.5px;" />
+          <label style="display:flex;align-items:center;gap:4px;">Max/hr <input id="inp-share-rate-hour" type="number" min="1" max="100" value="12" style="width:54px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:3px 6px;border-radius:4px;font-size:11.5px;" /></label>
+          <label style="display:flex;align-items:center;gap:4px;">Max/day <input id="inp-share-rate-day" type="number" min="1" max="500" value="60" style="width:60px;background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:3px 6px;border-radius:4px;font-size:11.5px;" /></label>
         </div>
         <div id="share-picker-panel" style="display:none;margin-bottom:8px;padding:8px;background:#0a0e16;border:1px solid #263042;border-radius:6px;">
           <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
@@ -3578,6 +3862,20 @@ load().then(() => {
         </div>
         <div id="share-keys-tunnel-status" style="font-size:11px;color:#94a3b8;margin-bottom:6px;"></div>
         <div id="share-keys-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;"></div>
+        <div id="share-comments-box" style="margin-top:10px;padding-top:10px;border-top:1px solid #263042;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:12px;color:#e2e8f0;">Student Questions &amp; Comments</strong>
+            <select id="sel-share-comments-status" style="background:#161b26;border:1px solid #2d3748;color:#e2e8f0;padding:2px 6px;border-radius:4px;font-size:11px;">
+              <option value="open">Open</option>
+              <option value="">All (hide spam)</option>
+              <option value="answered">Answered</option>
+              <option value="resolved">Resolved</option>
+              <option value="spam">Spam</option>
+            </select>
+            <button id="btn-refresh-share-comments" type="button" style="margin-left:auto;background:#1e293b;color:#cbd5e1;border:1px solid #334155;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Refresh</button>
+          </div>
+          <div id="share-comments-list" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto;"></div>
+        </div>
       </div>
 
       <div style="flex-shrink:0;padding:12px;background:#0f131c;border:1px solid #263042;border-radius:6px;min-width:0;overflow:hidden;box-sizing:border-box;">
@@ -5100,17 +5398,31 @@ load().then(() => {
         const safeScopes = escapeDashboardHtml(scopesTxt);
         const safeCLimit = escapeDashboardHtml(cLimit);
         const safeUses = Number(k.use_count || 0);
+        const openCnt = Number(k.open_comments_count || 0);
+        const studentBadge = k.student_mode
+          ? `<span style="font-size:10px;padding:1px 6px;border-radius:999px;background:#0b1a12;color:${k.comments_paused ? '#fcd34d' : '#86efac'};border:1px solid ${k.comments_paused ? '#d9770644' : '#22c55e44'};">${k.comments_paused ? 'STUDENT PAUSED' : 'STUDENT'}</span>`
+          : '';
+        const openBadge = openCnt > 0
+          ? `<span style="font-size:10px;padding:1px 6px;border-radius:999px;background:#1e3a5f;color:#93c5fd;border:1px solid #2563eb55;">${openCnt} open</span>`
+          : '';
+        const nameHint = (k.student_mode && k.student_name && k.student_name !== k.label)
+          ? ` · Author: ${escapeDashboardHtml(k.student_name)}`
+          : '';
         card.innerHTML =
-          `<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">` +
+          `<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;flex-wrap:wrap;">` +
           `<strong style="color:#e2e8f0;">${safeLabel}</strong>` +
           `<span style="font-size:10px;padding:1px 6px;border-radius:999px;background:#0f172a;color:${statusCol};border:1px solid ${statusCol}44;">${safeStatus}</span>` +
+          studentBadge +
+          openBadge +
           `<span style="margin-left:auto;color:#64748b;font-size:10.5px;">uses: ${safeUses}</span>` +
           `</div>` +
-          `<div style="color:#94a3b8;font-size:11px;margin-bottom:6px;">Scopes: ${safeScopes}${safeCLimit}</div>` +
+          `<div style="color:#94a3b8;font-size:11px;margin-bottom:6px;">Scopes: ${safeScopes}${safeCLimit}${nameHint}</div>` +
           `<div style="display:flex;gap:5px;flex-wrap:wrap;">` +
           `<button data-copy="mcp" style="background:#1e3a5f;color:#93c5fd;border:1px solid #2563eb55;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">📋 Copy MCP Link</button>` +
           `<button data-copy="api" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">📋 Copy API Link</button>` +
           `<button data-open="viewer" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">👁 Open Viewer</button>` +
+          `<button data-act="rename" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Rename</button>` +
+          (k.student_mode ? `<button data-act="pause-comments" style="background:#1e293b;color:${k.comments_paused ? '#86efac' : '#fcd34d'};border:1px solid #334155;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">${k.comments_paused ? 'Resume Q&amp;A' : 'Pause Q&amp;A'}</button>` : '') +
           (!k.revoked ? `<button data-act="revoke" style="background:#451a1a;color:#fca5a5;border:1px solid #7f1d1d;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;margin-left:auto;">🚫 Revoke</button>` : '') +
           `<button data-act="delete" style="background:#1f2937;color:#9ca3af;border:1px solid #374151;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">🗑</button>` +
           `</div>`;
@@ -5125,6 +5437,35 @@ load().then(() => {
           catch (_) { flashButtonText(cpApi, '✗ Failed', '📋 Copy API Link'); }
         };
         card.querySelector('[data-open="viewer"]').onclick = () => { window.open(k.viewer_url, '_blank', 'noopener,noreferrer'); };
+        const renBtn = card.querySelector('[data-act="rename"]');
+        if (renBtn) renBtn.onclick = async () => {
+          const newLbl = prompt('Rename share link (this label identifies the student/recipient):', k.label || '');
+          if (newLbl === null || !newLbl.trim()) return;
+          const payload = { label: newLbl.trim() };
+          if (k.student_mode) {
+            const newAuthor = prompt('Student display name in comments (leave blank to use link name):', k.student_name || '');
+            if (newAuthor !== null) payload.student_name = newAuthor.trim();
+          }
+          try {
+            await api('/api/share-keys/' + encodeURIComponent(k.id), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            loadShareKeys();
+          } catch (err) { alert('Failed to rename share key: ' + (err?.message || err)); }
+        };
+        const pauseBtn = card.querySelector('[data-act="pause-comments"]');
+        if (pauseBtn) pauseBtn.onclick = async () => {
+          try {
+            await api('/api/share-keys/' + encodeURIComponent(k.id), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ comments_paused: !k.comments_paused }),
+            });
+            loadShareKeys();
+          } catch (err) { alert('Failed to toggle comments: ' + (err?.message || err)); }
+        };
         const revBtn = card.querySelector('[data-act="revoke"]');
         if (revBtn) revBtn.onclick = async () => {
           try { await api('/api/share-keys/' + encodeURIComponent(k.id) + '/revoke', { method: 'POST' }); loadShareKeys(); }
@@ -5281,6 +5622,107 @@ load().then(() => {
     };
   }
 
+  const chkShareStudent = document.getElementById('chk-share-student-mode');
+  const shareStudentOpts = document.getElementById('share-student-opts');
+  if (chkShareStudent && shareStudentOpts) {
+    chkShareStudent.onchange = () => {
+      shareStudentOpts.style.display = chkShareStudent.checked ? 'flex' : 'none';
+    };
+  }
+
+  const shareCommentsListEl = document.getElementById('share-comments-list');
+  const selShareCommentsStatus = document.getElementById('sel-share-comments-status');
+  const btnRefreshShareComments = document.getElementById('btn-refresh-share-comments');
+
+  async function loadShareComments() {
+    if (!shareCommentsListEl) return;
+    const st = selShareCommentsStatus ? selShareCommentsStatus.value : 'open';
+    const qs = st ? (`?status=${encodeURIComponent(st)}`) : '';
+    try {
+      const r = await api('/api/share-comments' + qs);
+      const d = await r.json();
+      const comments = d.comments || [];
+      shareCommentsListEl.innerHTML = '';
+      if (!comments.length) {
+        shareCommentsListEl.innerHTML = '<div style="font-size:11.5px;color:#64748b;">No matching student questions or comments.</div>';
+        return;
+      }
+      for (const c of comments) {
+        const row = document.createElement('div');
+        row.style.cssText = 'padding:8px;background:#161b26;border:1px solid ' + (c.is_flagged ? '#92400e' : '#263042') + ';border-radius:6px;font-size:11.5px;';
+        const target = c.canvas_id ? `Canvas: ${escapeDashboardHtml(c.canvas_title || c.canvas_id)}` : 'General';
+        const sec = c.section_ref ? ` · Ref: ${escapeDashboardHtml(c.section_ref)}` : '';
+        const flag = c.is_flagged ? ` <span style="color:#fcd34d;font-size:10px;">[FLAGGED: ${escapeDashboardHtml(c.flag_reason || 'spam')}]</span>` : '';
+        const replyBlock = c.owner_reply ? `<div style="margin-top:5px;padding:5px 7px;background:#0b1a12;border-left:2px solid #22c55e;color:#bbf7d0;white-space:pre-wrap;font-size:11px;">Reply: ${escapeDashboardHtml(c.owner_reply)}</div>` : '';
+        row.innerHTML =
+          `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">` +
+          `<strong style="color:#e2e8f0;">${escapeDashboardHtml(c.author_name || 'Student')}</strong>` +
+          `<span style="color:#64748b;font-size:10.5px;">(${escapeDashboardHtml(c.share_key_label || c.share_key_id)})</span>` +
+          `<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:#0f172a;color:#93c5fd;">${escapeDashboardHtml((c.kind || 'question').toUpperCase())}</span>` +
+          `<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:#0f172a;color:#cbd5e1;">${escapeDashboardHtml((c.status || 'open').toUpperCase())}</span>` +
+          flag +
+          `<span style="margin-left:auto;color:#64748b;font-size:10px;">${escapeDashboardHtml((c.created_at || '').slice(0, 16).replace('T', ' '))}</span>` +
+          `</div>` +
+          `<div style="color:#94a3b8;font-size:10.5px;margin-bottom:4px;">${target}${sec}</div>` +
+          `<div style="color:#e2e8f0;white-space:pre-wrap;word-break:break-word;margin-bottom:6px;">${escapeDashboardHtml(c.body || '')}</div>` +
+          replyBlock +
+          `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">` +
+          `<input data-reply-inp type="text" placeholder="Write reply..." value="${escapeDashboardHtml(c.owner_reply || '')}" style="flex:1;min-width:140px;background:#0f131c;border:1px solid #334155;color:#e2e8f0;padding:3px 6px;border-radius:4px;font-size:11px;" />` +
+          `<button data-cact="reply" style="background:#059669;color:#fff;border:none;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Reply</button>` +
+          `<button data-cact="resolve" style="background:#1e293b;color:#86efac;border:1px solid #334155;padding:3px 7px;border-radius:4px;cursor:pointer;font-size:11px;">Resolve</button>` +
+          `<button data-cact="spam" style="background:#451a1a;color:#fcd34d;border:1px solid #78350f;padding:3px 7px;border-radius:4px;cursor:pointer;font-size:11px;">Spam</button>` +
+          `<button data-cact="delete" style="background:#1f2937;color:#9ca3af;border:1px solid #374151;padding:3px 7px;border-radius:4px;cursor:pointer;font-size:11px;">🗑</button>` +
+          `</div>`;
+        const replyInp = row.querySelector('[data-reply-inp]');
+        row.querySelector('[data-cact="reply"]').onclick = async () => {
+          try {
+            await api(`/api/share-comments/${encodeURIComponent(c.id)}/reply`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reply: replyInp.value || '', status: 'answered' }),
+            });
+            loadShareComments();
+            loadShareKeys();
+          } catch (err) { alert('Reply failed: ' + (err?.message || err)); }
+        };
+        row.querySelector('[data-cact="resolve"]').onclick = async () => {
+          try {
+            await api(`/api/share-comments/${encodeURIComponent(c.id)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'resolved' }),
+            });
+            loadShareComments();
+            loadShareKeys();
+          } catch (err) { alert('Status update failed: ' + (err?.message || err)); }
+        };
+        row.querySelector('[data-cact="spam"]').onclick = async () => {
+          try {
+            await api(`/api/share-comments/${encodeURIComponent(c.id)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'spam' }),
+            });
+            loadShareComments();
+            loadShareKeys();
+          } catch (err) { alert('Mark spam failed: ' + (err?.message || err)); }
+        };
+        row.querySelector('[data-cact="delete"]').onclick = async () => {
+          try {
+            await api(`/api/share-comments/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+            loadShareComments();
+            loadShareKeys();
+          } catch (err) { alert('Delete failed: ' + (err?.message || err)); }
+        };
+        shareCommentsListEl.appendChild(row);
+      }
+    } catch (_) {
+      shareCommentsListEl.innerHTML = '<div style="font-size:11.5px;color:#fca5a5;">Could not load student comments.</div>';
+    }
+  }
+  if (selShareCommentsStatus) selShareCommentsStatus.onchange = loadShareComments;
+  if (btnRefreshShareComments) btnRefreshShareComments.onclick = loadShareComments;
+
   if (btnCreateShareKey) {
     btnCreateShareKey.onclick = async () => {
       const scopes = [];
@@ -5293,6 +5735,10 @@ load().then(() => {
       const memory_ids = Array.from(sharePickerState.selected.memory).map((x) => Number(x)).filter((n) => Number.isFinite(n));
       const skill_names = Array.from(sharePickerState.selected.skills);
       const expRaw = (document.getElementById('inp-share-expires')?.value || '').trim();
+      const studentMode = Boolean(document.getElementById('chk-share-student-mode')?.checked);
+      const studentName = (document.getElementById('inp-share-student-name')?.value || '').trim();
+      const rateHrRaw = (document.getElementById('inp-share-rate-hour')?.value || '').trim();
+      const rateDayRaw = (document.getElementById('inp-share-rate-day')?.value || '').trim();
       const ws = (typeof wsSel !== 'undefined' && wsSel?.value) ? wsSel.value : 'default';
       await api('/api/share-keys', {
         method: 'POST',
@@ -5306,15 +5752,24 @@ load().then(() => {
           skill_names,
           workspace: ws,
           expires_days: expRaw ? Number(expRaw) : null,
+          student_mode: studentMode,
+          student_name: studentName,
+          max_comments_per_hour: rateHrRaw ? Number(rateHrRaw) : 12,
+          max_comments_per_day: rateDayRaw ? Number(rateDayRaw) : 60,
         }),
       });
       if (document.getElementById('inp-share-label')) document.getElementById('inp-share-label').value = '';
+      if (document.getElementById('inp-share-student-name')) document.getElementById('inp-share-student-name').value = '';
+      if (chkShareStudent) chkShareStudent.checked = false;
+      if (shareStudentOpts) shareStudentOpts.style.display = 'none';
       Object.values(sharePickerState.selected).forEach((s) => s.clear());
       updateSharePickerSummary();
       if (sharePickerState.open) renderSharePickerList();
       loadShareKeys();
+      loadShareComments();
     };
     loadShareKeys();
+    loadShareComments();
   }
 
   document.getElementById('btn-import-canvases').onclick = async () => {
@@ -5868,6 +6323,7 @@ if (_skillsBtn) {
   }
 
   document.getElementById('btn-projects-board')?.addEventListener('click', () => {
+    if (pmModal.dataset.shellBound) return;
     pmModal.classList.add('open');
     loadPmBoard();
   });
@@ -6338,11 +6794,7 @@ if (_skillsBtn) {
     else renderSideCanvases();
   });
 
-  // Support /?chat=<id> deep link from Canvas Popout Source Chat button
-  const deepChatId = new URLSearchParams(location.search).get('chat');
-  if (deepChatId && typeof openChat === 'function') {
-    setTimeout(() => { try { openChat(deepChatId); } catch (_) {} }, 350);
-  }
+  // Support /?chat=<id> deep link handled once during initial load()
 
   refreshRuntimeBar();
   loadDevSettingsUI();
@@ -6357,6 +6809,7 @@ if (_skillsBtn) {
   const views = {
     chats: document.getElementById('view-chats'),
     canvases: document.getElementById('view-canvases'),
+    tabs: document.getElementById('view-tabs'),
     projects: document.getElementById('view-projects'),
     analytics: document.getElementById('view-analytics'),
     scribe: document.getElementById('view-scribe'),
@@ -6646,6 +7099,9 @@ if (_skillsBtn) {
     }
   }
 
+  // Unified shell owns #btn-projects-board when mounted
+  const _pmElForShell = document.getElementById('pm-board-modal');
+  if (_pmElForShell) _pmElForShell.dataset.shellBound = '1';
   function switchAppView(nav, sub = '') {
     activeNav = views[nav] ? nav : 'chats';
     railBtns.forEach(b => b.classList.toggle('active', b.dataset.nav === activeNav));
@@ -6655,6 +7111,10 @@ if (_skillsBtn) {
     if (activeNav === 'canvases') {
       loadShellCanvases();
       syncCanvasAutoPopoutToggle();
+    } else if (activeNav === 'tabs') {
+      const targetSub = sub || (window.__ccTabManager ? window.__ccTabManager.getActiveSub() : 'landscape');
+      setSubTab('#tm-subtabs', 'tm-pane', targetSub);
+      if (window.__ccTabManager) window.__ccTabManager.onShow(targetSub);
     } else if (activeNav === 'projects') {
       const targetSub = sub || 'board';
       setSubTab('#proj-subtabs', 'proj-pane', targetSub);
@@ -6707,6 +7167,7 @@ if (_skillsBtn) {
   document.getElementById('rt-media-btn')?.addEventListener('click', () => switchAppView('system', 'media'));
   document.getElementById('sys-jump-media')?.addEventListener('click', () => switchAppView('system', 'media'));
 
+  document.querySelectorAll('#tm-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('tabs', b.dataset.sub)));
   document.querySelectorAll('#proj-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('projects', b.dataset.sub)));
   document.querySelectorAll('#an-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('analytics', b.dataset.sub)));
   document.querySelectorAll('#sys-subtabs .sv-tab').forEach(b => b.addEventListener('click', () => switchAppView('system', b.dataset.sub)));
@@ -6803,13 +7264,14 @@ if (_skillsBtn) {
     m.innerHTML = '<p class="dim">Checking active AI browser tab...</p>';
     try {
       const tabRes = await (await api('/api/active-tab')).json();
-      const ref = tabRes.url || tabRes.chat_id || '';
+      const activeObj = (tabRes && typeof tabRes.active_tab === 'object' && tabRes.active_tab) ? tabRes.active_tab : tabRes;
+      const ref = (activeObj && (activeObj.url || activeObj.chat_id)) || '';
       if (!ref) {
         m.innerHTML = '<p class="dim">No active AI browser tab reported yet. Open Gemini, Claude, or ChatGPT with the extension running.</p>';
         return;
       }
-      const d = await (await api('/api/continue?chat_name=' + encodeURIComponent(ref))).json();
-      const brief = d.baton_prompt || d.handoff_prompt || d.continuation_prompt || '';
+      const d = await (await api('/api/continue?compact=true&token_budget=1500&chat_name=' + encodeURIComponent(ref))).json();
+      const brief = d.continuation_brief || d.baton_prompt || d.handoff_prompt || d.continuation_prompt || '';
       const ch = d.chat || {};
       m.replaceChildren();
       const wrap = document.createElement('div');
@@ -6898,6 +7360,7 @@ if (_skillsBtn) {
   }
 
   function openShellCanvas(cid) {
+    const alreadyOpen = activeCvId === cid;
     activeCvId = cid;
     const fr = document.getElementById('cv-shell-frame');
     const emp = document.getElementById('cv-shell-empty');
@@ -6905,7 +7368,10 @@ if (_skillsBtn) {
     if (emp) emp.style.display = 'none';
     if (fr) {
       fr.style.display = 'block';
-      fr.src = '/app/' + encodeURIComponent(cid);
+      const targetSrc = '/app/' + encodeURIComponent(cid);
+      if (!alreadyOpen || !fr.getAttribute('src')) {
+        fr.src = targetSrc;
+      }
     }
     if (popBtn) popBtn.disabled = false;
     const listEl = document.getElementById('cv-shell-list');
@@ -6913,32 +7379,16 @@ if (_skillsBtn) {
   }
 
   let _lastSeenActSeq = 0;
-  async function loadShellCanvases() {
+  let _lastCvRev = null;
+  async function loadShellCanvases(force = false) {
     if (_cvLoadInFlight) return;
+    if (!force && typeof lastRev !== 'undefined' && lastRev !== null && _lastCvRev === lastRev && cvItems.length) return;
     _cvLoadInFlight = true;
     try {
-      const [appsR, stR] = await Promise.all([
-        api('/api/apps?limit=200').then(r => r.json()),
-        api('/api/control-panel/status').then(r => r.json()).catch(() => ({})),
-      ]);
+      const appsR = await api('/api/apps?limit=200').then(r => r.json());
+      if (typeof lastRev !== 'undefined') _lastCvRev = lastRev;
       cvItems = appsR.items || [];
       renderShellCanvases();
-      const actEl = document.getElementById('cv-shell-activity');
-      const acts = stR.activity || [];
-      if (actEl) {
-        actEl.innerHTML = acts.length
-          ? acts.slice(0, 8).map(a => `<div class="cv-act-row"><strong style="color:#7dd3fc;">${escH(a.action || 'edit')}</strong> ${escH(a.title || a.canvas_id)}</div>`).join('')
-          : 'Waiting for MCP save/patch...';
-      }
-      const ev = stR.active_event;
-      const autoFollow = document.getElementById('cv-shell-autofollow')?.checked;
-      if (ev && ev.seq && ev.seq > _lastSeenActSeq) {
-        const hadPrev = _lastSeenActSeq > 0;
-        _lastSeenActSeq = ev.seq;
-        if (hadPrev && autoFollow && ev.canvas_id && activeNav === 'canvases') {
-          openShellCanvas(ev.canvas_id);
-        }
-      }
     } catch (_) {} finally {
       _cvLoadInFlight = false;
     }
@@ -6964,7 +7414,7 @@ if (_skillsBtn) {
       renderShellCanvases();
     });
   });
-  document.getElementById('cv-shell-refresh-btn')?.addEventListener('click', loadShellCanvases);
+  document.getElementById('cv-shell-refresh-btn')?.addEventListener('click', () => loadShellCanvases(true));
   document.getElementById('cv-shell-popout-btn')?.addEventListener('click', async () => {
     if (!activeCvId) return;
     try {
@@ -7061,7 +7511,7 @@ if (_skillsBtn) {
           const snzBtn = e.target.closest('[data-triage-snooze]');
           if (snzBtn) {
             try {
-              const r = await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: snzBtn.dataset.triageSnooze, state: 'snooze', snooze_days: 3 }) });
+              const r = await api('/api/triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_key: snzBtn.dataset.triageSnooze, state: 'snoozed', snooze_days: 3 }) });
               if (!r.ok) throw new Error('HTTP ' + r.status);
               await loadTriage();
             } catch (err) {
@@ -7075,17 +7525,17 @@ if (_skillsBtn) {
       const filt = loops.filter(it => {
         if (radarSrcFilter !== 'all' && String(it.source || '').toLowerCase() !== radarSrcFilter) return false;
         if (!q) return true;
-        return [it.title, it.preview, it.last_turn, it.chat_id].some(v => String(v || '').toLowerCase().includes(q));
+        return [it.title, it.last_turn_preview, it.preview, it.summary, it.last_turn, it.chat_id].some(v => String(v || '').toLowerCase().includes(q));
       });
       loopsEl.innerHTML = filt.length ? filt.map(it => {
         const cid = it.chat_id || it.id || '';
-        const tkey = it.triage_key || it.item_key || cid;
+        const tkey = it.triage_key || it.item_key || (cid ? (String(cid).includes(':') ? cid : 'chat:' + cid) : '');
         return `<div class="triage-card">
           <div class="triage-head">
             <strong style="font-size:13px;color:#f8fafc;">${escH(it.title || cid)}</strong>
             <span class="rt-pill">${escH((it.source || 'chat').toUpperCase())}</span>
           </div>
-          <div style="font-size:12px;color:#94a3b8;">${escH((it.preview || it.summary || it.last_turn || '').slice(0, 220))}</div>
+          <div style="font-size:12px;color:#94a3b8;">${escH((it.last_turn_preview || it.preview || it.summary || it.last_turn || '').slice(0, 220))}</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${cid ? `<button type="button" class="rt-btn blue" data-open-chat="${escH(cid)}">Open in Chats</button>` : ''}
             ${tkey ? `<button type="button" class="rt-btn green" data-triage-done="${escH(tkey)}">Done</button><button type="button" class="rt-btn" data-triage-snooze="${escH(tkey)}">Snooze 3d</button>` : ''}
@@ -7109,7 +7559,7 @@ if (_skillsBtn) {
             <strong style="font-size:13px;color:#f8fafc;">${escH(o.title || oid)}</strong>
             <span class="rt-pill">${escH((o.type || 'canvas').toUpperCase())}</span>
           </div>
-          <div style="font-size:12px;color:#94a3b8;">${escH((o.reason || o.preview || 'Missing parent chat link').slice(0, 180))}</div>
+          <div style="font-size:12px;color:#94a3b8;">${escH(((Array.isArray(o.reason_labels) && o.reason_labels.length ? o.reason_labels.join(' · ') : (Array.isArray(o.reasons) && o.reasons.length ? o.reasons.join(' · ') : (o.reason || o.preview || 'Missing parent chat link')))).slice(0, 180))}</div>
           ${oid ? `<div><button type="button" class="rt-btn blue" data-open-cv="${escH(oid)}">Open in Canvases</button></div>` : ''}
         </div>`;
       }).join('') : '<p class="dim">No orphan canvases found.</p>';
@@ -7137,14 +7587,30 @@ if (_skillsBtn) {
     try {
       const d = await (await api(fix ? '/api/doctor?fix=true&dry_run=false' : '/api/doctor')).json();
       if (badge) {
-        badge.textContent = (d.status || 'ok').toUpperCase();
-        badge.className = 'rt-pill ' + (d.status === 'ok' ? 'ok' : 'warn');
+        const hasHealthy = typeof d.healthy === 'boolean';
+        const statusLabel = hasHealthy ? (d.healthy ? 'HEALTHY' : 'ISSUES') : String(d.status || 'ok').toUpperCase();
+        badge.textContent = statusLabel;
+        badge.className = 'rt-pill ' + ((hasHealthy ? d.healthy : d.status === 'ok') ? 'ok' : 'warn');
       }
-      const checks = d.checks || d.items || [];
+      const probeEntries = (d.probes && typeof d.probes === 'object')
+        ? Object.entries(d.probes).map(([pname, pv]) => ({
+            name: pname,
+            status: (pv && pv.status) || 'ok',
+            ok: !pv || pv.status === 'ok',
+            detail: (pv && Array.isArray(pv.issues) && pv.issues.length)
+              ? pv.issues.map(i => i.message || i.detail || '').filter(Boolean).join(' · ')
+              : (pv && pv.detected === false ? 'Not detected' : 'OK'),
+          }))
+        : [];
+      const checks = Array.isArray(d.checks) && d.checks.length
+        ? d.checks
+        : (Array.isArray(d.items) && d.items.length
+          ? d.items
+          : (probeEntries.length ? probeEntries : (Array.isArray(d.issues) ? d.issues : [])));
       if (body) {
         if (Array.isArray(checks) && checks.length) {
           body.innerHTML = `<div class="sv-grid" style="padding:0;">${checks.map(c =>
-            `<div class="sv-card"><div class="sv-card-title">${escH(c.name || c.check || 'Check')}</div><div class="rt-pill ${c.ok || c.status === 'ok' ? 'ok' : 'warn'}">${escH(c.status || (c.ok ? 'ok' : 'warn'))}</div><div class="sv-card-desc">${escH(c.detail || c.message || '')}</div></div>`
+            `<div class="sv-card"><div class="sv-card-title">${escH(c.name || c.check || c.probe || 'Check')}</div><div class="rt-pill ${c.ok || c.status === 'ok' || c.severity === 'ok' ? 'ok' : 'warn'}">${escH(c.status || c.severity || (c.ok ? 'ok' : 'warn'))}</div><div class="sv-card-desc">${escH(c.detail || c.message || '')}</div></div>`
           ).join('')}</div>`;
         } else {
           body.innerHTML = `<pre style="white-space:pre-wrap;font-size:11.5px;color:#cbd5e1;background:#0b0f17;border:1px solid var(--line);border-radius:8px;padding:12px;">${escH(JSON.stringify(d, null, 2))}</pre>`;
@@ -7163,15 +7629,15 @@ if (_skillsBtn) {
     if (body) body.innerHTML = '<p class="dim">Scanning parallel AI discussions...</p>';
     try {
       const d = await (await api('/api/council' + (q ? '?q=' + encodeURIComponent(q) : ''))).json();
-      const clusters = d.clusters || d.sessions || d.topics || [];
+      const clusters = d.parallel_sessions || d.clusters || d.sessions || d.topics || [];
       if (body) {
         if (Array.isArray(clusters) && clusters.length) {
           body.innerHTML = clusters.slice(0, 20).map(cl => {
-            const chats = cl.chats || [];
+            const chats = cl.chats || cl.sessions || [];
             return `<div class="triage-card" style="margin-bottom:8px;">
-              <strong style="color:#f8fafc;">${escH(cl.topic || cl.label || 'Parallel Topic')}</strong>
+              <strong style="color:#f8fafc;">${escH(cl.topic || cl.label || cl.title || 'Parallel Topic')}</strong>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                ${chats.map(ch => `<button type="button" class="rt-btn blue" data-ccid="${escH(ch.id || ch.chat_id || '')}">${escH((ch.source || 'ai').toUpperCase())}: ${escH((ch.title || ch.id || '').slice(0, 44))}</button>`).join('')}
+                ${chats.map(ch => `<button type="button" class="rt-btn blue" data-ccid="${escH(ch.id || ch.chat_id || '')}">${escH((ch.source || 'ai').toUpperCase())}: ${escH((ch.title || ch.id || ch.chat_id || '').slice(0, 44))}</button>`).join('')}
               </div>
             </div>`;
           }).join('');
@@ -7665,8 +8131,8 @@ if (_skillsBtn) {
   document.querySelectorAll('[data-exp-click]').forEach(btn => {
     btn.addEventListener('click', () => {
       const k = btn.dataset.expClick;
-      if (k === 'zip-topic') downloadUrl('/api/export/all?format=zip&group=topic');
-      else if (k === 'zip-flat') downloadUrl('/api/export/all?format=zip&group=flat');
+      if (k === 'zip-topic') downloadUrl('/api/export/all?format=zip&group_by=topic');
+      else if (k === 'zip-flat') downloadUrl('/api/export/all?format=zip&group_by=flat');
       else if (k === 'json') downloadUrl('/api/export/all?format=json');
     });
   });
@@ -7784,6 +8250,1149 @@ if (_skillsBtn) {
       if (e.key === 'Escape' && drawer.classList.contains('open')) closeDrawer();
     });
   })();
+})();
+</script>
+
+<script>
+(() => {
+  // ── Native Tab Manager Section Controller (#view-tabs) ──
+  const rootEl = document.getElementById('view-tabs');
+  if (!rootEl) return;
+
+  const LAYOUT_KEY = 'vtl_layout_v2';
+  const HISTORY_KEY = 'vtl_action_history_v1';
+  const RULES_KEY = 'vtl_custom_rules_v1';
+  const KEEP_SNAP_KEY = 'tm_keep_snapshot_v1';
+  const MAX_HISTORY = 25;
+
+  const DEFAULT_WINDOW_NAMES = {
+    'win-1573151311': 'Nazareth & Geopolitics',
+    'win-1573153168': 'Welfare Survey & Grants',
+    'win-1573153254': 'VFT, Value Physics & YouTube',
+    'win-1573153313': 'ORBCAT Bible & Docs',
+    'win-1573153396': 'Games, Peek Explorer & Misc',
+    'win-1573153456': 'Survey Outreach & Geopolitics',
+    'win-1573153621': 'S.P.E.A.R. & Reciprocity',
+    'win-1573153660': 'Chat Context, ORBCAT & VFT',
+    'win-1573153792': 'Survey Grading',
+    'win-1573153803': 'Marketing, Geopolitics & Media',
+    'win-1573153850': 'Chat Context, Reddit & Social Physics',
+    'win-1573153900': 'Active Research & Loftia',
+    'win-1573153997': 'Blank Gemini',
+  };
+
+  const DUP_PALETTE = [
+    { emoji: '🔴', color: '#dc2626', bg: 'rgba(220,38,38,0.12)', fg: '#fca5a5' },
+    { emoji: '🔵', color: '#3b82f6', bg: 'rgba(59,130,246,0.12)', fg: '#93c5fd' },
+    { emoji: '🟢', color: '#22c55e', bg: 'rgba(34,197,94,0.12)', fg: '#86efac' },
+    { emoji: '🟣', color: '#a855f7', bg: 'rgba(168,85,247,0.12)', fg: '#d8b4fe' },
+    { emoji: '🟠', color: '#f97316', bg: 'rgba(249,115,22,0.12)', fg: '#fdba74' },
+    { emoji: '🟡', color: '#eab308', bg: 'rgba(234,179,8,0.12)', fg: '#fde047' },
+    { emoji: '💠', color: '#06b6d4', bg: 'rgba(6,182,212,0.12)', fg: '#67e8f9' },
+    { emoji: '🩷', color: '#ec4899', bg: 'rgba(236,72,153,0.12)', fg: '#f9a8d4' },
+    { emoji: '💎', color: '#0ea5e9', bg: 'rgba(14,165,233,0.12)', fg: '#7dd3fc' },
+    { emoji: '🍀', color: '#10b981', bg: 'rgba(16,185,129,0.12)', fg: '#6ee7b7' },
+    { emoji: '🔥', color: '#ef4444', bg: 'rgba(239,68,68,0.12)', fg: '#fca5a5' },
+    { emoji: '⚡', color: '#f59e0b', bg: 'rgba(245,158,11,0.12)', fg: '#fcd34d' },
+    { emoji: '🌙', color: '#6366f1', bg: 'rgba(99,102,241,0.12)', fg: '#a5b4fc' },
+    { emoji: '🧩', color: '#9333ea', bg: 'rgba(147,51,234,0.12)', fg: '#d8b4fe' },
+    { emoji: '🎯', color: '#f43f5e', bg: 'rgba(244,63,94,0.12)', fg: '#fda4af' },
+    { emoji: '🚀', color: '#14b8a6', bg: 'rgba(20,184,166,0.12)', fg: '#5eead4' },
+  ];
+
+  const GROUP_HEX = {
+    grey: '#64748b', green: '#22c55e', blue: '#3b82f6', purple: '#a855f7',
+    cyan: '#06b6d4', red: '#ef4444', orange: '#f97316', pink: '#ec4899', yellow: '#eab308',
+  };
+
+  const DEV_DOMAINS = ['github', 'stackoverflow', 'localhost', '127.0.0.1', 'vercel.app', 'netlify.app', 'npmjs', 'pypi'];
+  const DOC_DOMAINS = ['docs.', 'developer.', 'mdn', 'arxiv', 'wikipedia', 'biblehub', 'blueletterbible'];
+  const MEDIA_DOMAINS = ['youtube', 'youtu.be', 'reddit', 'x.com', 'twitter', 'bsky.app', 'facebook', 'instagram'];
+
+  const state = {
+    activeSub: 'landscape',
+    loaded: false,
+    loading: false,
+    landscapeDirty: false,
+    liveTabs: [],
+    savedWins: [],
+    dupGroups: new Map(),
+    customNames: { ...DEFAULT_WINDOW_NAMES },
+    customRules: [],
+    history: [],
+    selectedWin: 'all',
+    filter: 'all',
+    dupFilterKey: '',
+    search: '',
+    sort: 'window',
+    pickedIds: new Set(),
+  };
+
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+  const statusMsgEl = document.getElementById('tm-status-msg');
+  let _msgTimer = 0;
+  function setMsg(msg, isErr = false) {
+    if (!statusMsgEl) return;
+    statusMsgEl.textContent = msg;
+    statusMsgEl.style.color = isErr ? '#fca5a5' : '#7dd3fc';
+    clearTimeout(_msgTimer);
+    if (msg) _msgTimer = setTimeout(() => { statusMsgEl.textContent = ''; }, 3800);
+  }
+
+  function loadLayoutObj() {
+    try { const raw = localStorage.getItem(LAYOUT_KEY); return raw ? JSON.parse(raw) : {}; } catch (_) { return {}; }
+  }
+  function saveCustomName(winKey, newName) {
+    state.customNames[winKey] = newName;
+    try {
+      const obj = loadLayoutObj();
+      obj.customNames = { ...(obj.customNames || {}), [winKey]: newName };
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(obj));
+    } catch (_) {}
+    state.landscapeDirty = true;
+  }
+  function loadHistory() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+      return Array.isArray(parsed) ? parsed.slice(0, MAX_HISTORY) : [];
+    } catch (_) { return []; }
+  }
+  function persistHistory() {
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(state.history.slice(0, MAX_HISTORY))); } catch (_) {}
+  }
+  function pushHistory(entry) {
+    const item = {
+      id: `h_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      undone: false,
+      ...entry,
+    };
+    state.history.unshift(item);
+    if (state.history.length > MAX_HISTORY) state.history = state.history.slice(0, MAX_HISTORY);
+    persistHistory();
+    renderHistory();
+  }
+  function loadCustomRules() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(RULES_KEY) || '[]');
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) { return []; }
+  }
+  function saveCustomRules() {
+    try { localStorage.setItem(RULES_KEY, JSON.stringify(state.customRules)); } catch (_) {}
+    state.landscapeDirty = true;
+  }
+
+  function isAiTab(tab) {
+    if (typeof tab.is_ai_chat === 'boolean' && tab.is_ai_chat) return true;
+    if (typeof tab.is_ai === 'boolean' && tab.is_ai) return true;
+    const s = `${tab.url || ''} ${tab.title || ''}`.toLowerCase();
+    return s.includes('gemini.google.com') || s.includes('chatgpt.com') || s.includes('chat.openai.com') || s.includes('claude.ai') || s.includes('notebook.google.com') || s.includes('notebooklm.google.com');
+  }
+  function getDomain(url) {
+    try { return new URL(url).hostname.replace(/^www\./i, ''); } catch (_) { return ''; }
+  }
+  function getSourceLabel(tab) {
+    const u = `${tab.url || ''} ${tab.title || ''}`.toLowerCase();
+    if (u.includes('gemini.google.com')) return 'GEMINI';
+    if (u.includes('chatgpt.com') || u.includes('chat.openai.com')) return 'CHATGPT';
+    if (u.includes('claude.ai')) return 'CLAUDE';
+    if (u.includes('notebook')) return 'NOTEBOOK';
+    return isAiTab(tab) ? 'AI' : 'WEB';
+  }
+  function isBlankTab(tab) {
+    const t = String(tab.title || '').trim().toLowerCase();
+    const u = String(tab.url || '').trim().toLowerCase();
+    return (t === 'google gemini' || t === 'chatgpt' || t === 'new chat - claude' || t === 'usage' || t === 'gemini notebook' || t === 'your plugins - claude' || u.endsWith('/agent') || u.includes('/customize'));
+  }
+  function getDupKey(tab) {
+    if (tab.chat_id) return `chat:${tab.chat_id}`;
+    const raw = String(tab.url || '').trim();
+    if (!raw) return '';
+    try {
+      const u = new URL(raw);
+      const drop = new Set(['google_abuse', 'fbclid', 'gclid', 'sxsrf', 'sca_esv', 'screen_view_count', 'pli', 'pageid']);
+      const kept = [];
+      for (const [k, v] of u.searchParams.entries()) {
+        const kl = k.toLowerCase();
+        if (kl.startsWith('utm_') || drop.has(kl)) continue;
+        kept.push([k, v]);
+      }
+      kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      const qs = kept.map(([k, v]) => `${k}=${v}`).join('&');
+      const path = (u.pathname.length > 1 && u.pathname.endsWith('/')) ? u.pathname.slice(0, -1) : u.pathname;
+      const hash = (u.hash && u.hash.startsWith('#/')) ? u.hash : '';
+      return `url:${u.origin.toLowerCase()}${path}${qs ? '?' + qs : ''}${hash}`;
+    } catch (_) { return `url:${raw.toLowerCase()}`; }
+  }
+  function autoTags(tab) {
+    const u = String(tab.url || '').toLowerCase();
+    const t = String(tab.title || '').toLowerCase();
+    const tags = [];
+    if (t.includes('survey') || t.includes('welfare') || t.includes('coonabarabran') || t.includes('warrumbungle') || t.includes('social needs') || t.includes('grant') || t.includes('funding') || u.includes('communitygrants.gov.au') || u.includes('warrumbungle.nsw.gov.au')) tags.push('welfare');
+    if (t.includes('bible') || t.includes('epistemic') || t.includes('scripture') || t.includes('orbcat') || t.includes('matthew') || t.includes('corinthians') || t.includes('hebrew') || t.includes('augustine') || t.includes('nazareth')) tags.push('orbcat');
+    if (t.includes('chat context') || t.includes('mcp') || t.includes('tab') || t.includes('peek explorer') || t.includes('semantic retrieval') || t.includes('context window') || t.includes('document organization') || t.includes('interoperability')) tags.push('chat-context');
+    if (t.includes('vft') || t.includes('plane') || t.includes('hegemony') || t.includes('vector') || t.includes('value physics') || t.includes('moral') || t.includes('toe ') || t.includes('aec') || t.includes('teleological') || t.includes('decision theory')) tags.push('vft');
+    if (t.includes('china') || t.includes('taiwan') || t.includes('ukraine') || t.includes('geopolitic') || t.includes('western') || t.includes('albanese') || t.includes('crink') || t.includes('ccp') || t.includes('political') || t.includes('harmonic capitalism') || t.includes('money as debt') || t.includes('immigration')) tags.push('geopolitics');
+    if (t.includes('game') || t.includes('spell') || t.includes('bullet') || t.includes('falling-sand') || t.includes('warden') || t.includes('curse') || t.includes('survival visualizer')) tags.push('games');
+    return tags;
+  }
+  function classifyProject(tab) {
+    const t = String(tab.title || '').toLowerCase();
+    const u = String(tab.url || '').toLowerCase();
+    if (tab._dup || tab._blank) return { key: 'cleanup', title: 'Cleanup (Dup / Blank)', color: 'grey' };
+    const dom = getDomain(u);
+    for (const r of state.customRules) {
+      if (!r || !r.pattern || !r.projectKey) continue;
+      const needle = String(r.pattern).toLowerCase().trim();
+      if (!needle) continue;
+      const hay = r.field === 'domain' ? dom : (r.field === 'title' ? t : `${t} ${u}`);
+      if (hay.includes(needle)) return { key: r.projectKey, title: r.projectTitle || r.projectKey, color: r.color || 'blue' };
+    }
+    const tags = tab._tags || autoTags(tab);
+    if (tags.includes('welfare') || t.includes('grant') || t.includes('funding') || u.includes('communitygrants.gov.au') || u.includes('warrumbungle.nsw.gov.au')) return { key: 'welfare', title: 'Welfare Survey & ReciproCity', color: 'green' };
+    if (tags.includes('chat-context')) return { key: 'chat-context', title: 'Chat Context & Dev', color: 'blue' };
+    if (tags.includes('orbcat')) return { key: 'orbcat', title: 'ORBCAT & Bible', color: 'purple' };
+    if (tags.includes('vft')) return { key: 'vft', title: 'VFT & Value Physics', color: 'cyan' };
+    if (tags.includes('geopolitics')) return { key: 'geopolitics', title: 'Geopolitics & Econ', color: 'red' };
+    if (tags.includes('games')) return { key: 'games', title: 'Games & Experiments', color: 'orange' };
+    if (!tab._isAi) {
+      if (DEV_DOMAINS.some(k => dom.includes(k))) return { key: 'web-dev', title: 'Web: Dev & GitHub', color: 'blue' };
+      if (DOC_DOMAINS.some(k => dom.includes(k)) || t.includes('docs') || t.includes('documentation')) return { key: 'web-docs', title: 'Web: Docs & Reference', color: 'cyan' };
+      if (MEDIA_DOMAINS.some(k => dom.includes(k))) return { key: 'web-media', title: 'Web: Media & Social', color: 'pink' };
+      return { key: 'web-general', title: 'Web: General', color: 'yellow' };
+    }
+    return { key: 'misc', title: 'Misc / General', color: 'yellow' };
+  }
+  function winDisplayName(wid) {
+    const key = `win-${wid}`;
+    return state.customNames[key] || `Window ${wid}`;
+  }
+
+  function enrichTabs(rawTabs) {
+    const dupCounts = new Map();
+    const dupLists = new Map();
+    for (const t of rawTabs) {
+      const dk = getDupKey(t);
+      if (dk) {
+        dupCounts.set(dk, (dupCounts.get(dk) || 0) + 1);
+        if (!dupLists.has(dk)) dupLists.set(dk, []);
+        dupLists.get(dk).push(t);
+      }
+    }
+    state.dupGroups = new Map();
+    Array.from(dupCounts.entries())
+      .filter(([, cnt]) => cnt > 1)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .forEach(([dk, cnt], idx) => {
+        const pal = DUP_PALETTE[idx % DUP_PALETTE.length];
+        state.dupGroups.set(dk, { key: dk, index: idx + 1, count: cnt, ...pal, tabs: dupLists.get(dk) || [] });
+      });
+
+    return rawTabs.map(t => {
+      const dk = getDupKey(t);
+      const di = state.dupGroups.get(dk) || null;
+      const isSleep = !!(t.discarded || t.status === 'unloaded');
+      const isAi = isAiTab(t);
+      const blank = isBlankTab(t);
+      const dom = getDomain(t.url);
+      const tags = autoTags(t);
+      const enriched = {
+        ...t,
+        _dupKey: di ? dk : '',
+        _dupInfo: di,
+        _dup: !!di,
+        _sleep: isSleep,
+        _isAi: isAi,
+        _blank: blank,
+        _dom: dom,
+        _srcLabel: getSourceLabel(t),
+        _tags: tags,
+        _cleanTitle: String(t.title || t.url || 'Untitled').replace(/\s*-\s*Google Gemini$/i, ''),
+      };
+      enriched._proj = classifyProject(enriched);
+      return enriched;
+    });
+  }
+
+  function recomputeClassification() {
+    state.liveTabs = state.liveTabs.map(t => {
+      const proj = classifyProject(t);
+      return { ...t, _proj: proj };
+    });
+    renderAll();
+  }
+
+  async function refreshBadgeOnly() {
+    try {
+      const r = await api('/api/open-tabs').then(res => res.json());
+      const badge = document.getElementById('rail-tabs-badge');
+      const n = Array.isArray(r.tabs) ? r.tabs.length : 0;
+      if (badge) {
+        badge.textContent = String(n);
+        badge.style.display = n > 0 ? 'inline-block' : 'none';
+      }
+    } catch (_) {}
+  }
+
+  async function loadAll(quiet = false) {
+    if (state.loading) return;
+    state.loading = true;
+    const savedLayout = loadLayoutObj();
+    if (savedLayout && savedLayout.customNames) {
+      state.customNames = { ...DEFAULT_WINDOW_NAMES, ...savedLayout.customNames };
+    }
+    state.history = loadHistory();
+    state.customRules = loadCustomRules();
+    if (!quiet) setMsg('Refreshing open tabs…');
+    try {
+      const [rLive, rSaved] = await Promise.all([
+        api('/api/open-tabs').then(r => r.json()),
+        api('/api/open-tabs/windows').then(r => r.json()).catch(() => ({ windows: [] })),
+      ]);
+      const rawTabs = Array.isArray(rLive.tabs) ? rLive.tabs : [];
+      state.savedWins = Array.isArray(rSaved.windows) ? rSaved.windows : [];
+      state.liveTabs = enrichTabs(rawTabs);
+      // Prune stale selections
+      const validIds = new Set(state.liveTabs.map(t => String(t.tab_id)));
+      for (const id of Array.from(state.pickedIds)) {
+        if (!validIds.has(String(id))) state.pickedIds.delete(id);
+      }
+      state.loaded = true;
+      updateSummaryStats();
+      renderAll();
+      if (!quiet) setMsg(`Synced ${state.liveTabs.length} tabs`);
+    } catch (err) {
+      setMsg(`Load failed: ${err?.message || err}`, true);
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  function updateSummaryStats() {
+    const total = state.liveTabs.length;
+    const sleeping = state.liveTabs.filter(t => t._sleep).length;
+    const awake = total - sleeping;
+    const web = state.liveTabs.filter(t => !t._isAi).length;
+    const dupGrps = state.dupGroups.size;
+    const pill = document.getElementById('tm-stats-pill');
+    if (pill) pill.textContent = `${total} tabs · ${awake} awake · ${sleeping} sleeping · ${web} web · ${dupGrps} dup`;
+    const badge = document.getElementById('rail-tabs-badge');
+    if (badge) {
+      badge.textContent = String(total);
+      badge.style.display = total > 0 ? 'inline-block' : 'none';
+    }
+  }
+
+  function getFilteredTabs() {
+    const q = state.search.trim().toLowerCase();
+    let list = state.liveTabs.filter(t => {
+      if (state.selectedWin !== 'all' && String(t.window_id) !== String(state.selectedWin)) return false;
+      if (state.dupFilterKey && t._dupKey !== state.dupFilterKey) return false;
+      if (state.filter === 'awake' && t._sleep) return false;
+      if (state.filter === 'sleeping' && !t._sleep) return false;
+      if (state.filter === 'ai' && !t._isAi) return false;
+      if (state.filter === 'web' && t._isAi) return false;
+      if (state.filter === 'dup' && !t._dup) return false;
+      if (state.filter === 'blank' && !t._blank) return false;
+      if (q) {
+        const hay = `${t._cleanTitle} ${t.url || ''} ${t._dom || ''} ${t.chat_id || ''} ${(t._tags || []).join(' ')} ${t._proj?.title || ''} ${winDisplayName(t.window_id)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (state.sort === 'title') list = [...list].sort((a, b) => a._cleanTitle.localeCompare(b._cleanTitle));
+    else if (state.sort === 'awake') list = [...list].sort((a, b) => Number(a._sleep) - Number(b._sleep) || a._cleanTitle.localeCompare(b._cleanTitle));
+    else if (state.sort === 'domain') list = [...list].sort((a, b) => (a._dom || '').localeCompare(b._dom || '') || a._cleanTitle.localeCompare(b._cleanTitle));
+    else if (state.sort === 'dup') list = [...list].sort((a, b) => Number(b._dup) - Number(a._dup) || ((a._dupInfo?.index || 9999) - (b._dupInfo?.index || 9999)));
+    return list;
+  }
+
+  function renderWindowsSidebar() {
+    const winListEl = document.getElementById('tm-win-list');
+    const winCountEl = document.getElementById('tm-win-count-lbl');
+    const moveSel = document.getElementById('tm-bulk-target-win');
+    if (!winListEl) return;
+    const byWin = new Map();
+    for (const t of state.liveTabs) {
+      const wid = String(t.window_id ?? 'unknown');
+      if (!byWin.has(wid)) byWin.set(wid, []);
+      byWin.get(wid).push(t);
+    }
+    if (winCountEl) winCountEl.textContent = String(byWin.size);
+    const totalSleep = state.liveTabs.filter(t => t._sleep).length;
+    const totalAwake = state.liveTabs.length - totalSleep;
+    const totalDup = state.liveTabs.filter(t => t._dup).length;
+
+    const prevMoveVal = moveSel ? moveSel.value : '';
+    if (moveSel) {
+      moveSel.innerHTML = '<option value="">Move to window...</option>';
+      for (const [wid, tabs] of byWin.entries()) {
+        const opt = document.createElement('option');
+        opt.value = wid;
+        opt.textContent = `${winDisplayName(wid)} (${tabs.length})`;
+        moveSel.appendChild(opt);
+      }
+      if (prevMoveVal) moveSel.value = prevMoveVal;
+    }
+
+    winListEl.replaceChildren();
+    const allRow = document.createElement('div');
+    allRow.className = 'tm-win-row' + (state.selectedWin === 'all' && !state.dupFilterKey ? ' active' : '');
+    allRow.innerHTML = `<div class="tm-win-top"><span class="tm-win-name">All Open Tabs</span><span class="tm-pill">${state.liveTabs.length}</span></div>` +
+      `<div class="tm-win-meta"><span>${totalAwake} awake</span><span>${totalSleep} sleep</span><span>${totalDup} dup</span></div>`;
+    allRow.onclick = () => { state.selectedWin = 'all'; state.dupFilterKey = ''; renderWindowsSidebar(); renderTabList(); };
+    winListEl.appendChild(allRow);
+
+    for (const [wid, tabs] of byWin.entries()) {
+      const sleep = tabs.filter(t => t._sleep).length;
+      const awake = tabs.length - sleep;
+      const dup = tabs.filter(t => t._dup).length;
+      const row = document.createElement('div');
+      row.className = 'tm-win-row' + (String(state.selectedWin) === wid ? ' active' : '');
+      const top = document.createElement('div');
+      top.className = 'tm-win-top';
+      const nm = document.createElement('span');
+      nm.className = 'tm-win-name';
+      nm.textContent = winDisplayName(wid);
+      nm.title = `${winDisplayName(wid)} (window_id: ${wid})`;
+      const acts = document.createElement('div');
+      acts.className = 'tm-win-acts';
+      const btnRen = document.createElement('button');
+      btnRen.type = 'button';
+      btnRen.className = 'tm-mini-btn';
+      btnRen.textContent = '✎';
+      btnRen.title = 'Rename window';
+      btnRen.onclick = e => {
+        e.stopPropagation();
+        const v = prompt('Rename window:', winDisplayName(wid));
+        if (v && v.trim()) {
+          saveCustomName(`win-${wid}`, v.trim());
+          setMsg(`Renamed to "${v.trim()}"`);
+          renderAll();
+        }
+      };
+      const btnArc = document.createElement('button');
+      btnArc.type = 'button';
+      btnArc.className = 'tm-mini-btn';
+      btnArc.textContent = '📦';
+      btnArc.title = 'Archive & close this window to data/saved_windows.json';
+      btnArc.onclick = e => {
+        e.stopPropagation();
+        archiveWindow(wid, tabs);
+      };
+      acts.append(btnRen, btnArc);
+      top.append(nm, acts);
+
+      const meta = document.createElement('div');
+      meta.className = 'tm-win-meta';
+      meta.innerHTML = `<span>${tabs.length} tabs</span><span>${awake} awake</span><span>${sleep} sleep</span>${dup ? `<span style="color:#fbbf24;">${dup} dup</span>` : ''}`;
+      row.append(top, meta);
+      row.onclick = () => { state.selectedWin = wid; state.dupFilterKey = ''; renderWindowsSidebar(); renderTabList(); };
+      winListEl.appendChild(row);
+    }
+  }
+
+  function updateSelCount() {
+    const elCount = document.getElementById('tm-sel-count');
+    if (elCount) elCount.textContent = `${state.pickedIds.size} selected`;
+  }
+
+  function renderTabList() {
+    const listEl = document.getElementById('tm-tab-list');
+    if (!listEl) return;
+    const rows = getFilteredTabs();
+    updateSelCount();
+    listEl.replaceChildren();
+    if (state.dupFilterKey) {
+      const bar = document.createElement('div');
+      bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#1a2236;border:1px solid #38bdf8;border-radius:6px;font-size:12px;margin-bottom:4px;';
+      const dg = state.dupGroups.get(state.dupFilterKey);
+      bar.innerHTML = `<span>Filtered to duplicate group ${dg ? `${dg.emoji} DUP #${dg.index} (×${dg.count})` : ''}</span>`;
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.className = 'tm-mini-btn';
+      clr.textContent = 'Clear filter';
+      clr.onclick = () => { state.dupFilterKey = ''; renderAll(); };
+      bar.appendChild(clr);
+      listEl.appendChild(bar);
+    }
+    if (!rows.length) {
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.style.padding = '16px';
+      p.textContent = state.liveTabs.length ? 'No tabs match the current window/filter.' : 'No live browser tabs reported yet. Check that the Chat Context extension is running and click Refresh.';
+      listEl.appendChild(p);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const t of rows) {
+      const tid = String(t.tab_id);
+      const row = document.createElement('div');
+      row.className = 'tm-row' + (t._sleep ? ' sleeping' : '') + (state.pickedIds.has(tid) ? ' selected' : '') + (t._dup ? ' dup' : '');
+      if (t._dupInfo) row.style.setProperty('--dup-color', t._dupInfo.color);
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = state.pickedIds.has(tid);
+      cb.style.marginTop = '4px';
+      cb.onchange = () => {
+        if (cb.checked) state.pickedIds.add(tid); else state.pickedIds.delete(tid);
+        row.classList.toggle('selected', cb.checked);
+        updateSelCount();
+      };
+
+      const body = document.createElement('div');
+      body.className = 'tm-row-body';
+      const titleLine = document.createElement('div');
+      titleLine.className = 'tm-row-title-line';
+      if (t.active) {
+        const dot = document.createElement('span');
+        dot.className = 'tm-active-dot';
+        dot.title = 'Active tab in its window';
+        titleLine.appendChild(dot);
+      }
+      const titleEl = document.createElement('span');
+      titleEl.className = 'tm-row-title';
+      titleEl.textContent = (t._dupInfo ? `${t._dupInfo.emoji} ` : '') + t._cleanTitle;
+      titleEl.title = t.title || t.url || '';
+      titleLine.appendChild(titleEl);
+
+      const urlEl = document.createElement('div');
+      urlEl.className = 'tm-row-url';
+      urlEl.textContent = t.url || '';
+      urlEl.title = t.url || '';
+
+      const badges = document.createElement('div');
+      badges.className = 'tm-badges';
+      badges.innerHTML =
+        `<span class="tm-pill ${t._sleep ? 'sleep' : 'awake'}">${t._sleep ? 'SLEEPING' : 'AWAKE'}</span>` +
+        `<span class="tm-pill ${t._isAi ? 'ai' : 'web'}">${esc(t._srcLabel)}</span>`;
+      if (t._dupInfo) {
+        const dp = document.createElement('span');
+        dp.className = 'tm-pill dup';
+        dp.style.cssText = `border-color:${t._dupInfo.color};background:${t._dupInfo.bg};color:${t._dupInfo.fg};`;
+        dp.textContent = `${t._dupInfo.emoji} DUP #${t._dupInfo.index} ×${t._dupInfo.count}`;
+        dp.title = 'Click to filter to all copies of this duplicate';
+        dp.onclick = () => { state.selectedWin = 'all'; state.dupFilterKey = t._dupKey; renderWindowsSidebar(); renderTabList(); };
+        badges.appendChild(dp);
+      }
+      if (t._proj && t._proj.key !== 'misc') {
+        const pp = document.createElement('span');
+        pp.className = 'tm-pill proj';
+        pp.textContent = t._proj.title;
+        badges.appendChild(pp);
+      }
+      if (t._blank) {
+        const bp = document.createElement('span');
+        bp.className = 'tm-pill';
+        bp.textContent = 'BLANK';
+        badges.appendChild(bp);
+      }
+      if (state.selectedWin === 'all') {
+        const wp = document.createElement('span');
+        wp.className = 'tm-pill win';
+        wp.textContent = winDisplayName(t.window_id);
+        wp.title = 'Click to filter to this window';
+        wp.onclick = () => { state.selectedWin = String(t.window_id); state.dupFilterKey = ''; renderWindowsSidebar(); renderTabList(); };
+        badges.appendChild(wp);
+      }
+      body.append(titleLine, urlEl, badges);
+
+      const acts = document.createElement('div');
+      acts.className = 'tm-row-acts';
+      if (t.tab_id != null) {
+        const bF = document.createElement('button');
+        bF.type = 'button';
+        bF.className = 'tm-mini-btn';
+        bF.textContent = 'Focus';
+        bF.onclick = () => focusTab(t);
+        acts.appendChild(bF);
+        if (t._isAi) {
+          const bH = document.createElement('button');
+          bH.type = 'button';
+          bH.className = 'tm-mini-btn';
+          bH.textContent = 'Handover';
+          bH.onclick = () => handoverTab(t);
+          acts.appendChild(bH);
+        }
+        if (t.chat_id) {
+          const bC = document.createElement('button');
+          bC.type = 'button';
+          bC.className = 'tm-mini-btn';
+          bC.style.color = '#7dd3fc';
+          bC.textContent = 'Chat';
+          bC.title = `Open archived chat ${t.chat_id} in Chats section`;
+          bC.onclick = () => {
+            if (typeof window.__ccOpenChatFromIframe === 'function') window.__ccOpenChatFromIframe(t.chat_id);
+          };
+          acts.appendChild(bC);
+        }
+        const bX = document.createElement('button');
+        bX.type = 'button';
+        bX.className = 'tm-mini-btn danger';
+        bX.textContent = '✕';
+        bX.title = 'Close this tab (logged to History for 1-click restore)';
+        bX.onclick = () => closeTabs([t], `Closed "${t._cleanTitle.slice(0, 48)}"`);
+        acts.appendChild(bX);
+      }
+      row.append(cb, body, acts);
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+  }
+
+  function renderDuplicates() {
+    const body = document.getElementById('tm-dups-body');
+    const sum = document.getElementById('tm-dup-summary');
+    if (!body) return;
+    const blanks = state.liveTabs.filter(t => t._blank);
+    let extraCount = 0;
+    for (const g of state.dupGroups.values()) extraCount += Math.max(0, g.count - 1);
+    if (sum) sum.textContent = `${state.dupGroups.size} dup group(s) (${extraCount} extra) · ${blanks.length} blank/utility`;
+    body.replaceChildren();
+
+    if (!state.dupGroups.size) {
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.textContent = 'No duplicate tabs detected across open windows.';
+      body.appendChild(p);
+    } else {
+      for (const g of state.dupGroups.values()) {
+        const card = document.createElement('div');
+        card.className = 'tm-dup-card';
+        card.style.setProperty('--dup-color', g.color);
+        const head = document.createElement('div');
+        head.className = 'tm-dup-head';
+        const sampleTitle = (g.tabs[0]?.title || g.tabs[0]?.url || '').replace(/\s*-\s*Google Gemini$/i, '');
+        const left = document.createElement('div');
+        left.innerHTML = `<span class="tm-pill" style="border-color:${g.color};background:${g.bg};color:${g.fg};margin-right:6px;">${g.emoji} DUP #${g.index} ×${g.count}</span><strong style="font-size:13px;">${esc(sampleTitle)}</strong>`;
+        const bKeep = document.createElement('button');
+        bKeep.type = 'button';
+        bKeep.className = 'rt-btn amber';
+        bKeep.textContent = `Keep 1 Best, Close ${g.count - 1}`;
+        bKeep.onclick = () => {
+          const sorted = [...g.tabs].sort((a, b) => Number(b.active) - Number(a.active) || Number(a.discarded || a.status === 'unloaded') - Number(b.discarded || b.status === 'unloaded'));
+          const toClose = sorted.slice(1).map(x => state.liveTabs.find(lt => lt.tab_id === x.tab_id) || x);
+          closeTabs(toClose, `Closed ${toClose.length} duplicate extra(s) for ${g.emoji} DUP #${g.index}`);
+        };
+        head.append(left, bKeep);
+
+        const sl = document.createElement('div');
+        sl.className = 'tm-sub-list';
+        for (const rawT of g.tabs) {
+          const t = state.liveTabs.find(lt => lt.tab_id === rawT.tab_id) || rawT;
+          const sr = document.createElement('div');
+          sr.className = 'tm-sub-row';
+          const info = document.createElement('div');
+          info.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+          info.innerHTML = `<span class="tm-pill ${t._sleep ? 'sleep' : 'awake'}" style="margin-right:5px;">${t._sleep ? 'SLEEPING' : 'AWAKE'}</span>` +
+            (t.active ? '<span class="tm-pill" style="margin-right:5px;color:#7dd3fc;">ACTIVE</span>' : '') +
+            `<span class="tm-pill win" style="margin-right:6px;">${esc(winDisplayName(t.window_id))}</span>` +
+            `<span class="dim" style="font-family:ui-monospace,monospace;">${esc(t.url || '')}</span>`;
+          const sActs = document.createElement('div');
+          sActs.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+          const bF = document.createElement('button');
+          bF.type = 'button'; bF.className = 'tm-mini-btn'; bF.textContent = 'Focus';
+          bF.onclick = () => focusTab(t);
+          const bX = document.createElement('button');
+          bX.type = 'button'; bX.className = 'tm-mini-btn danger'; bX.textContent = 'Close';
+          bX.onclick = () => closeTabs([t], `Closed duplicate copy of "${(t._cleanTitle || '').slice(0, 40)}"`);
+          sActs.append(bF, bX);
+          sr.append(info, sActs);
+          sl.appendChild(sr);
+        }
+        card.append(head, sl);
+        body.appendChild(card);
+      }
+    }
+
+    if (blanks.length) {
+      const card = document.createElement('div');
+      card.className = 'sv-card';
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;';
+      head.innerHTML = `<div class="sv-card-title">🧹 Blank / Utility Tabs (${blanks.length})</div>`;
+      const bAll = document.createElement('button');
+      bAll.type = 'button'; bAll.className = 'rt-btn red'; bAll.textContent = `Close All ${blanks.length} Blank Tabs`;
+      bAll.onclick = () => {
+        if (!confirm(`Close all ${blanks.length} blank/utility tabs? (Restorable from History)`)) return;
+        closeTabs(blanks, `Closed ${blanks.length} blank/utility tabs`, true);
+      };
+      head.appendChild(bAll);
+      const sl = document.createElement('div');
+      sl.className = 'tm-sub-list';
+      for (const t of blanks) {
+        const sr = document.createElement('div');
+        sr.className = 'tm-sub-row';
+        sr.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${esc(t._cleanTitle)}</strong> · <span class="tm-pill win">${esc(winDisplayName(t.window_id))}</span> · <span class="dim">${esc(t.url || '')}</span></div>`;
+        const bX = document.createElement('button');
+        bX.type = 'button'; bX.className = 'tm-mini-btn danger'; bX.textContent = 'Close';
+        bX.onclick = () => closeTabs([t], `Closed blank tab "${t._cleanTitle}"`);
+        sr.appendChild(bX);
+        sl.appendChild(sr);
+      }
+      card.append(head, sl);
+      body.appendChild(card);
+    }
+  }
+
+  function renderProjectGroups() {
+    const body = document.getElementById('tm-groups-body');
+    if (!body) return;
+    const buckets = new Map();
+    for (const t of state.liveTabs) {
+      const p = t._proj || { key: 'misc', title: 'Misc / General', color: 'yellow' };
+      if (!buckets.has(p.key)) buckets.set(p.key, { ...p, tabs: [] });
+      buckets.get(p.key).tabs.push(t);
+    }
+    body.replaceChildren();
+    if (!buckets.size) {
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.style.padding = '16px';
+      p.textContent = 'No live tabs loaded yet.';
+      body.appendChild(p);
+      return;
+    }
+    const sorted = Array.from(buckets.values()).sort((a, b) => b.tabs.length - a.tabs.length);
+    for (const b of sorted) {
+      const colHex = GROUP_HEX[b.color] || '#38bdf8';
+      const sleep = b.tabs.filter(t => t._sleep).length;
+      const web = b.tabs.filter(t => !t._isAi).length;
+      const card = document.createElement('div');
+      card.className = 'sv-card';
+      card.style.borderTop = `3px solid ${colHex}`;
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;';
+      head.innerHTML = `<div><div class="sv-card-title">${esc(b.title)}</div><div class="sv-card-desc">${b.tabs.length} tabs · ${b.tabs.length - sleep} awake · ${sleep} sleeping · ${web} web</div></div>`;
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;';
+      if (b.key === 'cleanup') {
+        const bClose = document.createElement('button');
+        bClose.type = 'button'; bClose.className = 'rt-btn red'; bClose.textContent = `Close All (${b.tabs.length})`;
+        bClose.onclick = () => {
+          if (!confirm(`Close all ${b.tabs.length} Cleanup (dup/blank) tabs? (Restorable from History)`)) return;
+          closeTabs(b.tabs, `Closed ${b.tabs.length} tab(s) from Cleanup group`, true);
+        };
+        btnRow.appendChild(bClose);
+      } else {
+        const bGrp = document.createElement('button');
+        bGrp.type = 'button'; bGrp.className = 'rt-btn blue'; bGrp.textContent = 'Apply Chrome Group';
+        bGrp.onclick = () => groupTabs(b.tabs, b.title, b.color);
+        btnRow.appendChild(bGrp);
+      }
+      const list = document.createElement('div');
+      list.className = 'tm-sub-list';
+      list.style.maxHeight = '210px';
+      for (const t of b.tabs) {
+        const sr = document.createElement('div');
+        sr.className = 'tm-sub-row';
+        sr.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t._dupInfo ? t._dupInfo.emoji + ' ' : ''}${esc(t._cleanTitle)}</div>` +
+          `<span class="tm-pill ${t._sleep ? 'sleep' : 'awake'}">${t._sleep ? 'SLEEP' : 'AWAKE'}</span>`;
+        list.appendChild(sr);
+      }
+      card.append(head, btnRow, list);
+      body.appendChild(card);
+    }
+  }
+
+  function renderSavedWindows() {
+    const body = document.getElementById('tm-saved-body');
+    if (!body) return;
+    body.replaceChildren();
+    if (!state.savedWins.length) {
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.style.padding = '16px';
+      p.textContent = 'No archived windows in data/saved_windows.json yet. Click 📦 on any window in the Manager sidebar to archive it.';
+      body.appendChild(p);
+      return;
+    }
+    for (const sw of state.savedWins) {
+      const tabs = Array.isArray(sw.tabs) ? sw.tabs : [];
+      const card = document.createElement('div');
+      card.className = 'sv-card';
+      const when = sw.saved_at ? new Date(Number(sw.saved_at) * 1000).toLocaleString() : '';
+      card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">` +
+        `<div><div class="sv-card-title">${esc(sw.name || sw.snapshot_id)}</div>` +
+        `<div class="sv-card-desc">${tabs.length} tabs${when ? ' · ' + esc(when) : ''}</div></div></div>`;
+      const sl = document.createElement('div');
+      sl.className = 'tm-sub-list';
+      sl.style.maxHeight = '190px';
+      for (const t of tabs) {
+        const sr = document.createElement('div');
+        sr.className = 'tm-sub-row';
+        sr.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.title || t.url || 'Untitled')}</div><span class="dim" style="font-size:10px;">${esc(getDomain(t.url))}</span>`;
+        sl.appendChild(sr);
+      }
+      const acts = document.createElement('div');
+      acts.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+      const bRes = document.createElement('button');
+      bRes.type = 'button'; bRes.className = 'rt-btn green'; bRes.textContent = 'Restore Window';
+      bRes.onclick = async () => {
+        const keep = !!document.getElementById('tm-keep-snapshot')?.checked;
+        try {
+          await post('/api/open-tabs/windows/restore', { snapshot_id: sw.snapshot_id, focused: true, delete: !keep });
+          setMsg(`Restoring "${sw.name || sw.snapshot_id}" (${keep ? 'kept snapshot' : 'removed snapshot'})`);
+          state.landscapeDirty = true;
+          setTimeout(() => loadAll(true), 1600);
+          setTimeout(() => loadAll(true), 3400);
+        } catch (err) { setMsg(`Restore failed: ${err?.message || err}`, true); }
+      };
+      const bDel = document.createElement('button');
+      bDel.type = 'button'; bDel.className = 'rt-btn red'; bDel.textContent = 'Delete Snapshot';
+      bDel.onclick = async () => {
+        if (!confirm(`Permanently delete snapshot "${sw.name || sw.snapshot_id}"?`)) return;
+        try {
+          await api(`/api/open-tabs/windows/${encodeURIComponent(sw.snapshot_id)}`, { method: 'DELETE' });
+          setMsg(`Deleted snapshot "${sw.name || sw.snapshot_id}"`);
+          state.landscapeDirty = true;
+          loadAll(true);
+        } catch (err) { setMsg(`Delete failed: ${err?.message || err}`, true); }
+      };
+      acts.append(bRes, bDel);
+      card.append(sl, acts);
+      body.appendChild(card);
+    }
+  }
+
+  function renderHistory() {
+    const el = document.getElementById('tm-history-list');
+    if (!el) return;
+    el.replaceChildren();
+    if (!state.history.length) {
+      el.innerHTML = '<p class="dim" style="font-size:12px;">No close, move, or group actions logged yet.</p>';
+      return;
+    }
+    for (const h of state.history) {
+      const card = document.createElement('div');
+      card.className = `tm-hist-item ${h.action || ''} ${h.state || ''}${h.undone ? ' undone' : ''}`;
+      const top = document.createElement('div');
+      top.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px;';
+      top.innerHTML = `<div><span class="tm-pill">${esc((h.state || 'applied').toUpperCase())}</span> <span class="tm-pill">${esc((h.action || 'action').toUpperCase())}</span></div><span class="dim" style="font-size:10.5px;">${esc(h.ts || '')}${h.undone ? ' · undone' : ''}</span>`;
+      const det = document.createElement('div');
+      det.textContent = h.detail || `${h.action} (${(h.tab_ids || []).length} tabs)`;
+      card.append(top, det);
+      if (!h.undone && h.state === 'applied') {
+        const acts = document.createElement('div');
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'tm-mini-btn'; b.textContent = 'Restore / Undo';
+        b.onclick = () => restoreHistoryEntry(h);
+        acts.appendChild(b);
+        card.appendChild(acts);
+      }
+      el.appendChild(card);
+    }
+  }
+
+  function renderRules() {
+    const el = document.getElementById('tm-rules-list');
+    if (!el) return;
+    el.replaceChildren();
+    if (!state.customRules.length) {
+      el.innerHTML = '<p class="dim" style="font-size:12px;">No custom rules yet. Built-in rules already cover Welfare/Grants/Warrumbungle, Chat Context, ORBCAT, VFT, Geopolitics, and Games.</p>';
+      return;
+    }
+    state.customRules.forEach((r, idx) => {
+      const row = document.createElement('div');
+      row.className = 'tm-sub-row';
+      row.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">` +
+        `<code style="color:#7dd3fc;">${esc(r.pattern)}</code> ` +
+        `<span class="dim">(${esc(r.field || 'both')})</span> → ` +
+        `<span class="tm-pill proj">${esc(r.projectTitle || r.projectKey)}</span></div>`;
+      const del = document.createElement('button');
+      del.type = 'button'; del.className = 'tm-mini-btn danger'; del.textContent = 'Remove';
+      del.onclick = () => {
+        state.customRules.splice(idx, 1);
+        saveCustomRules();
+        recomputeClassification();
+        renderRules();
+        setMsg('Rule removed.');
+      };
+      row.appendChild(del);
+      el.appendChild(row);
+    });
+  }
+
+  function renderAll() {
+    renderWindowsSidebar();
+    renderTabList();
+    if (state.activeSub === 'dups') renderDuplicates();
+    else if (state.activeSub === 'groups') renderProjectGroups();
+    else if (state.activeSub === 'saved') renderSavedWindows();
+    else if (state.activeSub === 'history') { renderHistory(); renderRules(); }
+  }
+
+  async function focusTab(t) {
+    try {
+      await post('/api/open-tabs/focus', { tab_id: t.tab_id, window_id: t.window_id });
+      setMsg(`Focused tab ${t.tab_id}`);
+    } catch (err) { setMsg(`Focus failed: ${err?.message || err}`, true); }
+  }
+  async function handoverTab(t) {
+    const txt = prompt(`Insert-only handover note for "${t._cleanTitle}":`, '');
+    if (!txt || !txt.trim()) return;
+    try {
+      await post('/api/open-tabs/handover', { tab_id: t.tab_id, window_id: t.window_id, text: txt.trim() });
+      setMsg(`Queued handover into tab ${t.tab_id}`);
+    } catch (err) { setMsg(`Handover failed: ${err?.message || err}`, true); }
+  }
+  async function closeTabs(tabs, detailMsg, skipConfirm = false) {
+    const ids = tabs.map(t => Number(t.tab_id)).filter(Number.isFinite);
+    const urls = tabs.map(t => t.url).filter(Boolean);
+    if (!ids.length) return;
+    if (!skipConfirm && ids.length > 1 && !confirm(`Close ${ids.length} tab(s)? (Logged to History for 1-click restore)`)) return;
+    try {
+      await post('/api/open-tabs/command', { action: 'close', tab_ids: ids });
+      pushHistory({ action: 'close', state: 'applied', tab_ids: ids, urls, detail: detailMsg || `Closed ${ids.length} tab(s)` });
+      ids.forEach(id => state.pickedIds.delete(String(id)));
+      state.landscapeDirty = true;
+      setMsg(`Queued close for ${ids.length} tab(s)`);
+      setTimeout(() => loadAll(true), 800);
+    } catch (err) { setMsg(`Close failed: ${err?.message || err}`, true); }
+  }
+  async function moveTabs(tabs, targetWinId) {
+    const ids = tabs.map(t => Number(t.tab_id)).filter(Number.isFinite);
+    if (!ids.length || !targetWinId) return;
+    try {
+      await post('/api/open-tabs/command', { action: 'move', tab_ids: ids, window_id: Number(targetWinId), index: -1 });
+      const fromWid = tabs[0]?.window_id;
+      pushHistory({ action: 'move', state: 'applied', tab_ids: ids, from_window_id: fromWid, to_window_id: Number(targetWinId), detail: `Moved ${ids.length} tab(s) → ${winDisplayName(targetWinId)}` });
+      state.landscapeDirty = true;
+      setMsg(`Queued move of ${ids.length} tab(s) → ${winDisplayName(targetWinId)}`);
+      setTimeout(() => loadAll(true), 800);
+    } catch (err) { setMsg(`Move failed: ${err?.message || err}`, true); }
+  }
+  async function groupTabs(tabs, title, color = 'blue') {
+    const ids = tabs.map(t => Number(t.tab_id)).filter(Number.isFinite);
+    if (!ids.length || !title) return;
+    try {
+      await post('/api/open-tabs/command', { action: 'group', tab_ids: ids, title, color });
+      pushHistory({ action: 'group', state: 'applied', tab_ids: ids, title, detail: `Grouped ${ids.length} tab(s) into "${title}"` });
+      state.landscapeDirty = true;
+      setMsg(`Queued Chrome group "${title}" (${ids.length} tabs)`);
+      setTimeout(() => loadAll(true), 800);
+    } catch (err) { setMsg(`Group failed: ${err?.message || err}`, true); }
+  }
+  async function archiveWindow(wid, tabs) {
+    const name = prompt(`Archive & close "${winDisplayName(wid)}" as a persistent Ghost (data/ghost_windows.json):`, winDisplayName(wid));
+    if (!name || !name.trim()) return;
+    try {
+      const r = await post('/api/open-tabs/ghosts/archive-window', { window_id: Number(wid), name: name.trim(), close: true });
+      const d = await r.json().catch(() => ({}));
+      if (!d || d.ok === false) throw new Error(d?.error || 'Archive rejected by server');
+      const count = d.tab_count ?? tabs.length;
+      pushHistory({ action: 'close', state: 'applied', from_window_id: Number(wid), tab_ids: tabs.map(t => t.tab_id).filter(Boolean), urls: tabs.map(t => t.url).filter(Boolean), detail: `Archived & closed "${name.trim()}" as persistent ghost (${count} tabs)` });
+      state.landscapeDirty = true;
+      setMsg(`Archived "${name.trim()}" as persistent ghost (${count} tabs)`);
+      setTimeout(() => loadAll(true), 800);
+    } catch (err) { setMsg(`Archive failed: ${err?.message || err}`, true); }
+  }
+  async function restoreHistoryEntry(h) {
+    try {
+      if (h.action === 'close' && Array.isArray(h.urls) && h.urls.length) {
+        const lazy = h.urls.length > 2;
+        for (const u of h.urls) {
+          const body = { action: 'open', url: u, active: false, discard: lazy };
+          if (h.from_window_id != null) body.window_id = Number(h.from_window_id);
+          const r = await post('/api/open-tabs/command', body);
+          const d = await r.json().catch(() => ({}));
+          if (d && d.ok === false) throw new Error(d.error || 'Open command rejected');
+        }
+        setMsg(`Reopened ${h.urls.length} tab(s)${lazy ? ' (lazy/sleeping)' : ''}`);
+      } else if (h.action === 'move' && h.from_window_id != null && Array.isArray(h.tab_ids) && h.tab_ids.length) {
+        const r = await post('/api/open-tabs/command', { action: 'move', tab_ids: h.tab_ids, window_id: Number(h.from_window_id), index: -1 });
+        const d = await r.json().catch(() => ({}));
+        if (d && d.ok === false) throw new Error(d.error || 'Move command rejected');
+        setMsg(`Moved back to ${winDisplayName(h.from_window_id)}`);
+      } else {
+        const r = await post('/api/open-tabs/command', { action: 'undo' });
+        const d = await r.json().catch(() => ({}));
+        if (d && d.ok === false) throw new Error(d.error || 'Undo command rejected');
+        setMsg('Queued extension undo');
+      }
+      h.undone = true;
+      persistHistory();
+      renderHistory();
+      state.landscapeDirty = true;
+      setTimeout(() => loadAll(true), 850);
+    } catch (err) { setMsg(`Restore failed: ${err?.message || err}`, true); }
+  }
+
+  // Wire controls
+  document.getElementById('tm-btn-refresh')?.addEventListener('click', () => {
+    loadAll(false);
+    const fr = document.getElementById('tm-landscape-frame');
+    if (state.activeSub === 'landscape' && fr && fr.getAttribute('src')) {
+      try {
+        const innerBtn = fr.contentWindow?.document?.getElementById('btnRefresh');
+        if (innerBtn) innerBtn.click();
+        else fr.contentWindow?.location?.reload();
+      } catch (_) {
+        fr.setAttribute('src', fr.dataset.src || '/tabs');
+      }
+      state.landscapeDirty = false;
+    }
+  });
+  document.getElementById('tm-btn-popout')?.addEventListener('click', async () => {
+    const btn = document.getElementById('tm-btn-popout');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await api('/api/tabs/open-popup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) {
+        setMsg(`Pop out failed: ${d.error || d.detail || ('HTTP ' + r.status)}`, true);
+      } else {
+        setMsg(d.focused ? 'Focused Virtual Tab Landscape window' : 'Opened Virtual Tab Landscape window');
+      }
+    } catch (err) {
+      setMsg(`Pop out failed: ${err?.message || err}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  document.getElementById('tm-btn-undo')?.addEventListener('click', async () => {
+    try {
+      const prev = await fetch('/api/open-tabs/undo-status').then(r => r.ok ? r.json() : {}).catch(() => ({}));
+      const prevSeq = Number(prev?.seq || 0);
+      await post('/api/open-tabs/command', { action: 'undo' });
+      setMsg('Running extension undo…');
+      for (let i = 0; i < 10; i++) {
+        await new Promise(res => setTimeout(res, 350));
+        const st = await fetch('/api/open-tabs/undo-status').then(r => r.ok ? r.json() : {}).catch(() => ({}));
+        if (Number(st?.seq || 0) > prevSeq) {
+          setMsg(st.message || (st.ok ? 'Undo completed.' : (st.error || 'Undo failed.')), !st.ok);
+          state.landscapeDirty = true;
+          setTimeout(() => loadAll(true), 400);
+          return;
+        }
+      }
+      setMsg('Undo timed out — extension may be reloading or asleep. Try Reload Ext.', true);
+    } catch (err) { setMsg(`Undo failed: ${err?.message || err}`, true); }
+  });
+  document.getElementById('tm-btn-reload-ext')?.addEventListener('click', async () => {
+    try {
+      await post('/api/open-tabs/command', { action: 'reload_extension' });
+      setMsg('Queued extension reload (chrome.runtime.reload)');
+    } catch (err) { setMsg(`Reload failed: ${err?.message || err}`, true); }
+  });
+  let _tmSearchTimer = 0;
+  document.getElementById('tm-search')?.addEventListener('input', e => {
+    state.search = e.target.value;
+    clearTimeout(_tmSearchTimer);
+    _tmSearchTimer = setTimeout(renderTabList, 120);
+  });
+  document.getElementById('tm-sort')?.addEventListener('change', e => { state.sort = e.target.value; renderTabList(); });
+  document.querySelectorAll('#tm-filter-chips .tm-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.filter = btn.dataset.tmfilter || 'all';
+      document.querySelectorAll('#tm-filter-chips .tm-chip').forEach(b => b.classList.toggle('active', b === btn));
+      renderTabList();
+    });
+  });
+  document.getElementById('tm-sel-visible')?.addEventListener('click', () => {
+    getFilteredTabs().forEach(t => { if (t.tab_id != null) state.pickedIds.add(String(t.tab_id)); });
+    renderTabList();
+  });
+  document.getElementById('tm-sel-clear')?.addEventListener('click', () => { state.pickedIds.clear(); renderTabList(); });
+  document.getElementById('tm-bulk-move')?.addEventListener('click', () => {
+    const dest = document.getElementById('tm-bulk-target-win')?.value;
+    const picked = state.liveTabs.filter(t => state.pickedIds.has(String(t.tab_id)));
+    if (!picked.length) return setMsg('Select tabs first.', true);
+    if (!dest) return setMsg('Pick a destination window.', true);
+    moveTabs(picked, dest);
+  });
+  document.getElementById('tm-bulk-group')?.addEventListener('click', () => {
+    const title = (document.getElementById('tm-bulk-group-name')?.value || '').trim();
+    const picked = state.liveTabs.filter(t => state.pickedIds.has(String(t.tab_id)));
+    if (!picked.length) return setMsg('Select tabs first.', true);
+    if (!title) return setMsg('Enter a tab group name.', true);
+    groupTabs(picked, title);
+  });
+  document.getElementById('tm-bulk-close')?.addEventListener('click', () => {
+    const picked = state.liveTabs.filter(t => state.pickedIds.has(String(t.tab_id)));
+    if (!picked.length) return setMsg('Select tabs first.', true);
+    closeTabs(picked, `Closed ${picked.length} selected tab(s)`);
+  });
+  document.getElementById('tm-btn-clean-dups')?.addEventListener('click', () => {
+    const extras = [];
+    for (const g of state.dupGroups.values()) {
+      const sorted = [...g.tabs].sort((a, b) => Number(b.active) - Number(a.active) || Number(a.discarded || a.status === 'unloaded') - Number(b.discarded || b.status === 'unloaded'));
+      sorted.slice(1).forEach(x => extras.push(state.liveTabs.find(lt => lt.tab_id === x.tab_id) || x));
+    }
+    if (!extras.length) return setMsg('No duplicate extras to clean.');
+    if (!confirm(`Close ${extras.length} duplicate extra tab(s) across ${state.dupGroups.size} group(s), keeping 1 best copy each?`)) return;
+    closeTabs(extras, `Cleaned ${extras.length} duplicate extra tab(s)`, true);
+  });
+  document.getElementById('tm-btn-clean-blanks')?.addEventListener('click', () => {
+    const blanks = state.liveTabs.filter(t => t._blank);
+    if (!blanks.length) return setMsg('No blank/utility tabs found.');
+    if (!confirm(`Close all ${blanks.length} blank/utility tabs? (Restorable from History)`)) return;
+    closeTabs(blanks, `Closed ${blanks.length} blank/utility tabs`, true);
+  });
+  document.getElementById('tm-btn-edit-rules-jump')?.addEventListener('click', () => {
+    if (typeof window.__ccSwitchAppView === 'function') window.__ccSwitchAppView('tabs', 'history');
+  });
+  document.getElementById('tm-hist-undo-ext')?.addEventListener('click', () => document.getElementById('tm-btn-undo')?.click());
+  document.getElementById('tm-hist-clear')?.addEventListener('click', () => {
+    state.history = [];
+    persistHistory();
+    renderHistory();
+    setMsg('Cleared local history log.');
+  });
+  document.getElementById('tm-rule-form')?.addEventListener('submit', e => {
+    e.preventDefault();
+    const pat = (document.getElementById('tm-rule-pattern')?.value || '').trim();
+    const field = document.getElementById('tm-rule-field')?.value || 'both';
+    const [projectKey, projectTitle, color] = (document.getElementById('tm-rule-project')?.value || 'welfare|Welfare Survey & ReciproCity|green').split('|');
+    if (!pat) return;
+    state.customRules.unshift({ pattern: pat, field, projectKey, projectTitle, color });
+    saveCustomRules();
+    document.getElementById('tm-rule-pattern').value = '';
+    recomputeClassification();
+    renderRules();
+    setMsg(`Added rule: "${pat}" → ${projectTitle}`);
+  });
+  const keepChk = document.getElementById('tm-keep-snapshot');
+  if (keepChk) {
+    try { keepChk.checked = localStorage.getItem(KEEP_SNAP_KEY) === '1'; } catch (_) {}
+    keepChk.addEventListener('change', () => {
+      try { localStorage.setItem(KEEP_SNAP_KEY, keepChk.checked ? '1' : '0'); } catch (_) {}
+    });
+  }
+
+  window.__ccTabManager = {
+    getActiveSub: () => state.activeSub,
+    onShow: (sub) => {
+      state.activeSub = sub || 'landscape';
+      // Sync shared localStorage edits made inside the /tabs Landscape iframe
+      const savedLayout = loadLayoutObj();
+      if (savedLayout && savedLayout.customNames) {
+        state.customNames = { ...DEFAULT_WINDOW_NAMES, ...savedLayout.customNames };
+      }
+      state.history = loadHistory();
+      state.customRules = loadCustomRules();
+      if (state.activeSub === 'landscape') {
+        const fr = document.getElementById('tm-landscape-frame');
+        if (fr) {
+          if (!fr.getAttribute('src')) {
+            fr.setAttribute('src', fr.dataset.src || '/tabs');
+            state.landscapeDirty = false;
+          } else if (state.landscapeDirty) {
+            fr.contentWindow?.location.reload();
+            state.landscapeDirty = false;
+          }
+        }
+        if (!state.loaded) loadAll(true);
+      } else {
+        if (!state.loaded) loadAll(false);
+        else recomputeClassification();
+      }
+    },
+  };
+
+  setTimeout(refreshBadgeOnly, 1200);
 })();
 </script>
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chat Context Sync",
-  "version": "2.11.8",
+  "version": "2.11.9",
   "description": "Automatically syncs Gemini, Claude, ChatGPT, NotebookLM, Perplexity, Grok, DeepSeek, Mistral, AI Studio, Copilot, Poe, Qwen, Kimi, Meta AI, HuggingChat & Duck.ai conversations and provides an offline context drawer.",
   "icons": {
     "16": "icons/icon16.png",
@@ -15,7 +15,8 @@
     "downloads",
     "alarms",
     "scripting",
-    "tabs"
+    "tabs",
+    "tabGroups"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -86,9 +86,12 @@ class TestContinueV57(unittest.TestCase):
         res_default = eng.continue_chat("c_v57", include_related_sessions=False)
         self.assertTrue(res_default["found"])
         self.assertEqual(res_default["engine"], "paragon")
-        self.assertTrue(res_default["v57_packet"].startswith("# v5.7:"))
+        self.assertNotIn("v57_packet", res_default)
         self.assertEqual(res_default["v57_mode"], "COMPRESSED_V5_7")
         self.assertIn("[STATE]", res_default["semantic_state"])
+
+        res_debug = eng.continue_chat("c_v57", include_related_sessions=False, debug=True)
+        self.assertTrue(res_debug["v57_packet"].startswith("# v5.7:"))
 
         res_v57 = eng.continue_chat("c_v57", include_related_sessions=False, engine="v57")
         self.assertEqual(res_v57["engine"], "v57")

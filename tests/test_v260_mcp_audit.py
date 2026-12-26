@@ -31,8 +31,8 @@ def _call_rpc(name, arguments=None, req_id=1, compact=False):
 class TestMCPFullAndCompactCatalog(unittest.TestCase):
     def test_full_and_compact_tool_counts_and_bijection(self):
         full_names = [t["name"] for t in mcp_server.TOOLS]
-        self.assertEqual(len(full_names), 67)
-        self.assertEqual(len(set(full_names)), 67)
+        self.assertEqual(len(full_names), 69)
+        self.assertEqual(len(set(full_names)), 69)
 
         compact_tools = mcp_server.get_compact_tools()
         compact_names = [t["name"] for t in compact_tools]
@@ -88,7 +88,7 @@ class TestMCPProtocolHandling(unittest.TestCase):
 
         full_list = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}, compact=False, full=True)["result"]["tools"]
         comp_list = _rpc("tools/list", req_id=5, compact=True)["result"]["tools"]
-        self.assertEqual(len(full_list), 67)
+        self.assertEqual(len(full_list), 69)
         self.assertEqual(len(comp_list), 18)
 
     def test_protocol_errors_invalid_requests_and_unknown_tools(self):

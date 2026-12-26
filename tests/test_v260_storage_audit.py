@@ -253,12 +253,12 @@ class TestStorageCodecEdgeCases(unittest.TestCase):
 
             # Batch fast path (all 388B) and mixed path (388B + 386B)
             mat_fast, valid_fast = decode_emb_batch([b388, encode_emb_i8(_unit_vec(2))])
-            self.assertTrue(np.all(valid_fast))
+            np.testing.assert_array_equal(valid_fast, [False, True])
             self.assertTrue(np.all(np.isfinite(mat_fast)))
             np.testing.assert_array_equal(mat_fast[0], np.zeros(EMB_DIM, dtype=np.float32))
 
             mat_mix, valid_mix = decode_emb_batch([b388, b386, None, b""])
-            np.testing.assert_array_equal(valid_mix, [True, True, False, False])
+            np.testing.assert_array_equal(valid_mix, [False, False, False, False])
             self.assertTrue(np.all(np.isfinite(mat_mix)))
 
     def test_residual_int4_nan_inf_and_invalid_inputs(self):

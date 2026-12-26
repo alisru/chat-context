@@ -150,7 +150,7 @@ class SQLiteHealthProbe(ClientProbe):
         except OSError:
             return False
 
-    def diagnose(self) -> list[DiagnosticIssue]:
+    def diagnose(self, deep: bool = False) -> list[DiagnosticIssue]:
         if not self.detect():
             return [DiagnosticIssue(self.name, "error", f"SQLite DB not found at {self.db_path}")]
         issues: list[DiagnosticIssue] = []
@@ -164,14 +164,32 @@ class SQLiteHealthProbe(ClientProbe):
                 if jm == "wal"
                 else DiagnosticIssue(self.name, "warning", f"SQLite journal_mode is '{jm}', expected 'wal'.", fixable=True)
             )
-            qc = [str(r[0]) for r in cur.execute("PRAGMA quick_check;").fetchall() if r]
-            issues.append(
-                DiagnosticIssue(self.name, "ok", "SQLite PRAGMA quick_check passed.")
-                if qc == ["ok"]
-                else DiagnosticIssue(self.name, "error", f"SQLite quick_check failed: {'; '.join(qc)}")
-            )
+            if deep:
+                qc = [str(r[0]) for r in cur.execute("PRAGMA quick_check;").fetchall() if r]
+                issues.append(
+                    DiagnosticIssue(self.name, "ok", "SQLite PRAGMA quick_check passed.")
+                    if qc == ["ok"]
+                    else DiagnosticIssue(self.name, "error", f"SQLite quick_check failed: {'; '.join(qc)}")
+                )
+            else:
+                cur.execute("SELECT 1").fetchone()
+                issues.append(DiagnosticIssue(self.name, "ok", "SQLite connection check passed (pass ?deep=1 for quick_check)."))
             tables = {str(r[0]) for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
-            missing = [t for t in self.REQUIRED_FTS_TABLES if t not in tables]
+            req_fts = list(self.REQUIRED_FTS_TABLES)
+            try:
+                from .db import get_canvases_db_path, is_separate_canvases_db
+                if is_separate_canvases_db() and "canvases_fts" in req_fts:
+                    cv_path = get_canvases_db_path()
+                    if cv_path.is_file():
+                        cv_con = sqlite3.connect(str(cv_path), timeout=3.0)
+                        try:
+                            cv_tables = {str(r[0]) for r in cv_con.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
+                            tables.update(cv_tables)
+                        finally:
+                            cv_con.close()
+            except Exception:
+                pass
+            missing = [t for t in req_fts if t not in tables]
             issues.append(
                 DiagnosticIssue(self.name, "ok", "All required FTS5 tables present.")
                 if not missing
@@ -387,13 +405,13 @@ class EnvironmentDoctor:
             return "warning"
         return "ok"
 
-    def diagnose(self) -> dict[str, Any]:
+    def diagnose(self, deep: bool = False) -> dict[str, Any]:
         all_issues: list[DiagnosticIssue] = []
         probe_results: dict[str, Any] = {}
         for p in self.probes:
             try:
                 detected = bool(p.detect())
-                iss = p.diagnose()
+                iss = p.diagnose(deep=deep) if isinstance(p, SQLiteHealthProbe) else p.diagnose()
             except Exception as exc:
                 detected = False
                 iss = [DiagnosticIssue(p.name, "error", f"Probe failed: {exc}")]

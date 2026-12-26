@@ -66,6 +66,7 @@ Google Gemini web pages enforce strict **Content Security Policies (CSP)** that 
    - Uses a 1-second SPA URL polling loop to detect conversation switches.
    - Extracts structured conversation turns from custom elements (`<user-query>`, `<model-response>`).
    - Extracts canvas documents from Gemini markdown elements (`.artifact-container`, `iframe.markdown-canvas-iframe`).
+   - Patches Gemini's `@`-mentions custom-MCP menu (`patchGeminiChatContextMentionIcons()`): detects `button.at-mentions-v2-item` rows for **Chat Context** whose `img.at-mentions-v2-item-icon` has an empty `src=""` and injects a Trusted-Types-safe inline `<svg>` matching `ui/icon.svg` via `document.createElementNS` while hiding (not removing) Angular's `<img>` and filtering self-mutations out of the sync `MutationObserver`.
 2. **Background Service Worker (`background.js`)**:
    - Acts as a privileged relay. When `content.js` calls `chrome.runtime.sendMessage()`, `background.js` executes the actual `fetch()` call to the local server (`http://127.0.0.1:8767`, with fallback port scanning).
    - Because extensions possess independent origin privileges, requests to local ports are completely exempt from page CSP headers.

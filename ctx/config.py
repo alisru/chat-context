@@ -24,6 +24,7 @@ _CONFIG_CACHE_VAL: Dict[str, Any] | None = None
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "allowed_folders": [],
+    "allowed_extension_ids": [],
     "separate_canvases_db": False,
     "enable_local_plugins": False,
     "search_backend": "fractal_v7_pdx74_simd",  # "fractal_v7_pdx74_simd" | "fractal_v7_iongates" | "fractal_int8" | "fractal_pdx74" | "legacy"

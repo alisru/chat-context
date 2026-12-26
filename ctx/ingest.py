@@ -444,13 +444,15 @@ def remediate_legacy_canvas_extensions(con) -> dict:
                 files_to_unlink.append(old_path)
         except Exception:
             continue
-        con.execute(
-            "UPDATE canvases SET content=?, type=?, file_path=? WHERE id=?",
-            (new_content, new_type, str(new_path), cid),
-        )
+        from .db import CHATS_WRITE_LOCK
+        with CHATS_WRITE_LOCK:
+            con.execute(
+                "UPDATE canvases SET content=?, type=?, file_path=? WHERE id=?",
+                (new_content, new_type, str(new_path), cid),
+            )
+            con.commit()
         remediated.append({"id": cid, "title": title, "old_path": old_path_str, "new_path": str(new_path)})
     if remediated:
-        con.commit()
         for old_p in files_to_unlink:
             try:
                 if old_p.exists():
@@ -471,7 +473,8 @@ def ingest_file(con, file_path: Path):
     file_id = "file-" + hashlib.sha1(norm_path.encode("utf-8", errors="replace")).hexdigest()[:16]
 
     # Fast skip check BEFORE opening and parsing file
-    row = con.execute("SELECT src_mtime FROM chats WHERE id=? OR src_path=?", (file_id, str(file_path.resolve()) if file_path.exists() else file_name)).fetchone()
+    resolved_str = str(file_path.resolve()) if file_path.exists() else file_name
+    row = con.execute("SELECT src_mtime FROM chats WHERE id=? OR src_path IN (?, ?)", (file_id, resolved_str, file_name)).fetchone()
     if row and row["src_mtime"] is not None and row["src_mtime"] >= mtime:
         return None, "unchanged"
 
@@ -876,21 +879,26 @@ def is_chat_censored(con, chat_id: str = "", url: str = "") -> bool:
         exact_clauses.append("(url IS NOT NULL AND url != '' AND url=?)")
         exact_params.append(u)
 
-    if exact_clauses:
-        sql = "SELECT 1 FROM censored_chats WHERE " + " OR ".join(exact_clauses) + " LIMIT 1"
-        if con.execute(sql, tuple(exact_params)).fetchone():
-            return True
-
-    if convo_id and len(convo_id) >= 8:
-        escaped_cid = convo_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        rows = con.execute(
-            "SELECT chat_id, url FROM censored_chats WHERE chat_id LIKE ? ESCAPE '\\' OR (url IS NOT NULL AND url != '' AND url LIKE ? ESCAPE '\\')",
-            (f"%{escaped_cid}", f"%{escaped_cid}%"),
-        ).fetchall()
-        for r in rows:
-            _, _, r_convo_id = canonicalize_chat_ref(r["chat_id"] or "", r["url"] or "")
-            if r_convo_id == convo_id:
+    try:
+        if exact_clauses:
+            sql = "SELECT 1 FROM censored_chats WHERE " + " OR ".join(exact_clauses) + " LIMIT 1"
+            if con.execute(sql, tuple(exact_params)).fetchone():
                 return True
+
+        if convo_id and len(convo_id) >= 8:
+            escaped_cid = convo_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            rows = con.execute(
+                "SELECT chat_id, url FROM censored_chats WHERE chat_id LIKE ? ESCAPE '\\' OR (url IS NOT NULL AND url != '' AND url LIKE ? ESCAPE '\\')",
+                (f"%{escaped_cid}", f"%{escaped_cid}%"),
+            ).fetchall()
+            for r in rows:
+                _, _, r_convo_id = canonicalize_chat_ref(r["chat_id"] or "", r["url"] or "")
+                if r_convo_id == convo_id:
+                    return True
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        raise
 
     return False
 
@@ -966,16 +974,18 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
     if is_chat_censored(con, chat_id=chat_id, url=url):
         return True, f"censored-{chat_id}"
 
+    from .db import CHATS_WRITE_LOCK
     workspace = (payload.get("workspace") or "default").strip() or "default"
     started_tx = False
     used_savepoint = False
-    if not con.in_transaction:
-        con.execute("BEGIN IMMEDIATE")
-        started_tx = True
-    else:
-        con.execute("SAVEPOINT ingest_payload_sp")
-        used_savepoint = True
+    CHATS_WRITE_LOCK.acquire()
     try:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        else:
+            con.execute("SAVEPOINT ingest_payload_sp")
+            used_savepoint = True
 
         # Fetch existing messages for chat_id
         existing_rows = con.execute(
@@ -1066,12 +1076,17 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                 cur_sf_row = con.execute("SELECT served_files_json FROM chats WHERE id=?", (chat_id,)).fetchone()
                 if cur_sf_row and cur_sf_row[0]:
                     for prev_sf in json.loads(cur_sf_row[0]):
-                        fn = str(prev_sf.get("filename") or prev_sf if isinstance(prev_sf, str) else "").strip()
+                        if isinstance(prev_sf, dict):
+                            fn = str(prev_sf.get("filename") or prev_sf.get("name") or "").strip()
+                        elif isinstance(prev_sf, str):
+                            fn = prev_sf.strip()
+                        else:
+                            fn = ""
                         if fn and fn not in seen_sf:
                             seen_sf.add(fn)
                             norm_served.append(prev_sf if isinstance(prev_sf, dict) else {"filename": fn, "type": ""})
-            except Exception:
-                pass
+            except Exception as _sf_exc:
+                print(f"[ingest] served_files_json merge warning for {chat_id}: {_sf_exc}", flush=True)
             for sf in raw_served:
                 if isinstance(sf, dict):
                     fn = str(sf.get("filename") or sf.get("name") or "").strip()
@@ -1085,8 +1100,8 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
             if norm_served:
                 try:
                     con.execute("UPDATE chats SET served_files_json=? WHERE id=?", (json.dumps(norm_served), chat_id))
-                except Exception:
-                    pass
+                except Exception as _sf_upd_exc:
+                    print(f"[ingest] served_files_json update warning for {chat_id}: {_sf_upd_exc}", flush=True)
 
 
         # NOW that canonical chat_id exists in chats, safely migrate canvases and retire alias shells
@@ -1111,6 +1126,49 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
             )
             con.execute("DELETE FROM messages WHERE chat_id=? AND idx >= ?", (chat_id, len(merged_msgs)))
 
+        # Auto-extract Google Workspace links from message text into gdrive_link stubs
+        _GDRIVE_URL_RE = re.compile(
+            r"https://(?:docs|drive)\.google\.com/"
+            r"(document|spreadsheets|presentation|file)/d/([a-zA-Z0-9_-]{10,})"
+        )
+        existing_drive_ids: set[str] = set()
+        for cv in (canvases_raw or []):
+            if not isinstance(cv, dict):
+                continue
+            cv_id = str(cv.get("id") or "")
+            if cv_id.startswith("gdrive-"):
+                existing_drive_ids.add(cv_id[7:])
+            for _m in _GDRIVE_URL_RE.finditer(str(cv.get("content") or "")):
+                existing_drive_ids.add(_m.group(2))
+
+        if merged_msgs:
+            inferred_gdrive_stubs: list[dict] = []
+            for _role, _ts, tx in merged_msgs:
+                if not tx:
+                    continue
+                for m in _GDRIVE_URL_RE.finditer(tx):
+                    kind, drive_id = m.group(1), m.group(2)
+                    if drive_id in existing_drive_ids:
+                        continue
+                    existing_drive_ids.add(drive_id)
+                    clean_url = (
+                        f"https://drive.google.com/file/d/{drive_id}"
+                        if kind == "file"
+                        else f"https://docs.google.com/{kind}/d/{drive_id}"
+                    )
+                    inferred_gdrive_stubs.append({
+                        "id": f"gdrive-{drive_id}",
+                        "title": f"Google {kind} ({drive_id[:8]})",
+                        "type": "gdrive_link",
+                        "content": (
+                            f"Google Workspace Artifact ({kind})\n"
+                            f"Drive ID: {drive_id}\n"
+                            f"URL: {clean_url}"
+                        ),
+                    })
+            if inferred_gdrive_stubs:
+                canvases_raw = list(canvases_raw or []) + inferred_gdrive_stubs
+
         # Process and stage any canvases (disk writes/unlinks are deferred until after DB commit)
         changed_canvases = []
         pending_canvas_writes: list[tuple[Path, str, Path, dict, Path | None]] = []
@@ -1129,12 +1187,14 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
             for cv in canvases_raw:
                 if not isinstance(cv, dict):
                     continue
+                raw_id = str(cv.get("id") or "").strip()
                 raw_title = str(cv.get("title") or "")
                 c_type = str(cv.get("type") or "markdown").strip()
                 c_content = redact_secrets(str(cv.get("content") or "").strip())
                 if not c_content or len(c_content) < 30:
                     continue
-                if c_type.lower() == "gdrive_link" or c_content.startswith("Google Workspace Artifact ("):
+                from .db import is_gdrive_stub
+                if is_gdrive_stub(c_type, c_content, raw_id) or c_content.startswith("Google Workspace Artifact ("):
                     try:
                         from .sync_setup_helper import try_hydrate_gdrive_content
                         hyd = try_hydrate_gdrive_content(c_content)
@@ -1162,9 +1222,9 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                     if (not is_incoming_ref and is_prev_ref) or (
                         is_incoming_ref == is_prev_ref and len(c_content) > len(seen_titles[norm_title]["content"])
                     ):
-                        seen_titles[norm_title] = {"title": c_title, "type": c_type, "content": c_content}
+                        seen_titles[norm_title] = {"id": raw_id, "title": c_title, "type": c_type, "content": c_content}
                 else:
-                    seen_titles[norm_title] = {"title": c_title, "type": c_type, "content": c_content}
+                    seen_titles[norm_title] = {"id": raw_id, "title": c_title, "type": c_type, "content": c_content}
 
             used_filenames = set()
             for norm_title, cv in seen_titles.items():
@@ -1172,7 +1232,8 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                 c_type = cv["type"]
                 c_content = cv["content"]
                 c_ext, c_type, c_content = resolve_canvas_extension_and_content(c_title, c_type, c_content)
-                c_id = f"{chat_id}-{hashlib.sha1(norm_title.encode()).hexdigest()[:8]}"
+                raw_c_id = str(cv.get("id") or "").strip()
+                c_id = raw_c_id if raw_c_id.startswith("gdrive-") else f"{chat_id}-{hashlib.sha1(norm_title.encode()).hexdigest()[:8]}"
                 safe_filename = make_safe_canvas_filename(c_title, max_len=120)
                 if safe_filename.lower().endswith(c_ext.lower()):
                     safe_filename = safe_filename[:-len(c_ext)] or safe_filename
@@ -1209,11 +1270,7 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                             legacy_md_to_unlink = legacy_md
 
                 # Detect incoming gdrive_link stub so we never downgrade an already-hydrated canvas
-                _is_gdrive_stub = str(c_type or '').strip().lower() == 'gdrive_link' or (
-                    str(c_id or '').startswith('gdrive-')
-                    and str(c_content or '').startswith('Google Workspace Artifact (')
-                    and len(str(c_content or '')) < 450
-                )
+                _is_gdrive_stub = is_gdrive_stub(c_type, c_content, c_id)
 
                 # Compare against existing disk & DB state so unchanged canvases aren't spammed
                 disk_unchanged = False
@@ -1232,7 +1289,7 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
                     (c_id,),
                 ).fetchone()
                 # Never overwrite an already-hydrated Drive canvas with a 3-line stub on re-sync
-                if _is_gdrive_stub and db_row and str(db_row["type"] or "").lower() != "gdrive_link" and len(str(db_row["content"] or "")) > len(str(c_content or "")):
+                if _is_gdrive_stub and db_row and str(db_row["type"] or "").lower() != "gdrive_link" and str(db_row["content"] or "").strip():
                     continue
                 db_unchanged = bool(
                     db_row
@@ -1347,6 +1404,7 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
 
         if changed_out is not None:
             changed_out["changed"] = bool(msgs_changed or changed_canvases or notebook_changed)
+            changed_out["chat_id"] = chat_id
 
         if used_savepoint:
             con.execute("RELEASE SAVEPOINT ingest_payload_sp")
@@ -1432,18 +1490,49 @@ def ingest_payload(con, payload: dict, changed_out: dict = None, defer_graph_out
         elif started_tx and con.in_transaction:
             con.rollback()
         raise
+    finally:
+        CHATS_WRITE_LOCK.release()
 
 
 def correlate_notebook_data(con, notebook_id: str) -> dict:
     """Correlate NotebookLM sources to originating Chats/Canvases and Studio transcripts to grounding sources."""
-    def _norm(s: str) -> str:
+    _PLATFORM_SUFFIX_RX = re.compile(
+        r"\s*[-–—|]\s*(?:google\s+gemini|gemini|claude|chatgpt|notebooklm|antigravity)\s*$",
+        flags=re.IGNORECASE,
+    )
+    _VOL_TAG_RX = re.compile(
+        r"\b(?:(vol(?:ume)?|part|pt|book|ch(?:apter)?)\s*([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)|(ver(?:sion)?|v)\s*([0-9]+))\b",
+        flags=re.IGNORECASE,
+    )
+
+    def _norm(s: str, strip_platform: bool = False) -> str:
         s = re.sub(r"^created\s+gemini\s+canvas\s+titled\s+", "", (s or "").strip(), flags=re.IGNORECASE)
         s = re.sub(r"\.(pdf|md|markdown|txt|docx?)$", "", s, flags=re.IGNORECASE)
+        if strip_platform:
+            s = _PLATFORM_SUFFIX_RX.sub("", s).strip()
         s = re.sub(r"\s*\(\d+\)\s*$", "", s)
         return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
-    def _toks(s: str) -> set:
-        return {w for w in _norm(s).split() if len(w) >= 3 and w not in {"the", "and", "for", "with", "from", "that", "this"}}
+    def _vol_tag(norm_s: str) -> str:
+        m = _VOL_TAG_RX.search(norm_s or "")
+        if not m:
+            return ""
+        raw_k = (m.group(1) or m.group(3) or "").lower()
+        num = (m.group(2) or m.group(4) or "").lower()
+        if raw_k.startswith("vol"):
+            k = "vol"
+        elif raw_k in ("part", "pt"):
+            k = "part"
+        elif raw_k.startswith("ch"):
+            k = "ch"
+        elif raw_k.startswith("v"):
+            k = "v"
+        else:
+            k = raw_k
+        return f"{k}:{num}"
+
+    def _toks(s: str, strip_platform: bool = False) -> set:
+        return {w for w in _norm(s, strip_platform=strip_platform).split() if len(w) >= 3 and w not in {"the", "and", "for", "with", "from", "that", "this"}}
 
     nb_sources = con.execute(
         "SELECT id, title, url FROM notebook_sources WHERE notebook_id=?", (notebook_id,)
@@ -1453,13 +1542,25 @@ def correlate_notebook_data(con, notebook_id: str) -> dict:
     cv_title_by_id = {c["id"]: (c["title"] or "") for c in canvases}
     chat_title_by_id = {c["id"]: (c["title"] or "") for c in chats}
 
-    cv_index = [(c["id"], c["chat_id"], c["title"], _norm(c["title"]), _toks(c["title"])) for c in canvases if c["title"]]
+    cv_index = []
+    for c in canvases:
+        if c["title"]:
+            cn = _norm(c["title"])
+            cv_index.append((c["id"], c["chat_id"], c["title"], cn, _toks(c["title"]), _vol_tag(cn)))
 
-    def _sub_match(a: str, b: str) -> bool:
+    chat_index = []
+    for c in chats:
+        if c["title"]:
+            chn = _norm(c["title"], strip_platform=True)
+            chat_index.append((c["id"], c["title"], chn, _toks(c["title"], strip_platform=True), _vol_tag(chn)))
+
+    def _sub_match(a: str, b: str, vol_a: str, vol_b: str) -> bool:
+        if vol_a != vol_b:
+            return False
         if not a or not b or min(len(a), len(b)) < 12:
             return False
         short, long = (a, b) if len(a) <= len(b) else (b, a)
-        if len(short) / max(len(long), 1) < 0.70:
+        if len(short) / max(len(long), 1) < 0.72:
             return False
         return bool(re.search(rf"(?:^|\s){re.escape(short)}(?:$|\s)", long))
 
@@ -1468,15 +1569,20 @@ def correlate_notebook_data(con, notebook_id: str) -> dict:
     for src in nb_sources:
         stitle = (src["title"] or "").strip()
         s_low = _norm(stitle)
+        s_vol = _vol_tag(s_low)
         s_toks = _toks(stitle)
+        s_chat_low = _norm(stitle, strip_platform=True)
+        s_chat_vol = _vol_tag(s_chat_low)
+        s_chat_toks = _toks(stitle, strip_platform=True)
+        has_platform_tag = bool(_PLATFORM_SUFFIX_RX.search(re.sub(r"\.(pdf|md|markdown|txt|docx?)$", "", stitle, flags=re.IGNORECASE)))
 
         best_cv_id, best_ch_id, best_score = "", "", 0.0
-        for cv_id, cv_chat_id, _ct, c_low, c_toks in cv_index:
-            if not c_low:
+        for cv_id, cv_chat_id, _ct, c_low, c_toks, c_vol in cv_index:
+            if not c_low or s_vol != c_vol:
                 continue
             if s_low == c_low:
                 sc = 1.0
-            elif _sub_match(s_low, c_low):
+            elif _sub_match(s_low, c_low, s_vol, c_vol):
                 sc = 0.90
             elif s_toks and c_toks and len(s_toks & c_toks) >= 3:
                 inter = len(s_toks & c_toks)
@@ -1485,6 +1591,24 @@ def correlate_notebook_data(con, notebook_id: str) -> dict:
                 sc = 0.0
             if sc > best_score and sc >= 0.82:
                 best_score, best_cv_id, best_ch_id = sc, cv_id, cv_chat_id
+
+        # Match uploaded chat .md sources against non-NotebookLM chats when no canvas matched
+        # (or when the source explicitly carries a platform suffix and matches a chat better).
+        if not best_cv_id or (best_score < 1.0 and has_platform_tag):
+            for ch_id, _cht, ch_low, ch_toks, ch_vol in chat_index:
+                if not ch_low or s_chat_vol != ch_vol:
+                    continue
+                if s_chat_low == ch_low and len(ch_low) >= 6 and (len(ch_low.split()) >= 2 or len(ch_low) >= 10):
+                    sc = 1.0
+                elif len(ch_low) >= 10 and _sub_match(s_chat_low, ch_low, s_chat_vol, ch_vol):
+                    sc = 0.90
+                elif s_chat_toks and ch_toks and len(s_chat_toks & ch_toks) >= 3:
+                    inter = len(s_chat_toks & ch_toks)
+                    sc = inter / max(len(s_chat_toks | ch_toks), 1)
+                else:
+                    sc = 0.0
+                if sc >= 0.85 and sc > best_score:
+                    best_score, best_cv_id, best_ch_id = sc, "", ch_id
 
         if best_score > 0:
             matched_sources += 1

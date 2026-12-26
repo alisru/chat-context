@@ -219,6 +219,8 @@ python -m unittest discover -s tests -p "test_*.py"
 
 ### Common Troubleshooting
 - **Extension shows old version or old layout**: Open `chrome://extensions`, click **Reload (↻)** on Chat Context, and hard-refresh (`Ctrl+Shift+R`) your Gemini/Claude tab.
+- **Gemini `@`-mentions menu shows a broken image icon next to Chat Context**: Gemini's custom-MCP `@` menu currently renders `<img class="at-mentions-v2-item-icon" src="">` (empty `src`) because Gemini does not yet populate icons from MCP `serverInfo.icons` for custom connectors (this is a Gemini UI bug, not an ngrok/hosting problem). Reload the **Chat Context Sync** Chrome extension in `chrome://extensions` and refresh Gemini — `content.js` automatically replaces the empty-`src` broken icon with the crisp inline Chat Context SVG.
+- **Refreshing MCP connector metadata in Gemini**: Use **Remove** (then hard-reload and re-add your `/mcp?token=...` URL) rather than **Disconnect**; Disconnect keeps cached connector metadata whereas Remove forces a clean `initialize` + `tools/list` sync.
 - **Server port `8787` already in use**: Close any existing `ctx.tray` or `ctx.server` process, or change `"port"` in `config.json`.
 - **AI client doesn't see new `v2.10.0` modes**: Restart your AI desktop client (Claude Desktop / Cursor / etc.) so it re-fetches `tools/list` from `ctx.mcp_server`.
 - **Database locked errors**: Ensure only one `ctx.server` instance is running against `data/context.db`.

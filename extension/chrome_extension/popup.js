@@ -11,7 +11,31 @@
   const btnCommandCenter = document.getElementById('btn-open-command-center');
   const btnToggleDrawer = document.getElementById('btn-toggle-drawer');
   const btnSaveDom = document.getElementById('btn-save-dom');
+  const siteAccessCard = document.getElementById('cc-site-access-card');
+  const btnAllowAllSites = document.getElementById('btn-allow-all-sites');
   const optAutosync = document.getElementById('opt-autosync');
+
+  function refreshSiteAccessBanner() {
+    if (!siteAccessCard || !chrome.permissions?.contains) return;
+    chrome.permissions.contains({ origins: ['<all_urls>'] }, (granted) => {
+      if (chrome.runtime.lastError) return;
+      siteAccessCard.style.display = granted ? 'none' : 'block';
+    });
+  }
+  refreshSiteAccessBanner();
+
+  if (btnAllowAllSites && chrome.permissions?.request) {
+    btnAllowAllSites.addEventListener('click', () => {
+      chrome.permissions.request({ origins: ['<all_urls>'] }, (granted) => {
+        if (chrome.runtime.lastError || !granted) {
+          showToast('Enable in chrome://extensions -> Details -> Site access');
+          return;
+        }
+        refreshSiteAccessBanner();
+        showToast('All-sites access enabled');
+      });
+    });
+  }
 
   let toastTimer = null;
   function showToast(msg) {

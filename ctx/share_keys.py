@@ -231,6 +231,23 @@ def _coerce_int_id(raw: Any, field_name: str) -> int:
     raise ValueError(f"Invalid {field_name} value: {raw!r}")
 
 
+def _coerce_bounded_int(raw: Any, default: int, min_val: int, max_val: int, field_name: str) -> int:
+    if raw is None or raw == "":
+        return default
+    val = _coerce_int_id(raw, field_name)
+    return max(min_val, min(val, max_val))
+
+
+def _with_student_defaults(rec: dict[str, Any]) -> dict[str, Any]:
+    rec["student_mode"] = bool(rec.get("student_mode", False))
+    rec["student_name"] = str(rec.get("student_name") or "").strip()[:80]
+    rec["comments_paused"] = bool(rec.get("comments_paused", False))
+    rec["max_comments_per_hour"] = _coerce_bounded_int(rec.get("max_comments_per_hour"), 12, 1, 100, "max_comments_per_hour")
+    rec["max_comments_per_day"] = _coerce_bounded_int(rec.get("max_comments_per_day"), 60, 1, 500, "max_comments_per_day")
+    rec["effective_author_name"] = rec["student_name"] or str(rec.get("label") or rec.get("id") or "Student").strip()[:80]
+    return rec
+
+
 def create_share_key(
     label: str = "Shared Canvases (Read-Only)",
     scopes: Optional[list[str]] = None,
@@ -241,6 +258,11 @@ def create_share_key(
     topic_ids: Optional[list[int]] = None,
     workspace: str = "default",
     expires_days: Optional[int] = None,
+    student_mode: bool = False,
+    student_name: str = "",
+    comments_paused: bool = False,
+    max_comments_per_hour: Optional[int] = None,
+    max_comments_per_day: Optional[int] = None,
     store_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     path = _store_path(store_path)
@@ -271,6 +293,15 @@ def create_share_key(
         except OverflowError as exc:
             raise ValueError(f"expires_days is out of range: {expires_days!r}") from exc
 
+    clean_student_mode = bool(student_mode)
+    clean_student_name = str(student_name or "").strip()[:80]
+    clean_paused = bool(comments_paused)
+    clean_per_hour = _coerce_bounded_int(max_comments_per_hour, 12, 1, 100, "max_comments_per_hour")
+    clean_per_day = max(
+        clean_per_hour,
+        _coerce_bounded_int(max_comments_per_day, 60, 1, 500, "max_comments_per_day"),
+    )
+
     rec = {
         "id": "sk_" + secrets.token_hex(4),
         "label": str(label or "Shared Canvases (Read-Only)").strip()[:120] or "Shared Canvases (Read-Only)",
@@ -283,6 +314,11 @@ def create_share_key(
         "topic_ids": clean_topic_ids,
         "workspace": ws,
         "readonly": True,
+        "student_mode": clean_student_mode,
+        "student_name": clean_student_name,
+        "comments_paused": clean_paused,
+        "max_comments_per_hour": clean_per_hour,
+        "max_comments_per_day": clean_per_day,
         "revoked": False,
         "created_at": now.isoformat(),
         "expires_at": expires_at,
@@ -294,7 +330,58 @@ def create_share_key(
         keys = _load_keys_unlocked(path, strict=True)
         keys.insert(0, rec)
         _save_keys_unlocked(path, keys)
-    return copy.deepcopy(rec)
+    return _with_student_defaults(copy.deepcopy(rec))
+
+
+def update_share_key(
+    key_id: str,
+    *,
+    label: Optional[str] = None,
+    student_mode: Optional[bool] = None,
+    student_name: Optional[str] = None,
+    comments_paused: Optional[bool] = None,
+    max_comments_per_hour: Optional[int] = None,
+    max_comments_per_day: Optional[int] = None,
+    store_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    kid = str(key_id or "").strip()
+    if not kid:
+        return None
+    path = _store_path(store_path)
+    with _LOCK:
+        try:
+            _flush_touches_unlocked(path, force=True)
+        except Exception:
+            pass
+        keys = _load_keys_unlocked(path, strict=True)
+        for k in keys:
+            if k.get("id") == kid:
+                if label is not None:
+                    new_lbl = str(label).strip()[:120]
+                    if new_lbl:
+                        k["label"] = new_lbl
+                if student_mode is not None:
+                    k["student_mode"] = bool(student_mode)
+                if student_name is not None:
+                    k["student_name"] = str(student_name).strip()[:80]
+                if comments_paused is not None:
+                    k["comments_paused"] = bool(comments_paused)
+                if max_comments_per_hour is not None:
+                    k["max_comments_per_hour"] = _coerce_bounded_int(
+                        max_comments_per_hour, 12, 1, 100, "max_comments_per_hour"
+                    )
+                if max_comments_per_day is not None:
+                    k["max_comments_per_day"] = _coerce_bounded_int(
+                        max_comments_per_day, 60, 1, 500, "max_comments_per_day"
+                    )
+                if int(k.get("max_comments_per_day") or 60) < int(k.get("max_comments_per_hour") or 12):
+                    k["max_comments_per_day"] = int(k.get("max_comments_per_hour") or 12)
+                _save_keys_unlocked(path, keys)
+                out = _with_student_defaults(copy.deepcopy(k))
+                out["active"] = is_key_active(out)
+                out["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(out))
+                return out
+    return None
 
 
 def list_share_keys(store_path: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -312,6 +399,7 @@ def list_share_keys(store_path: Optional[Path] = None) -> list[dict[str, Any]]:
                     item["last_used_at"] = delta["last_used_at"]
             item["active"] = is_key_active(item)
             item["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(item))
+            _with_student_defaults(item)
             out.append(item)
     return out
 
@@ -360,6 +448,7 @@ def verify_share_key(
             result["last_used_at"] = cur_delta["last_used_at"]
         result["active"] = True
         result["allowed_mcp_tools"] = list(allowed_mcp_tools_for_key(rec))
+        _with_student_defaults(result)
         return result
 
 

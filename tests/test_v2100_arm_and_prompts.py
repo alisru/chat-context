@@ -312,7 +312,7 @@ class TestV2100ArmAndPromptExport(unittest.TestCase):
         })
 
         # Before t1 is done, only t1 is ready; t2 is blocked
-        ready1 = mcp_server._call_tool("memory_notes", {"mode": "ready", "project_name": "Chat Context", "sub_project": "Search Engine"})
+        ready1 = mcp_server._call_tool("memory_notes", {"mode": "ready", "project_name": "Chat Context", "sub_project": "Search Engine", "compact": False})
         ready_ids_1 = [x["id"] for x in ready1["ready_tasks"]]
         self.assertIn(t1["id"], ready_ids_1)
         self.assertNotIn(t2["id"], ready_ids_1)
@@ -321,7 +321,7 @@ class TestV2100ArmAndPromptExport(unittest.TestCase):
 
         # Mark t1 done -> t2 becomes ready!
         mcp_server._call_tool("memory_notes", {"mode": "update", "note_id": t1["id"], "task_status": "done"})
-        ready2 = mcp_server._call_tool("memory_notes", {"mode": "ready", "project_name": "Chat Context", "sub_project": "Search Engine"})
+        ready2 = mcp_server._call_tool("memory_notes", {"mode": "ready", "project_name": "Chat Context", "sub_project": "Search Engine", "compact": False})
         ready_ids_2 = [x["id"] for x in ready2["ready_tasks"]]
         self.assertIn(t2["id"], ready_ids_2)
 
@@ -344,7 +344,7 @@ class TestV2100ArmAndPromptExport(unittest.TestCase):
             con.close()
 
         # Verify project/sub-project rollup tree & bundled skill file
-        board = mcp_server._call_tool("memory_notes", {"mode": "board", "project_name": "Chat Context"})
+        board = mcp_server._call_tool("memory_notes", {"mode": "board", "project_name": "Chat Context", "compact": False})
         self.assertIn("Chat Context", board["projects"])
         self.assertIn("MCP Server", board["projects"]["Chat Context"]["sub_projects"])
         self.assertIn("Search Engine", board["projects"]["Chat Context"]["sub_projects"])

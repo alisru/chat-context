@@ -709,10 +709,11 @@ class FourArmFusionEngine:
                     abtt_applied = False
                     if self.use_abtt:
                         mu = mu_override
-                        if mu is None and is_single_batch and len(mat) >= 4:
+                        if mu is None and len(mat) >= 4:
                             finite_rows = np.all(np.isfinite(mat), axis=1)
                             if int(np.count_nonzero(finite_rows)) >= 4:
                                 mu = mat[finite_rows].mean(axis=0).astype(np.float32)
+                                mu_override = mu
                         if mu is not None:
                             mat_c = mat - mu
                             q_c = q_arr - mu

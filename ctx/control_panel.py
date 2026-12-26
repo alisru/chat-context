@@ -89,7 +89,8 @@ def _reload_app_harness_if_loaded() -> bool:
     try:
         _get_fresh_app_harness(force=True)
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[control_panel] app_harness forced reload failed: {exc}", flush=True)
         return False
 
 def mask_log_secrets(line: str, api_token: str = "", show_api_key: bool = False) -> str:
@@ -298,7 +299,7 @@ def run_pywebview_window(
     import webview
 
     ico_path = Path(__file__).resolve().parent.parent / "ui" / "icon.ico"
-    role = "canvas" if "/app/" in (url or "") else "workspace"
+    role = "canvas" if "/app/" in (url or "") else ("tabs" if "/tabs" in (url or "") else "workspace")
     create_kwargs: dict[str, Any] = {
         "width": int(width),
         "height": int(height),
@@ -521,8 +522,19 @@ def set_ui_window_mode(root_dir: Path | None, mode: str) -> str:
     if norm not in _UI_WINDOW_MODES:
         norm = "webview2"
     base = root_dir or ROOT_DIR
+    if base == ROOT_DIR:
+        try:
+            from .config import load_config, save_config
+            cfg = load_config()
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg["ui_window_mode"] = norm
+            save_config(cfg)
+            return norm
+        except Exception as exc:
+            print(f"[control_panel] set_ui_window_mode via config failed: {exc}", flush=True)
     cfg_path = base / "config.json"
-    cfg: dict[str, Any] = {}
+    cfg = {}
     if cfg_path.is_file():
         try:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -531,7 +543,9 @@ def set_ui_window_mode(root_dir: Path | None, mode: str) -> str:
         except Exception:
             cfg = {}
     cfg["ui_window_mode"] = norm
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp_p = cfg_path.with_suffix(".tmp")
+    tmp_p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_p, cfg_path)
     return norm
 
 
@@ -647,7 +661,7 @@ def _list_chat_context_hwnds_win32() -> set[int]:
             buf = ctypes.create_unicode_buffer(n + 1)
             u.GetWindowTextW(hwnd, buf, n + 1)
             wt = buf.value.strip().lower()
-            if wt == "chat context" or wt.endswith("chat context harness"):
+            if wt == "chat context" or wt == "virtual tab landscape" or wt.endswith("chat context harness"):
                 cbuf = ctypes.create_unicode_buffer(64)
                 u.GetClassNameW(hwnd, cbuf, 64)
                 if "chrome_widgetwin" in cbuf.value.lower():
@@ -696,6 +710,10 @@ def _snapshot_open_window_bounds_win32(root_dir: Path | None = None) -> dict[str
         def _cb(hwnd: int, _lparam: int) -> bool:
             if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
                 return True
+            cbuf = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd, cbuf, 64)
+            if "chrome_widgetwin" not in cbuf.value.lower():
+                return True
             n = u.GetWindowTextLengthW(hwnd)
             if n <= 0:
                 return True
@@ -705,13 +723,11 @@ def _snapshot_open_window_bounds_win32(root_dir: Path | None = None) -> dict[str
             role = ""
             if wt == "chat context":
                 role = "workspace"
+            elif wt == "virtual tab landscape":
+                role = "tabs"
             elif wt.endswith("chat context harness"):
                 role = "canvas"
             if not role or role in captured:
-                return True
-            cbuf = ctypes.create_unicode_buffer(64)
-            u.GetClassNameW(hwnd, cbuf, 64)
-            if "chrome_widgetwin" not in cbuf.value.lower():
                 return True
             maximized = bool(u.IsZoomed(hwnd))
             rect = RECT()
@@ -746,6 +762,98 @@ def _snapshot_open_window_bounds_win32(root_dir: Path | None = None) -> dict[str
     return captured
 
 
+def focus_standalone_window_win32(title_exact: str = "Virtual Tab Landscape") -> bool:
+    """Focus an existing standalone Chat Context window by exact title (never matches browser tabs)."""
+    if platform.system().lower() != "windows":
+        return False
+    needle = (title_exact or "").strip().lower()
+    if not needle:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        u.BringWindowToTop.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+        has_switch = hasattr(u, "SwitchToThisWindow")
+        if has_switch:
+            u.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+        k.GetCurrentThreadId.restype = wintypes.DWORD
+
+        matched: list[int] = []
+
+        @EnumWindowsProc
+        def _cb(hwnd, _lp):
+            if not u.IsWindowVisible(hwnd):
+                return True
+            ln = u.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            u.GetWindowTextW(hwnd, buf, ln + 1)
+            wt = buf.value.strip().lower()
+            if wt == needle:
+                matched.append(int(hwnd))
+            return True
+
+        u.EnumWindows(_cb, 0)
+        if not matched:
+            return False
+
+        hwnd_val = matched[0]
+        hwnd = wintypes.HWND(hwnd_val)
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        fg_hwnd = u.GetForegroundWindow()
+        fg_tid = u.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        tgt_tid = u.GetWindowThreadProcessId(hwnd, None)
+        cur_tid = k.GetCurrentThreadId()
+        att_fg = bool(fg_tid and fg_tid != cur_tid and u.AttachThreadInput(fg_tid, cur_tid, True))
+        att_tgt = bool(tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and u.AttachThreadInput(tgt_tid, cur_tid, True))
+        ok_top = False
+        ok_notop = False
+        try:
+            HWND_TOPMOST = wintypes.HWND(-1)
+            HWND_NOTOPMOST = wintypes.HWND(-2)
+            SWP_FLAGS = 0x0002 | 0x0001 | 0x0040
+            ok_top = bool(u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS))
+            ok_notop = bool(u.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_FLAGS))
+            u.BringWindowToTop(hwnd)
+            ok_fg = bool(u.SetForegroundWindow(hwnd))
+            if not ok_fg or int(u.GetForegroundWindow() or 0) != hwnd_val:
+                u.keybd_event(0x12, 0, 0, 0)
+                u.SetForegroundWindow(hwnd)
+                u.keybd_event(0x12, 0, 0x0002, 0)
+            if int(u.GetForegroundWindow() or 0) != hwnd_val and has_switch:
+                u.SwitchToThisWindow(hwnd, True)
+        finally:
+            if att_tgt:
+                u.AttachThreadInput(tgt_tid, cur_tid, False)
+            if att_fg:
+                u.AttachThreadInput(fg_tid, cur_tid, False)
+        return int(u.GetForegroundWindow() or 0) == hwnd_val or (ok_top and ok_notop)
+    except Exception:
+        return False
+
+
 def open_app_popup(
     url: str,
     width: int = 1220,
@@ -773,7 +881,7 @@ def open_app_popup(
         webbrowser.open(url)
         return None
 
-    role = "canvas" if "/app/" in (url or "") else "workspace"
+    role = "canvas" if "/app/" in (url or "") else ("tabs" if "/tabs" in (url or "") else "workspace")
     saved_bounds = load_window_bounds(role, ROOT_DIR)
     pos_x: int | None = None
     pos_y: int | None = None
@@ -1135,11 +1243,21 @@ class ProcessController:
             pid = self.server_proc.pid if self.server_proc else None
         elif port_up:
             state = "external"
-            pids = find_listening_pids(self.port)
-            pid = pids[0] if pids else None
+            now_pid = time.monotonic()
+            cached_pid = getattr(self, "_cached_ext_pid", None)
+            cached_ts = float(getattr(self, "_cached_ext_pid_ts", 0.0))
+            if cached_pid is not None and (now_pid - cached_ts) < 30.0:
+                pid = cached_pid
+            else:
+                pids = find_listening_pids(self.port)
+                pid = pids[0] if pids else None
+                self._cached_ext_pid = pid
+                self._cached_ext_pid_ts = now_pid
         else:
             state = "stopped"
             pid = None
+            self._cached_ext_pid = None
+            self._cached_ext_pid_ts = 0.0
         return {
             "state": state,
             "pid": pid,
@@ -1338,6 +1456,32 @@ class ProcessController:
             pass
         code = proc.poll()
         self._log(f"Server process exited (code={code}).")
+
+
+def compute_flow_rows(item_widths: list[int], max_width: int, gap_x: int = 8) -> list[list[int]]:
+    """Greedily pack item indices into wrapped rows fitting max_width (never drops items)."""
+    if not item_widths:
+        return []
+    limit = max(1, int(max_width))
+    gap = max(0, int(gap_x))
+    rows: list[list[int]] = []
+    cur_row: list[int] = []
+    cur_w = 0
+    for idx, raw_w in enumerate(item_widths):
+        w = max(0, int(raw_w))
+        if not cur_row:
+            cur_row.append(idx)
+            cur_w = w
+        elif cur_w + gap + w <= limit:
+            cur_row.append(idx)
+            cur_w += gap + w
+        else:
+            rows.append(cur_row)
+            cur_row = [idx]
+            cur_w = w
+    if cur_row:
+        rows.append(cur_row)
+    return rows
 
 
 # ── Native Dark-Mode Desktop GUI (tkinter) ───────────────────────────────────
@@ -1543,18 +1687,125 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     disk_lbl = tk.Label(status_row, text="Disk: —", bg=PANEL2, fg=AMBER, padx=8, pady=3, font=("Consolas", 9))
     disk_lbl.pack(side="left")
 
+    def make_flow_row(parent, *, bg: str = PANEL, gap_x: int = 8, gap_y: int = 4, right_gap: int = 12):
+        """Create a Tkinter container that wraps left widgets and an optional right group cleanly."""
+        frame = tk.Frame(parent, bg=bg)
+        left_items: list[dict[str, Any]] = []
+        right_box: list[Any] = [None]
+        state: dict[str, Any] = {"last_sig": None, "job": None}
+
+        def _relayout() -> None:
+            state["job"] = None
+            try:
+                avail_w = int(frame.winfo_width())
+            except Exception:
+                return
+            if avail_w <= 1:
+                avail_w = max(320, int(root.winfo_width()) - 60)
+            active_left = [it for it in left_items if it["visible"]]
+            left_widths = [max(1, int(it["widget"].winfo_reqwidth())) for it in active_left]
+            left_heights = [max(1, int(it["widget"].winfo_reqheight())) for it in active_left]
+            r_widget = right_box[0]
+            r_w = max(1, int(r_widget.winfo_reqwidth())) if r_widget is not None else 0
+            r_h = max(1, int(r_widget.winfo_reqheight())) if r_widget is not None else 0
+            sig = (avail_w, tuple(left_widths), tuple(left_heights), r_w, r_h)
+            if sig == state["last_sig"]:
+                return
+            state["last_sig"] = sig
+
+            for it in left_items:
+                if not it["visible"]:
+                    it["widget"].place_forget()
+
+            rows = compute_flow_rows(left_widths, avail_w, gap_x=gap_x)
+            y = 0
+            row_metrics: list[tuple[int, int, int]] = []
+            for r_idx, row in enumerate(rows):
+                row_h = max(left_heights[i] for i in row)
+                x = 0
+                for pos, i in enumerate(row):
+                    if pos > 0:
+                        x += gap_x
+                    w = left_widths[i]
+                    h = left_heights[i]
+                    active_left[i]["widget"].place(x=x, y=y + (row_h - h) // 2)
+                    x += w
+                row_metrics.append((y, row_h, x))
+                y += row_h + (gap_y if r_idx < len(rows) - 1 else 0)
+
+            total_h = y
+            if r_widget is not None:
+                if row_metrics and (row_metrics[-1][2] + right_gap + r_w) <= avail_w:
+                    last_y, last_h, _last_x = row_metrics[-1]
+                    band_h = max(last_h, r_h)
+                    if band_h > last_h:
+                        for i in rows[-1]:
+                            w_i = active_left[i]["widget"]
+                            cur_x = int(w_i.place_info().get("x", 0))
+                            w_i.place(x=cur_x, y=last_y + (band_h - left_heights[i]) // 2)
+                        total_h = last_y + band_h
+                    r_x = max(row_metrics[-1][2] + right_gap, avail_w - r_w)
+                    r_widget.place(x=r_x, y=last_y + (band_h - r_h) // 2)
+                else:
+                    r_y = (total_h + gap_y) if row_metrics else 0
+                    r_widget.place(x=0, y=r_y)
+                    total_h = r_y + r_h
+
+            frame.configure(height=max(1, total_h))
+
+        def _schedule(_evt=None) -> None:
+            if _evt is not None and _evt.widget is not frame:
+                return
+            if state["job"] is None:
+                state["job"] = frame.after_idle(_relayout)
+
+        def _add_left(widget, *, visible: bool = True) -> None:
+            left_items.append({"widget": widget, "visible": bool(visible)})
+            state["last_sig"] = None
+            _schedule()
+
+        def _set_right(widget) -> None:
+            right_box[0] = widget
+            state["last_sig"] = None
+            _schedule()
+
+        def _set_visible(widget, visible: bool) -> None:
+            changed = False
+            for it in left_items:
+                if it["widget"] is widget and it["visible"] != bool(visible):
+                    it["visible"] = bool(visible)
+                    changed = True
+            if changed:
+                state["last_sig"] = None
+                _schedule()
+
+        def _refresh() -> None:
+            state["last_sig"] = None
+            _schedule()
+
+        frame.pack_propagate(False)
+        frame.bind("<Configure>", _schedule)
+        return {
+            "frame": frame,
+            "add_left": _add_left,
+            "set_right": _set_right,
+            "set_visible": _set_visible,
+            "refresh": _refresh,
+        }
+
     # Row 2: Tunnel & Quick Actions
-    row2 = tk.Frame(top, bg=PANEL)
+    row2_flow = make_flow_row(top, bg=PANEL, gap_x=8, gap_y=4)
+    row2 = row2_flow["frame"]
     row2.pack(fill="x", padx=12, pady=(0, 8))
 
     right2 = tk.Frame(row2, bg=PANEL)
-    right2.pack(side="right")
-    make_btn(right2, "Restart Tunnel", lambda: run_bg(ctrl.restart_ngrok), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
-    make_btn(right2, "Full Restart", lambda: run_bg(ctrl.restart_all), bg="#3b0764", fg="#e9d5ff").pack(side="left", padx=3)
-    make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=3)
+    make_btn(right2, "Restart Tunnel", lambda: run_bg(ctrl.restart_ngrok), bg="#1e3a5f", fg="#bae6fd").pack(side="left", padx=(0, 6))
+    make_btn(right2, "Full Restart", lambda: run_bg(ctrl.restart_all), bg="#3b0764", fg="#e9d5ff").pack(side="left", padx=(0, 6))
+    make_btn(right2, "Open Main Workspace ↗", lambda: open_app_popup(f"{ctrl.base_url}/"), bg="#1e3a5f", fg="#bae6fd").pack(side="left")
 
     tunnel_lbl = tk.Label(row2, text="Tunnel: Offline (local :8767)", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
-    tunnel_lbl.pack(side="left", padx=(0, 8))
+    row2_flow["add_left"](tunnel_lbl)
+    row2_flow["set_right"](right2)
 
     def _build_mcp_url_map() -> dict[str, str]:
         pub = (state_cache.get("mcp_url") or f"{ctrl.base_url}/mcp").rstrip("/")
@@ -1635,7 +1886,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     def copy_dev_runner_url() -> None:
         _copy_mcp_option("Dev Runner (/mcp/dev)", "/mcp/dev")
 
-    row2_btns = tk.Frame(top, bg=PANEL)
+    row2_btns_flow = make_flow_row(top, bg=PANEL, gap_x=6, gap_y=4)
+    row2_btns = row2_btns_flow["frame"]
     row2_btns.pack(fill="x", padx=12, pady=(0, 8))
     mcp_menu_btn = tk.Button(
         row2_btns,
@@ -1654,19 +1906,21 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         font=("Segoe UI", 9, "bold"),
         cursor="hand2",
     )
-    mcp_menu_btn.pack(side="left", padx=(0, 4))
-    make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)).pack(side="left", padx=3)
-    make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)).pack(side="left", padx=3)
+    row2_btns_flow["add_left"](mcp_menu_btn)
+    row2_btns_flow["add_left"](make_btn(row2_btns, "Start Tunnel", lambda: run_bg(ctrl.start_ngrok)))
+    row2_btns_flow["add_left"](make_btn(row2_btns, "Stop Tunnel", lambda: run_bg(ctrl.stop_ngrok)))
 
     # Row 2b: Optional companion Dev Runner (:8770) independent process control
     dr_dir_init, dr_port_init = _resolve_dev_runner_info(ctrl.root_dir)
     dev_runner_state: dict[str, Any] = {"proc": None, "last_probe": 0.0, "port": dr_port_init, "dir": dr_dir_init}
-    row_dev = tk.Frame(top, bg=PANEL)
+    row_dev_flow = make_flow_row(top, bg=PANEL, gap_x=6, gap_y=4)
+    row_dev = row_dev_flow["frame"]
     row_dev.pack(fill="x", padx=12, pady=(0, 8))
-    dr_dot = tk.Label(row_dev, text="●", bg=PANEL, fg=MUTED, font=("Segoe UI", 11))
+    dr_badge = tk.Frame(row_dev, bg=PANEL)
+    dr_dot = tk.Label(dr_badge, text="●", bg=PANEL, fg=MUTED, font=("Segoe UI", 11))
     dr_dot.pack(side="left")
-    dr_lbl = tk.Label(row_dev, text=f"Dev Runner (:{dr_port_init}): STOPPED", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
-    dr_lbl.pack(side="left", padx=(4, 8))
+    dr_lbl = tk.Label(dr_badge, text=f"Dev Runner (:{dr_port_init}): STOPPED", bg=PANEL2, fg=MUTED, padx=8, pady=3, font=("Consolas", 9))
+    dr_lbl.pack(side="left", padx=(4, 2))
 
     def _start_dev_runner() -> None:
         if dev_runner_state["proc"] is not None and dev_runner_state["proc"].poll() is None:
@@ -1681,9 +1935,10 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             dev_runner_state["proc"] = None
         dev_runner_state["last_probe"] = 0.0
 
-    make_btn(row_dev, "Start Dev", lambda: run_bg(_start_dev_runner), bg="#14532d", fg="#bbf7d0").pack(side="left", padx=(0, 3))
-    make_btn(row_dev, "Stop Dev", lambda: run_bg(_stop_dev_runner), bg="#7f1d1d", fg="#fecaca").pack(side="left", padx=3)
-    make_btn(row_dev, "Copy Dev URL", copy_dev_runner_url).pack(side="left", padx=3)
+    row_dev_flow["add_left"](dr_badge)
+    row_dev_flow["add_left"](make_btn(row_dev, "Start Dev", lambda: run_bg(_start_dev_runner), bg="#14532d", fg="#bbf7d0"))
+    row_dev_flow["add_left"](make_btn(row_dev, "Stop Dev", lambda: run_bg(_stop_dev_runner), bg="#7f1d1d", fg="#fecaca"))
+    row_dev_flow["add_left"](make_btn(row_dev, "Copy Dev URL", copy_dev_runner_url))
 
     # Row 3: MCP Self-Dev & Git Checkpoint Safety
     from .self_dev import (
@@ -1694,7 +1949,8 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         save_self_dev_config,
     )
     sd_cfg = load_self_dev_config(ctrl.root_dir)
-    row3 = tk.Frame(top, bg=PANEL)
+    row3_flow = make_flow_row(top, bg=PANEL, gap_x=8, gap_y=5)
+    row3 = row3_flow["frame"]
     row3.pack(fill="x", padx=12, pady=(0, 10))
 
     allow_write_var = tk.BooleanVar(value=bool(sd_cfg.get("allow_local_write", False)))
@@ -1722,19 +1978,19 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         )
 
     right3 = tk.Frame(row3, bg=PANEL)
-    right3.pack(side="right")
-    make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=3)
-    make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left", padx=3)
+    make_btn(right3, "Git Checkpoint Now", lambda: run_bg(do_git_checkpoint), bg="#1e293b", fg="#a5f3fc").pack(side="left", padx=(0, 6))
+    make_btn(right3, "Revert Last Checkpoint", lambda: run_bg(do_git_rollback), bg="#451a03", fg="#fde68a").pack(side="left")
 
     quit_to_bg_var = tk.BooleanVar(value=True)
 
-    tk.Label(row3, text="MCP Dev Safety:", bg=PANEL, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+    safety_lbl = tk.Label(row3, text="MCP Dev Safety:", bg=PANEL, fg=MUTED, font=("Segoe UI", 8, "bold"))
+    row3_flow["add_left"](safety_lbl)
     for lbl, var in [
         ("Allow MCP File Edits", allow_write_var),
         ("Allow MCP Restart", allow_restart_var),
         ("Auto Git Checkpoint", auto_git_var),
     ]:
-        tk.Checkbutton(
+        cb = tk.Checkbutton(
             row3,
             text=lbl,
             variable=var,
@@ -1745,8 +2001,9 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
             activebackground=PANEL,
             activeforeground=CYAN,
             font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 8))
-    tk.Checkbutton(
+        )
+        row3_flow["add_left"](cb)
+    quit_cb = tk.Checkbutton(
         row3,
         text="Quit to background",
         variable=quit_to_bg_var,
@@ -1756,7 +2013,63 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         activebackground=PANEL,
         activeforeground=CYAN,
         font=("Segoe UI", 8),
-    ).pack(side="left", padx=(0, 8))
+    )
+    row3_flow["add_left"](quit_cb)
+
+    def _pin_detected_extension() -> None:
+        ext_id = str(state_cache.get("unpinned_ext_id") or "").strip().lower()
+        if not ext_id:
+            return
+        from tkinter import messagebox
+        ok_confirm = messagebox.askyesno(
+            "Pin Chrome Extension ID",
+            f"Allow and pin this Chrome extension ID in data/config.json?\n\n{ext_id}\n\n"
+            "Only click Yes if this ID matches Chat Context Sync in chrome://extensions.",
+            parent=root,
+        )
+        if not ok_confirm:
+            return
+
+        def _do_pin() -> None:
+            try:
+                tok = _get_api_token()
+                payload = json.dumps({"extension_id": ext_id}).encode("utf-8")
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if tok:
+                    headers["Authorization"] = f"Bearer {tok}"
+                req = urllib.request.Request(
+                    f"{ctrl.base_url}/api/security/pin-extension-id",
+                    data=payload,
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if data.get("ok"):
+                    log_q.put(f"[security] Pinned Chrome extension ID {ext_id} in data/config.json.")
+                    root.after(0, lambda: _sync_pin_ext_btn(data.get("unpinned_extension_ids") or []))
+                else:
+                    log_q.put(f"[security] Failed to pin extension ID: {data}")
+            except Exception as exc:
+                log_q.put(f"[security] Failed to pin extension ID {ext_id}: {exc}")
+
+        run_bg(_do_pin)
+
+    pin_ext_btn = make_btn(row3, "Pin Ext", _pin_detected_extension, bg="#451a03", fg="#fde68a")
+    row3_flow["add_left"](pin_ext_btn, visible=False)
+    row3_flow["set_right"](right3)
+
+    def _sync_pin_ext_btn(unpinned_ids: list[str]) -> None:
+        cleaned = [str(x).strip().lower() for x in (unpinned_ids or []) if str(x).strip()]
+        if cleaned:
+            eid = cleaned[0]
+            state_cache["unpinned_ext_id"] = eid
+            pin_ext_btn.configure(text=f"Pin Ext ({eid[:8]}...)")
+            row3_flow["set_visible"](pin_ext_btn, True)
+            row3_flow["refresh"]()
+        else:
+            state_cache["unpinned_ext_id"] = ""
+            row3_flow["set_visible"](pin_ext_btn, False)
 
     def do_git_checkpoint() -> None:
         res = git_checkpoint(ctrl.root_dir, "chore(checkpoint): manual Control Panel snapshot")
@@ -1780,9 +2093,12 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
     right = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
     right.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
-    rhead = tk.Frame(right, bg=PANEL)
+    rhead_flow = make_flow_row(right, bg=PANEL, gap_x=8, gap_y=4)
+    rhead = rhead_flow["frame"]
     rhead.pack(fill="x", padx=10, pady=(10, 6))
-    tk.Label(rhead, text="Live Server & MCP Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 10, "bold")).pack(side="left")
+    rhead_title = tk.Label(rhead, text="Live Server & MCP Console", bg=PANEL, fg="#ffffff", font=("Segoe UI", 10, "bold"))
+    rhead_flow["add_left"](rhead_title)
+    rhead_right = tk.Frame(rhead, bg=PANEL)
 
     _token_cache: dict[str, Any] = {"mtime_ns": -1, "token": ""}
 
@@ -1845,27 +2161,14 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
 
-    tk.Checkbutton(
-        rhead,
-        text="Show API key",
-        variable=show_api_key_var,
-        command=render_all_logs,
-        bg=PANEL,
-        fg=MUTED,
-        selectcolor=BG,
-        activebackground=PANEL,
-        activeforeground=FG,
-        font=("Segoe UI", 8),
-    ).pack(side="right", padx=(8, 0))
-
-    make_btn(rhead, "Clear Logs", clear_logs).pack(side="right")
-
     update_lbl = tk.Label(rhead, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8))
-    update_lbl.pack(side="right", padx=(6, 8))
+    rhead_flow["add_left"](update_lbl, visible=False)
 
     def _set_update_ui(text: str, fg_color: str = MUTED, can_update: bool = False) -> None:
         def _apply() -> None:
             update_lbl.configure(text=text, fg=fg_color)
+            rhead_flow["set_visible"](update_lbl, bool(text))
+            rhead_flow["refresh"]()
             update_btn.configure(state="normal" if can_update else "disabled")
         root.after(0, _apply)
 
@@ -1915,10 +2218,24 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
         _set_update_ui(f"Updated to {res.get('new_head')}", GREEN, False)
         ctrl.restart_server()
 
-    update_btn = make_btn(rhead, "Update", lambda: run_bg(do_apply_update), bg="#064e3b", fg="#6ee7b7")
+    make_btn(rhead_right, "Check Update", lambda: run_bg(lambda: do_check_update(silent=False))).pack(side="left", padx=(0, 4))
+    update_btn = make_btn(rhead_right, "Update", lambda: run_bg(do_apply_update), bg="#064e3b", fg="#6ee7b7")
     update_btn.configure(state="disabled")
-    update_btn.pack(side="right", padx=(0, 4))
-    make_btn(rhead, "Check Update", lambda: run_bg(lambda: do_check_update(silent=False))).pack(side="right", padx=(0, 4))
+    update_btn.pack(side="left", padx=(0, 4))
+    make_btn(rhead_right, "Clear Logs", clear_logs).pack(side="left", padx=(0, 6))
+    tk.Checkbutton(
+        rhead_right,
+        text="Show API key",
+        variable=show_api_key_var,
+        command=render_all_logs,
+        bg=PANEL,
+        fg=MUTED,
+        selectcolor=BG,
+        activebackground=PANEL,
+        activeforeground=FG,
+        font=("Segoe UI", 8),
+    ).pack(side="left")
+    rhead_flow["set_right"](rhead_right)
     run_bg(lambda: do_check_update(silent=True))
 
     # Background status poller thread (keeps tkinter UI 100% responsive)
@@ -1945,12 +2262,14 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                 else:
                     log_q.put(f"[mcp] Ignored restart request #{last_restart_seq} (Allow MCP Restart is OFF)")
 
-            # Process Web Harness supervisor commands (Start/Restart/Stop Server, Tunnel, Shutdown, Console Popout)
+            # Process Web Harness supervisor commands (atomic claim via rename prevents read+unlink race)
             cmd_path = ctrl.root_dir / "data" / "supervisor_cmd.json"
             if cmd_path.is_file():
+                claimed_path = cmd_path.with_suffix(".processing")
                 try:
-                    raw_cmd = json.loads(cmd_path.read_text(encoding="utf-8"))
-                    cmd_path.unlink(missing_ok=True)
+                    os.replace(cmd_path, claimed_path)
+                    raw_cmd = json.loads(claimed_path.read_text(encoding="utf-8"))
+                    claimed_path.unlink(missing_ok=True)
                     act_name = str(raw_cmd.get("action") or "").strip().lower()
                     if act_name == "start_server":
                         ctrl.start_server()
@@ -2007,6 +2326,12 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     elif act_name == "open_workspace":
                         def _open_ws() -> None:
                             ui_mode = get_ui_window_mode(ctrl.root_dir)
+                            old_p = main_app_proc.get("proc")
+                            if old_p is not None and old_p.poll() is None:
+                                try:
+                                    old_p.terminate()
+                                except Exception:
+                                    pass
                             import tempfile
                             prof = Path(tempfile.gettempdir()) / "chat_context_app_window_profile" if ui_mode == "app_isolated" else None
                             new_p = open_app_popup(f"{ctrl.base_url}/", width=1360, height=860, profile_dir=prof, mode=ui_mode)
@@ -2173,6 +2498,9 @@ def run_native_gui(port: int = DEFAULT_PORT, autostart: bool = False, show_conso
                     tunnel_lbl.configure(text=f"Tunnel: {shown}", fg=GREEN)
                 else:
                     tunnel_lbl.configure(text=f"Tunnel: Offline (local :{port})", fg=MUTED)
+                row2_flow["refresh"]()
+
+                _sync_pin_ext_btn(st_json.get("unpinned_extension_ids") or [])
 
                 recent = st_json.get("recent_canvases") or []
                 if [c.get("id") for c in recent] != [c.get("id") for c in state_cache.get("canvases", [])]:

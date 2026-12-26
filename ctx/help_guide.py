@@ -20,23 +20,22 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
     },
     "overview": {
         "title": "Overview & Endpoints",
-        "summary": "What Chat Context exposes, which scoped endpoint to use, and which tool to reach for first.",
+        "summary": "Scoped MCP endpoints and which tool to reach for first.",
         "markdown": (
-            "Chat Context indexes your local AI chats, captured canvases, memory notes, and local project files "
-            "behind a local HTTP + Streamable HTTP MCP server.\n\n"
-            "Scoped MCP endpoints:\n"
-            "- `/mcp` — Full admin toolset (reads, canvases, local_dev, git, memory, skills).\n"
-            "- `/mcp/readonly` — Share-key read-only subset (`ctx_ro_...` keys only; always includes `help`).\n"
-            "- `/mcp/chats` — Chat search, reading, digests, topics, and lineage tools.\n"
-            "- `/mcp/canvases` — Chat tools + canvas read/save/outline/node-patch tools.\n"
-            "- `/mcp/files` — Canvas tools + `canvases` file/staging/ledger modes (and direct `list_files`, `read_file`, `grep_files`, `patch_local_file`, `drive_bridge`).\n"
-            "- `/mcp/git` — File tools + `git` inspection and safe non-force commits/pushes.\n"
-            "- `/mcp/dev` — Optional admin-only loopback proxy to `dev_runner_mcp` (off by default).\n\n"
+            "Local HTTP + Streamable HTTP MCP server indexing AI chats, canvases, memory notes, and project files.\n\n"
+            "Endpoints:\n"
+            "- `/mcp` — Full admin (`local_dev`, `git`, `memory_notes`, `skills`, canvases, chats).\n"
+            "- `/mcp/readonly` — Read-only (`ctx_ro_...` keys; includes `help`).\n"
+            "- `/mcp/chats` — Search, read, digests, lineage.\n"
+            "- `/mcp/canvases` — Chats + canvas outline/patch.\n"
+            "- `/mcp/files` — Canvases + file/staging/ledger (`list_files`, `read_file`, `grep_files`, `patch_local_file`, `drive_bridge`).\n"
+            "- `/mcp/git` — Files + safe `git` ops.\n"
+            "- `/mcp/dev` — Admin loopback proxy to `dev_runner_mcp` (off by default).\n\n"
             "Start here:\n"
-            "- Find past context: `search_chats(query=...)` or `get_context_pack(query=...)`.\n"
-            "- Read a known thread: `get_chat(mode='single', chat_id=...)`.\n"
-            "- Inspect code (full `/mcp`): `local_dev(mode='grep_files', path='ctx', query=...)` then batch `read_file` (on `/mcp/files`, use `canvases` or direct aliases).\n"
-            "- Safe code edit (full `/mcp`): `local_dev(mode='patch_file', agent_id='...', patches=[...])` (on `/mcp/files`, use `canvases(mode='patch_file', ...)` or `patch_local_file`)."
+            "- Context: `search_chats(query=...)` or `get_context_pack(chat_ids=[...], query=...)`.\n"
+            "- Thread: `get_chat(mode='single', chat_id=...)`.\n"
+            "- Code: `local_dev(mode='grep_files', path='ctx', query=...)` then batch `read_file`.\n"
+            "- Edit: `local_dev(mode='patch_file', agent_id='...', patches=[...])`."
         ),
     },
     "editing": {
@@ -49,7 +48,7 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             "- Batch multiple files in a single `patches` array with `expected_sha256` from `read_file`.\n"
             "- Multiple hunks for the SAME file in one batch are merged automatically into one multi-hunk edit; "
             "or pass a single item per file with `edits=[{old_text, new_text}, ...]` directly.\n"
-            "- Always check `git(mode='status')` before committing so unrelated concurrent edits stay untouched.\n"
+            "- Always check `git(mode='status')` before committing, and pass `files=[...]` to `git(mode='commit', ...)` so unrelated concurrent edits stay untouched.\n"
             "- If a file is locked or needs review, pass `stage=true` and inspect with `list_staged`, `apply_staged`, or `drop_staged`.\n"
             "- Run targeted tests via `local_dev(mode='run_tests', pattern='test_a.py,test_b.py')`.\n"
             "- Queue a restart after Python edits via `local_dev(mode='restart_server', reason='...')`.\n\n"
@@ -62,21 +61,21 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
     },
     "reading": {
         "title": "Reading & Search",
-        "summary": "When to use `search_chats` vs. `get_context_pack`, `grep_files`, `get_chat`, and pagination.",
+        "summary": "Lean defaults for search, chat reads, tabs, memory, and files.",
         "markdown": (
-            "Choose the narrowest read call to keep context tight:\n\n"
-            "- `search_chats(mode='hybrid', query=...)` — Ranked chat hits across FTS5 + vector embeddings; "
-            "use `mode='related'` with `chat_id` for similar threads.\n"
-            "- `get_context_pack(chat_ids=[...], query=...)` — Token-budgeted excerpt bundle from selected chats.\n"
-            "- `get_chat(mode='single', chat_id=...)` — Read one chat (supports `recent_turns`, `bulk`, `export_prompts`).\n"
-            "- `list_recent(limit=..., source=..., since=..., until=...)` — Chronological listing (newest first).\n"
-            "- `local_dev(mode='grep_files', path='ctx', query=...)` — Scoped regex/text search; always pass a narrow `path`.\n"
-            "- `local_dev(mode='read_file', items=[{path, start_line, end_line, zoom}])` — Batch read slices; "
-            "use `zoom='outline'` on large files (`ctx/server.py`, `ctx/mcp_server.py`, `ui/index.html`).\n"
-            "- Canvases: `canvases(mode='outline', canvas_id=...)` then `get_node` / `patch_node` instead of reading whole HTML files.\n"
-            "- `local_dev(mode='list_files', ...)` — filter with `glob` (fnmatch on filename) or `query` "
-            "(case-insensitive substring on full path); `compact=true` trims fields.\n"
-            "- Paginate with `offset` and `limit` on `list_files` / `grep_files` / `list` calls."
+            "Pick the narrowest read call:\n"
+            "- `search_chats(query=...)` — Hybrid FTS5+vector; compact default (`include_artifacts`/`include_canvases=true` opt-in). `mode='related'` for similar.\n"
+            "- `get_context_pack(chat_ids=[...], query=...)` — Token-budgeted excerpts.\n"
+            "- `get_chat(mode='single', chat_id=...)` — supports `recent_turns` (`max_chars_per_msg=1200` default; `0` = opt-in unlimited), `bulk`, `export_prompts`.\n"
+            "- `continue_chat(mode='digest', chat_id=...)` — Fast digest; `include_raw=false` default, canvases capped at 5 (`include_ids=true` opt-in).\n"
+            "- `list_open_tabs` — Lean defaults: `ai_only=true`, `compact=true`.\n"
+            "- `memory_notes` — `mode='list'` truncates previews (`full=true` for full); `board`/`ready` default `compact=true`. Prefer `forum`/`thread`.\n"
+            "- `list_recent(limit=..., source=..., since=..., until=...)` — Newest first.\n"
+            "- `local_dev(mode='list_files', ...)` — Filter by `glob`/`query`; default `compact=true`.\n"
+            "- `local_dev(mode='grep_files', path='ctx', query=..., zoom='block', context=8)` — Compact grouped hits + `file_sha256` (often skips `read_file`). Pass `files_only=true` for paths only.\n"
+            "- `local_dev(mode='read_file', items=[...])` — Default 80 lines; use `around_line`+`context` (or `zoom='outline'` on big `.py`/`.html`/`.js`/`.md` files). Optional `line_numbers=true`.\n"
+            "- `local_dev(mode='read_logs', ...)` — Default 40 lines with polling noise collapsed; `errors_only=true`, `query=...`, or `raw=true`.\n"
+            "- `canvases(mode='outline', canvas_id=...)` -> `get_node`/`patch_node`. Rare tool params go in `options={...}`. Paginate with `offset`/`limit`."
         ),
     },
     "ui": {

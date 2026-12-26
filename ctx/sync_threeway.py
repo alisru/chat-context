@@ -774,7 +774,10 @@ class ThreeWayCanvasSync:
         return {
             "folder": str(root),
             "scanned_count": len(unchanged) + len(local_modified) + len(new_local_files),
-            "unchanged": unchanged,
-            "local_modified": local_modified,
-            "new_local_files": new_local_files,
+            "unchanged_count": len(unchanged),
+            "local_modified_total": len(local_modified),
+            "new_local_files_total": len(new_local_files),
+            "local_modified": local_modified[:100],
+            "new_local_files": new_local_files[:100],
+            "truncated": len(local_modified) > 100 or len(new_local_files) > 100,
         }

@@ -159,9 +159,11 @@
       }
       .ctx-drawer-header {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        padding: 14px 16px;
+        gap: 6px;
+        padding: 10px 14px;
         border-bottom: 1px solid #232936;
         background: #151922;
       }
@@ -171,7 +173,9 @@
         color: #f1f5f9;
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 6px;
+        min-width: 0;
+        white-space: nowrap;
       }
       .ctx-drawer-close {
         background: none;
@@ -265,19 +269,19 @@
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        padding: 6px 16px;
+        padding: 6px 12px;
         background: #141822;
         border-bottom: 1px solid #1e2432;
         font-size: 11px;
-        gap: 6px;
+        gap: 4px;
       }
       .ctx-sort-btn {
         background: none;
         border: none;
         color: #64748b;
-        padding: 2px 7px;
+        padding: 2px 6px;
         border-radius: 4px;
-        font-size: 11px;
+        font-size: 10.5px;
         cursor: pointer;
         transition: all 0.15s;
       }
@@ -454,6 +458,40 @@
         color: #f1f5f9;
         line-height: 1.3;
         word-break: break-word;
+        display: flex;
+        align-items: baseline;
+        min-width: 0;
+        flex: 1;
+        gap: 1px;
+      }
+      .ctx-card-title-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .ctx-card-title-ext {
+        flex-shrink: 0;
+        font-size: 11px;
+        font-weight: 500;
+        color: #94a3b8;
+      }
+      .ctx-badge-in-nb {
+        background: rgba(16, 185, 129, 0.14);
+        color: #6ee7b7;
+        border: 1px solid rgba(16, 185, 129, 0.4);
+      }
+      .ctx-badge-nb-stale {
+        background: rgba(245, 158, 11, 0.18);
+        color: #fcd34d;
+        border: 1px solid rgba(245, 158, 11, 0.45);
+      }
+      .ctx-card-footer-meta {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
       }
       .ctx-card-badge {
         font-size: 10px;
@@ -548,7 +586,8 @@
       .ctx-card-actions {
         display: flex;
         flex-wrap: wrap;
-        gap: 6px;
+        align-items: center;
+        gap: 5px;
         margin-top: 4px;
       }
       .ctx-card-btn {
@@ -584,9 +623,31 @@
         background: #4f46e5;
         color: #fff;
       }
+      .ctx-card-btn.nlm-in-nb {
+        background: rgba(6, 78, 59, 0.35);
+        border-color: rgba(16, 185, 129, 0.4);
+        color: #6ee7b7;
+      }
+      .ctx-card-btn.nlm-in-nb:hover {
+        background: rgba(6, 78, 59, 0.35);
+        color: #6ee7b7;
+      }
+      .ctx-card-btn.nlm-update {
+        background: rgba(120, 53, 15, 0.55);
+        border-color: #f59e0b;
+        color: #fde68a;
+      }
+      .ctx-card-btn.nlm-update:hover {
+        background: #b45309;
+        color: #fff;
+      }
       .ctx-card-btn:disabled {
         opacity: 0.6;
         cursor: wait;
+      }
+      .ctx-card-btn.nlm-in-nb:disabled {
+        opacity: 0.78;
+        cursor: default;
       }
       .ctx-empty-state {
         text-align: center;
@@ -642,10 +703,20 @@
 
     const safeText = (text || '').trim().replace(/<\/context>/gi, '<\\/context>');
     const safeTitle = (title || '').replace(/<\/context>/gi, '<\\/context>');
-    const formatted = opts.raw
+    let rawPayload = opts.raw
       ? (text || '').trim()
       : `\n\n<context>\n${safeTitle ? `[Reference: ${safeTitle}]\n` : ''}${safeText}\n</context>\n\n`;
-    const insertedToast = opts.insertedToast || 'Inserted into prompt box.';
+    const maxChars = Math.min(48000, Math.max(2000, Number(opts.maxChars) || 10000));
+    let wasCapped = false;
+    if (rawPayload.length > maxChars) {
+      const origLen = rawPayload.length;
+      rawPayload = rawPayload.slice(0, maxChars) + `\n\n[... truncated from ${origLen.toLocaleString()} chars to protect context window — use Copy or Pack as .md for full text]`;
+      wasCapped = true;
+    }
+    const formatted = rawPayload;
+    const insertedToast = wasCapped
+      ? `Inserted (capped at ${maxChars.toLocaleString()} chars to protect context window).`
+      : (opts.insertedToast || 'Inserted into prompt box.');
     const copiedToast = opts.copiedToast || 'No prompt input box found on page — copied to clipboard instead.';
 
     if (!editor) {
@@ -835,7 +906,7 @@
           domEl('span', null, '🔍'),
           domEl('span', null, 'Chat Context & Knowledge')
         ),
-        domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
+        domEl('div', { style: 'display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0;max-width:100%;' },
           domEl('button', { id: 'ctx-files-btn', title: 'Selectively download served files / ZIPs from this chat', style: 'background:#1e2733;color:#a5f3fc;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #155e75;cursor:pointer;transition:all 0.15s;' }, '📦 Files'),
           domEl('button', { id: 'ctx-backfill-btn', title: 'Scan sidebar and sync all unrecorded chats (by ID only)', style: 'background:#1e2733;color:#93c5fd;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #283040;cursor:pointer;transition:all 0.15s;' }, '🔄 Backfill'),
           domEl('button', { id: 'ctx-backfill-page-btn', title: 'Deep backfill current chat: patiently scrolls to the very top (handles multi-minute lazy loads) and syncs new turns as they appear', style: 'background:#1e2733;color:#6ee7b7;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid #065f46;cursor:pointer;transition:all 0.15s;' }, '⬆ Backfill Page'),
@@ -1186,6 +1257,7 @@
       clearTimeout(searchDebounceTimer);
       searchSeq++;
       searchInput.value = '';
+      currentQuery = '';
       clearBtn.style.display = 'none';
       if (currentTab === 'canvases') {
         loadCanvases('');
@@ -1399,6 +1471,7 @@
       drawerEl.style.transform = 'translateX(0)';
       const input = document.getElementById('ctx-search-input');
       if (input && currentTab === 'search') input.focus();
+      if (isNotebookLMHost()) refreshActiveNotebookSources(false);
       loadActiveTab();
     } else {
       drawerEl.classList.remove('open');
@@ -1434,6 +1507,8 @@
         b.classList.toggle('active', b.dataset.canvasSort === drawerCanvasSort);
       });
     }
+    const canvasBulkBar = document.getElementById('ctx-canvases-bulk-bar');
+    if (canvasBulkBar && tab !== 'canvases') canvasBulkBar.style.display = 'none';
     const topicSortBar = document.getElementById('ctx-topics-sort-bar');
     if (topicSortBar) topicSortBar.style.display = (tab === 'topics') ? 'flex' : 'none';
     const searchSortBar = document.getElementById('ctx-search-sort-bar');
@@ -1457,6 +1532,8 @@
     );
     const bulkBar = document.getElementById('ctx-bulk-bar');
     if (bulkBar) bulkBar.style.display = 'none';
+    const cvBulkBar = document.getElementById('ctx-canvases-bulk-bar');
+    if (cvBulkBar) cvBulkBar.style.display = 'none';
   }
 
   function showEmptyState(msg = 'No results found') {
@@ -1465,6 +1542,8 @@
     content.replaceChildren(domEl('div', { className: 'ctx-empty-state' }, msg));
     const bulkBar = document.getElementById('ctx-bulk-bar');
     if (bulkBar) bulkBar.style.display = 'none';
+    const cvBulkBar = document.getElementById('ctx-canvases-bulk-bar');
+    if (cvBulkBar) cvBulkBar.style.display = 'none';
   }
 
   function loadActiveTab() {
@@ -1597,6 +1676,13 @@
           }
           if (msg.type === 'stage' && msg.payload) {
             const raw = msg.payload;
+            if (raw.stage === 'error' || raw.error) {
+              finished = true;
+              try { port.disconnect(); } catch (_) {}
+              if (window.__ccActiveSearchPort === port) window.__ccActiveSearchPort = null;
+              showEmptyState(`Search error: ${raw.error || 'Server error'}`);
+              return;
+            }
             const stage = raw.stage || 'final';
             const pageItems = Array.isArray(raw.results) ? raw.results : [];
             const rawTotalCount = typeof raw.total_count === 'number' ? raw.total_count : pageItems.length;
@@ -1770,6 +1856,8 @@
     }
     const bulkBar = document.getElementById('ctx-bulk-bar');
     if (bulkBar) bulkBar.style.display = 'none';
+    const cvBulkBar = document.getElementById('ctx-canvases-bulk-bar');
+    if (cvBulkBar) cvBulkBar.style.display = 'none';
 
     if (!forceRefresh && drawerTreeData) {
       const q = document.getElementById('ctx-search-input')?.value.trim() || '';
@@ -2013,37 +2101,43 @@
       const body = document.createElement('div');
       body.className = 'ctx-topic-body';
       body.style.display = 'none';
+      let bodyPopulated = false;
 
-      topicChats.forEach(c => {
-        const row = document.createElement('div');
-        row.className = 'ctx-topic-chat-row';
+      const populateTopicBody = () => {
+        if (bodyPopulated) return;
+        bodyPopulated = true;
+        topicChats.forEach(c => {
+          const row = document.createElement('div');
+          row.className = 'ctx-topic-chat-row';
 
-        const rowTitle = document.createElement('span');
-        rowTitle.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;color:#f1f5f9;';
-        rowTitle.textContent = (c.n_canvases > 0 ? '🎨 ' : '') + (c.title || c.id);
-        rowTitle.title = c.title || c.id;
+          const rowTitle = document.createElement('span');
+          rowTitle.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;color:#f1f5f9;';
+          rowTitle.textContent = (c.n_canvases > 0 ? '🎨 ' : '') + (c.title || c.id);
+          rowTitle.title = c.title || c.id;
 
-        const rowDate = document.createElement('span');
-        rowDate.style.cssText = 'font-size:10px;color:#64748b;margin:0 4px;flex-shrink:0;';
-        rowDate.textContent = (c.updated || '').slice(5, 10);
+          const rowDate = document.createElement('span');
+          rowDate.style.cssText = 'font-size:10px;color:#64748b;margin:0 4px;flex-shrink:0;';
+          rowDate.textContent = (c.updated || '').slice(5, 10);
 
-        const rowBtn = document.createElement('button');
-        rowBtn.className = 'ctx-card-btn insert';
-        rowBtn.style.cssText = 'padding:1px 5px;font-size:10px;';
-        rowBtn.textContent = 'Insert';
-        rowBtn.onclick = (e) => {
-          e.stopPropagation();
-          insertChatIntoPrompt(c, rowBtn);
-        };
+          const rowBtn = document.createElement('button');
+          rowBtn.className = 'ctx-card-btn insert';
+          rowBtn.style.cssText = 'padding:1px 5px;font-size:10px;';
+          rowBtn.textContent = 'Insert';
+          rowBtn.onclick = (e) => {
+            e.stopPropagation();
+            insertChatIntoPrompt(c, rowBtn);
+          };
 
-        row.appendChild(rowTitle);
-        row.appendChild(rowDate);
-        row.appendChild(rowBtn);
-        body.appendChild(row);
-      });
+          row.appendChild(rowTitle);
+          row.appendChild(rowDate);
+          row.appendChild(rowBtn);
+          body.appendChild(row);
+        });
+      };
 
       header.onclick = () => {
         const isHidden = body.style.display === 'none';
+        if (isHidden) populateTopicBody();
         body.style.display = isHidden ? 'flex' : 'none';
       };
 
@@ -2087,9 +2181,9 @@
     if (btnEl && !btnEl.dataset.origLabel) btnEl.dataset.origLabel = btnEl.textContent;
     const orig = btnEl ? btnEl.dataset.origLabel : '';
     if (btnEl) btnEl.textContent = '...';
-    safeSendMessage({ action: 'GET_PACK', payload: { topic_id: topicId } }, (response) => {
+    safeSendMessage({ action: 'GET_PACK', payload: { topic_id: topicId, max_chars: 6000 } }, (response) => {
       if (!chrome.runtime.lastError && response && response.success && response.text) {
-        insertIntoGeminiPrompt(response.text, 'Topic Context');
+        insertIntoGeminiPrompt(response.text, 'Topic Context', { maxChars: 6500 });
         if (btnEl) btnEl.textContent = '✓ Inserted';
       } else {
         if (btnEl) btnEl.textContent = 'Error';
@@ -2104,9 +2198,9 @@
       if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = btnEl.textContent;
       btnEl.textContent = '...';
     }
-    safeSendMessage({ action: 'GET_PACK', payload: { chat_ids: [chat.id] } }, (response) => {
+    safeSendMessage({ action: 'GET_PACK', payload: { chat_ids: [chat.id], max_chars: 6000 } }, (response) => {
       if (!chrome.runtime.lastError && response && response.success && response.text) {
-        insertIntoGeminiPrompt(response.text, chat.title || 'Chat Context');
+        insertIntoGeminiPrompt(response.text, chat.title || 'Chat Context', { maxChars: 6500 });
         if (btnEl) btnEl.textContent = '✓';
       } else {
         if (btnEl) btnEl.textContent = '✕';
@@ -2285,13 +2379,23 @@
     const _tabsBar = drawerEl?.querySelector('.ctx-tabs');
     if (_searchBox) _searchBox.style.display = '';
     if (_tabsBar) _tabsBar.style.display = '';
+    const _cvSortRestore = document.getElementById('ctx-canvases-sort-bar');
+    if (_cvSortRestore) _cvSortRestore.style.display = (currentTab === 'canvases') ? 'flex' : 'none';
+    const _relSortRestore = document.getElementById('ctx-related-sort-bar');
+    if (_relSortRestore) _relSortRestore.style.display = (currentTab === 'related') ? 'flex' : 'none';
+    const _chatsSortRestore = document.getElementById('ctx-chats-sort-bar');
+    if (_chatsSortRestore) _chatsSortRestore.style.display = (currentTab === 'chats') ? 'flex' : 'none';
+    const _topicsSortRestore = document.getElementById('ctx-topics-sort-bar');
+    if (_topicsSortRestore) _topicsSortRestore.style.display = (currentTab === 'topics') ? 'flex' : 'none';
+    const _searchSortRestore = document.getElementById('ctx-search-sort-bar');
+    if (_searchSortRestore) _searchSortRestore.style.display = (currentTab === 'search') ? 'flex' : 'none';
     revokeActiveViewerBlobUrl();
     if (ifr) {
       ifr.style.display = 'none';
       try { ifr.removeAttribute('srcdoc'); } catch (_) {}
       ifr.removeAttribute('src');
     }
-    if (ren) { ren.style.display = 'none'; ren.replaceChildren(); }
+    if (ren) { ren.style.display = 'none'; ren.replaceChildren(); delete ren.dataset.renderedId; }
     if (guard) { guard.style.display = 'none'; guard.replaceChildren(); }
     if (viewer) viewer.style.display = 'none';
     if (contentEl) contentEl.style.display = '';
@@ -2318,11 +2422,15 @@
     const _searchBox = drawerEl?.querySelector('.ctx-search-box');
     const _tabsBar = drawerEl?.querySelector('.ctx-tabs');
     const _sortBar = document.getElementById('ctx-related-sort-bar');
+    const _cvSortBar = document.getElementById('ctx-canvases-sort-bar');
+    const _cvBulkBar = document.getElementById('ctx-canvases-bulk-bar');
     const _filesPop = document.getElementById('ctx-files-popup');
     const _settingsPop = document.getElementById('ctx-settings-panel');
     if (_searchBox) _searchBox.style.display = 'none';
     if (_tabsBar) _tabsBar.style.display = 'none';
     if (_sortBar) _sortBar.style.display = 'none';
+    if (_cvSortBar) _cvSortBar.style.display = 'none';
+    if (_cvBulkBar) _cvBulkBar.style.display = 'none';
     if (_filesPop) _filesPop.style.display = 'none';
     if (_settingsPop) _settingsPop.style.display = 'none';
     if (contentEl) contentEl.style.display = 'none';
@@ -2337,7 +2445,7 @@
       try { iframeEl.removeAttribute('srcdoc'); } catch (_) {}
       iframeEl.removeAttribute('src');
     }
-    if (renderedEl) { renderedEl.style.display = 'none'; renderedEl.replaceChildren(); }
+    if (renderedEl) { renderedEl.style.display = 'none'; renderedEl.replaceChildren(); delete renderedEl.dataset.renderedId; }
     if (guardEl) { guardEl.style.display = 'none'; guardEl.replaceChildren(); }
     if (moreBtn) moreBtn.style.display = 'none';
     if (backBtn) backBtn.onclick = closeInlineCanvasViewer;
@@ -2477,9 +2585,15 @@
       } else if (renderedEl) {
         if (iframeEl) iframeEl.style.display = 'none';
         if (guardEl) guardEl.style.display = 'none';
-        if (!renderedEl.dataset.renderedId || renderedEl.dataset.renderedId !== String(canvasId)) {
+        if (!renderedEl.dataset.renderedId || renderedEl.dataset.renderedId !== String(canvasId) || !renderedEl.hasChildNodes()) {
           const mdSlice = strippedFence.slice(0, 400000);
-          renderMarkdownToDomNodes(mdSlice, renderedEl);
+          try {
+            renderMarkdownToDomNodes(mdSlice, renderedEl);
+          } catch (renderErr) {
+            console.warn('[Chat Context] Inline markdown render failed, falling back to raw text:', renderErr);
+            showSource();
+            return;
+          }
           if (strippedFence.length > 400000) {
             renderedEl.appendChild(domEl('div', { style: 'margin-top:12px;padding:8px 10px;border:1px solid #334155;border-radius:6px;background:#0f172a;color:#94a3b8;font-size:11px;' }, 'Showing first 400k chars rendered. Switch to 💻 Raw for chunked full source.'));
           }
@@ -2491,7 +2605,8 @@
 
     if (modeBtn) {
       modeBtn.style.display = 'inline-block';
-      let showingRendered = getBehaviorPrefs().defaultCanvasView !== 'source';
+      const isCodeOrText = ['code', 'text', 'json', 'python', 'js', 'sql'].includes(String(cv?.type || '').toLowerCase());
+      let showingRendered = !isCodeOrText && getBehaviorPrefs().defaultCanvasView !== 'source';
       if (showingRendered) showRendered();
       else showSource();
       modeBtn.onclick = () => {
@@ -2499,11 +2614,15 @@
         if (showingRendered) showRendered();
         else showSource();
       };
+    } else {
+      const isCodeOrText = ['code', 'text', 'json', 'python', 'js', 'sql'].includes(String(cv?.type || '').toLowerCase());
+      if (!isCodeOrText && getBehaviorPrefs().defaultCanvasView !== 'source') showRendered();
+      else showSource();
     }
 
     if (insBtn) {
       insBtn.onclick = () => {
-        insertIntoGeminiPrompt(`# Canvas: ${cvTitle}\n\n${fullText}`, cvTitle, { raw: true });
+        insertIntoGeminiPrompt(`# Canvas: ${cvTitle}\n\n${fullText}`, cvTitle, { raw: true, maxChars: 24000 });
       };
     }
     if (sumBtn) {
@@ -2655,24 +2774,33 @@
       sumSelBtn.style.display = n > 0 ? 'inline-flex' : 'none';
       sumSelBtn.textContent = `✨ Summarize Selected (${n})`;
       sumSelBtn.onclick = () => {
-        const list = Array.from(selectedChatItems.entries()).map(([id, it]) => ({
+        const allSel = Array.from(selectedChatItems.entries());
+        const cappedSel = allSel.slice(0, 15);
+        if (allSel.length > 15) {
+          showDrawerToast(`Capped batch summary to first 15 of ${allSel.length} selected chats.`, 'warn');
+        }
+        const list = cappedSel.map(([id, it]) => ({
           target_type: 'chat',
           target_id: id,
           title: decodeHtmlEntities(it.title || it.chat_title || 'Untitled'),
           snippet: it.why?.other || it.why?.this || it.snippet || it.text || '',
         }));
         const prompt = buildReflectiveSummaryPrompt(list);
-        const res = insertIntoGeminiPrompt(prompt, `Summarize ${list.length} Chats`, { raw: true, insertedToast: `Inserted batch summary prompt for ${list.length} chat(s) — reply will auto-save!` });
+        const res = insertIntoGeminiPrompt(prompt, `Summarize ${list.length} Chats`, { raw: true, maxChars: 24000, insertedToast: `Inserted batch summary prompt for ${list.length} chat(s) — reply will auto-save!` });
         sumSelBtn.textContent = res === 'inserted' ? '✓ Prompt Ready!' : '✓ Copied!';
         setTimeout(() => refreshChatBulkBar(visibleItems, type), 1600);
       };
     }
   }
 
+  const _scannedPreLengths = new WeakMap();
   function scanAndAutoSaveAnnotations() {
     try {
       const blocks = document.querySelectorAll('pre code, code-block code, pre');
       blocks.forEach((el) => {
+        const txtLen = el.textContent ? el.textContent.length : 0;
+        if (_scannedPreLengths.get(el) === txtLen) return;
+        _scannedPreLengths.set(el, txtLen);
         const txt = (el.textContent || '').trim();
         if (!txt || txt.length < 25 || txt.length > 120000) return;
         if (!txt.includes('"target_id"') || !txt.includes('"summary"')) return;
@@ -2709,15 +2837,19 @@
         if (!validItems.length) return;
         autoReflectedAnnotationHashes.add(hashKey);
         safeSendMessage({ action: 'SAVE_ORGANIZE_ANNOTATION', payload: { items: validItems } }, (resp) => {
-          if (resp && (resp.ok || resp.success)) {
+          const updatedCount = Number(resp?.data?.updated ?? (resp?.updated ?? 0));
+          if (resp && (resp.ok || resp.success) && updatedCount > 0) {
             validItems.forEach(it => {
               selectedChatItems.delete(it.target_id);
               selectedCanvasItems.delete(it.target_id);
             });
-            showDrawerToast(`✓ Auto-saved ${validItems.length} summary & tag annotation(s) to Chat Context!`, 'ok');
+            showDrawerToast(`✓ Auto-saved ${updatedCount} summary & tag annotation(s) to Chat Context!`, 'ok');
             if (drawerEl && drawerEl.classList.contains('open')) loadActiveTab();
           } else {
             autoReflectedAnnotationHashes.delete(hashKey);
+            if (resp && (resp.ok || resp.success) && updatedCount === 0) {
+              showDrawerToast('⚠️ Annotation did not match any stored chat/canvas (0 updated).', 'err');
+            }
           }
         });
       });
@@ -2781,9 +2913,13 @@
       sumSelBtn.style.display = selCount > 0 ? 'inline-block' : 'none';
       sumSelBtn.textContent = `✨ Summarize Selected (${selCount})`;
       sumSelBtn.onclick = () => {
-        const list = Array.from(selectedCanvasItems.values());
+        const allList = Array.from(selectedCanvasItems.values());
+        const list = allList.slice(0, 10);
+        if (allList.length > 10) {
+          showDrawerToast(`Capped batch canvas summary to first 10 of ${allList.length} selected canvases.`, 'warn');
+        }
         const prompt = buildMultiCanvasSummaryPrompt(list);
-        if (prompt) insertIntoGeminiPrompt(prompt, `${list.length} Canvases`, { raw: true, insertedToast: `Inserted summary prompt for ${list.length} Canvas(es).` });
+        if (prompt) insertIntoGeminiPrompt(prompt, `${list.length} Canvases`, { raw: true, maxChars: 24000, insertedToast: `Inserted summary prompt for ${list.length} Canvas(es).` });
       };
     }
 
@@ -2791,9 +2927,360 @@
       sumChatBtn.style.display = chatHtmls.length > 0 ? 'inline-block' : 'none';
       sumChatBtn.textContent = `✨ All HTMLs in Chat (${chatHtmls.length})`;
       sumChatBtn.onclick = () => {
-        const prompt = buildMultiCanvasSummaryPrompt(chatHtmls);
-        if (prompt) insertIntoGeminiPrompt(prompt, `${chatHtmls.length} Chat HTMLs`, { raw: true, insertedToast: `Inserted summary prompt for all ${chatHtmls.length} HTML/code Canvas(es) in this chat.` });
+        const capped = chatHtmls.slice(0, 10);
+        if (chatHtmls.length > 10) {
+          showDrawerToast(`Capped batch canvas summary to first 10 of ${chatHtmls.length} HTML/code Canvas(es).`, 'warn');
+        }
+        const prompt = buildMultiCanvasSummaryPrompt(capped);
+        if (prompt) insertIntoGeminiPrompt(prompt, `${capped.length} Chat HTMLs`, { raw: true, maxChars: 24000, insertedToast: `Inserted summary prompt for ${capped.length} HTML/code Canvas(es) in this chat.` });
       };
+    }
+  }
+
+  // --- NotebookLM open-notebook duplicate & update-needed tracking ---
+  const NLM_UPLOADS_LS_KEY = 'cc_nlm_uploads_v1';
+  let _activeNbSources = { nbId: '', sources: [], loading: false, lastFetched: 0 };
+
+  function isNotebookLMHost() {
+    const h = window.location.hostname || '';
+    return h.includes('notebooklm.google.com') || h.includes('notebook.google.com');
+  }
+
+  function getCurrentNotebookId() {
+    const m = (window.location.pathname || '').match(/\/notebook\/([a-zA-Z0-9_-]+)/);
+    return m ? m[1] : '';
+  }
+
+  function loadAllNlmUploadRecords() {
+    try {
+      const raw = safeStorageGet(NLM_UPLOADS_LS_KEY, '{}');
+      const parsed = raw ? JSON.parse(raw) : {};
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function loadNlmUploadRecords(nbId) {
+    if (!nbId) return {};
+    const all = loadAllNlmUploadRecords();
+    const bucket = all[nbId];
+    return (bucket && typeof bucket === 'object') ? bucket : {};
+  }
+
+  function saveNlmUploadRecord(nbId, itemKey, rec) {
+    if (!nbId || !itemKey) return;
+    try {
+      const all = loadAllNlmUploadRecords();
+      if (!all[nbId] || typeof all[nbId] !== 'object') all[nbId] = {};
+      all[nbId][itemKey] = rec;
+      safeStorageSet(NLM_UPLOADS_LS_KEY, JSON.stringify(all));
+    } catch (_) {}
+  }
+
+  function normalizeNlmCompareTitle(raw, stripPlatformSuffix = false) {
+    let s = decodeHtmlEntities(String(raw || '').trim());
+    s = s.replace(/^created\s+gemini\s+canvas\s+titled\s+/i, '');
+    s = s.replace(/\.(pdf|md|markdown|txt|docx?)$/i, '');
+    if (stripPlatformSuffix) {
+      s = s.replace(/\s*[-–—|]\s*(?:google\s+gemini|gemini|claude|chatgpt|notebooklm|antigravity)\s*$/i, '');
+    }
+    s = s.replace(/\s*\(\d+\)\s*$/, '');
+    return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+
+  function extractNlmVolumeTag(normStr) {
+    const m = String(normStr || '').match(/\b(?:(vol(?:ume)?|part|pt|book|ch(?:apter)?)\s*([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)|(ver(?:sion)?|v)\s*([0-9]+))\b/i);
+    if (!m) return '';
+    const rawK = (m[1] || m[4] || '').toLowerCase();
+    const num = (m[2] || m[5] || '').toLowerCase();
+    let k = rawK;
+    if (rawK.startsWith('vol')) k = 'vol';
+    else if (rawK === 'part' || rawK === 'pt') k = 'part';
+    else if (rawK.startsWith('ch')) k = 'ch';
+    else if (rawK.startsWith('v')) k = 'v';
+    return `${k}:${num}`;
+  }
+
+  function titlesMatchForNotebook(aRaw, bRaw, stripPlatformSuffix = false) {
+    const a = normalizeNlmCompareTitle(aRaw, stripPlatformSuffix);
+    const b = normalizeNlmCompareTitle(bRaw, stripPlatformSuffix);
+    if (!a || !b) return false;
+    if (extractNlmVolumeTag(a) !== extractNlmVolumeTag(b)) return false;
+    if (a === b) return true;
+    const minLen = Math.min(a.length, b.length);
+    if (minLen < 12) return false;
+    const short = a.length <= b.length ? a : b;
+    const long = a.length <= b.length ? b : a;
+    if (short.length / Math.max(long.length, 1) < 0.72) return false;
+    const escaped = short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`).test(long);
+  }
+
+  function scrapeLiveNotebookDomSources() {
+    if (!isNotebookLMHost()) return [];
+    const out = [];
+    const seen = new Set();
+    const container = document.querySelector('source-picker, section.source-panel, [class*="source-panel"], [aria-label*="Sources" i]') || document;
+    container.querySelectorAll('.single-source-container, [class*="source-item"], [data-test-id*="source-item"], [class*="source-card"]').forEach((el) => {
+      if (el.closest('#chat-context-widget, #chat-context-drawer')) return;
+      const titleEl = el.querySelector('.source-title, .source-title-column, .gemini-chat-group-title');
+      let name = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (!name) {
+        const textParts = [];
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) {
+          const p = n.parentElement;
+          if (!p || p.closest('mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, mat-checkbox, button')) continue;
+          const s = n.nodeValue.replace(/\s+/g, ' ').trim();
+          if (s && s.length > 1 && !/^(more_vert|article|markdown|drive_pdf|label_auto|arrow_drop_down|Select all)$/i.test(s)) {
+            textParts.push(s);
+          }
+        }
+        name = textParts.join(' ').replace(/\s+/g, ' ').trim();
+      }
+      if (!name || name.length < 2) return;
+      const key = name.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ title: name, source_type: /\.md\b/i.test(name) ? 'Markdown' : 'Source', fromDom: true });
+    });
+    return out;
+  }
+
+  function mergeNotebookSourceLists(...lists) {
+    const byKey = new Map();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const s of list) {
+        if (!s || !s.title) continue;
+        const k = String(s.title).trim().toLowerCase();
+        if (!k) continue;
+        const prev = byKey.get(k);
+        if (!prev) {
+          byKey.set(k, { ...s });
+        } else {
+          byKey.set(k, {
+            ...prev,
+            ...s,
+            source_id: s.source_id || prev.source_id || '',
+            matched_canvas_id: s.matched_canvas_id || prev.matched_canvas_id || '',
+            matched_chat_id: s.matched_chat_id || prev.matched_chat_id || '',
+            updated: s.updated || prev.updated || '',
+            fromDom: Boolean(prev.fromDom || s.fromDom),
+            fromLiveUpload: Boolean(prev.fromLiveUpload || s.fromLiveUpload),
+          });
+        }
+      }
+    }
+    return Array.from(byKey.values());
+  }
+
+  function getMergedNotebookSources(nbId) {
+    const domSources = scrapeLiveNotebookDomSources();
+    const cached = (_activeNbSources.nbId === nbId && Array.isArray(_activeNbSources.sources))
+      ? _activeNbSources.sources
+      : [];
+    return mergeNotebookSourceLists(cached, domSources);
+  }
+
+  function refreshVisibleCardNotebookStates() {
+    if (!isNotebookLMHost()) return;
+    const content = document.getElementById('ctx-drawer-content');
+    if (!content) return;
+    content.querySelectorAll('.ctx-card').forEach((card) => {
+      if (card._ctxItem && card._ctxType) {
+        applyNlmCardState(card, card._ctxItem, card._ctxType);
+      }
+    });
+  }
+
+  async function refreshActiveNotebookSources(force = false) {
+    if (!isNotebookLMHost()) return [];
+    const nbId = getCurrentNotebookId();
+    if (!nbId) return [];
+    const now = Date.now();
+    if (!force && _activeNbSources.loading && _activeNbSources.nbId === nbId) {
+      return _activeNbSources.sources;
+    }
+    if (!force && _activeNbSources.nbId === nbId && (now - _activeNbSources.lastFetched) < 15000 && _activeNbSources.sources.length) {
+      return _activeNbSources.sources;
+    }
+
+    const domNow = scrapeLiveNotebookDomSources();
+    const liveUploads = (_activeNbSources.nbId === nbId)
+      ? _activeNbSources.sources.filter((s) => s && s.fromLiveUpload)
+      : [];
+    _activeNbSources = {
+      nbId,
+      loading: true,
+      lastFetched: _activeNbSources.nbId === nbId ? _activeNbSources.lastFetched : 0,
+      sources: mergeNotebookSourceLists(domNow, _activeNbSources.nbId === nbId ? _activeNbSources.sources : []),
+    };
+
+    let dbSources = [];
+    let rpcSources = [];
+    try {
+      const res = await sendMsgAsync({ action: 'GET_CHAT_DETAIL', chat_id: `notebooklm-${nbId}` });
+      if (res && res.success && res.data && Array.isArray(res.data.notebook_sources)) {
+        dbSources = res.data.notebook_sources;
+      }
+    } catch (_) {}
+
+    if (force || (!dbSources.length && typeof fetchNotebookLMDataViaRpc === 'function')) {
+      try {
+        if (!force && _nlmRpcCache && _nlmRpcCache.nbId === nbId && _nlmRpcCache.data?.sources?.length) {
+          rpcSources = _nlmRpcCache.data.sources;
+        } else {
+          const rpcData = await fetchNotebookLMDataViaRpc(nbId);
+          if (rpcData && Array.isArray(rpcData.sources)) {
+            _nlmRpcCache = { nbId, ts: Date.now(), data: rpcData };
+            rpcSources = rpcData.sources;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (getCurrentNotebookId() === nbId) {
+      const freshDom = scrapeLiveNotebookDomSources();
+      const merged = mergeNotebookSourceLists(dbSources, rpcSources, freshDom, liveUploads);
+      _activeNbSources = {
+        nbId,
+        sources: merged,
+        loading: false,
+        lastFetched: Date.now(),
+      };
+      refreshVisibleCardNotebookStates();
+    }
+    return _activeNbSources.sources;
+  }
+
+  function getNotebookUploadState(item, type) {
+    if (!isNotebookLMHost()) return { status: 'none', matchedSourceTitle: '', sourceId: '', uploadRec: null, reason: '' };
+    const nbId = getCurrentNotebookId();
+    if (!nbId) return { status: 'none', matchedSourceTitle: '', sourceId: '', uploadRec: null, reason: '' };
+
+    const isCanvas = type === 'canvases';
+    const itemId = isCanvas ? String(item.id || '') : String(item.chat_id || item.id || '');
+    const itemTitle = decodeHtmlEntities(item.title || item.chat_title || '');
+    const itemKey = `${isCanvas ? 'canvas' : 'chat'}:${itemId}`;
+    const uploadRec = loadNlmUploadRecords(nbId)[itemKey] || null;
+    const sources = getMergedNotebookSources(nbId);
+
+    let matchedSrc = null;
+    for (const src of sources) {
+      if (!src || !src.title) continue;
+      if (isCanvas) {
+        if (src.matched_canvas_id && itemId && String(src.matched_canvas_id) === itemId) {
+          matchedSrc = src;
+          break;
+        }
+        if (uploadRec && uploadRec.sourceId && src.source_id && src.source_id === uploadRec.sourceId) {
+          matchedSrc = src;
+          break;
+        }
+        if (titlesMatchForNotebook(itemTitle, src.title, false)) {
+          matchedSrc = src;
+          break;
+        }
+      } else {
+        if (src.matched_chat_id && !src.matched_canvas_id && itemId && String(src.matched_chat_id) === itemId) {
+          matchedSrc = src;
+          break;
+        }
+        if (uploadRec && uploadRec.sourceId && src.source_id && src.source_id === uploadRec.sourceId) {
+          matchedSrc = src;
+          break;
+        }
+        if (titlesMatchForNotebook(itemTitle, src.title, true)) {
+          matchedSrc = src;
+          break;
+        }
+      }
+    }
+
+    if (!matchedSrc && uploadRec && uploadRec.sourceTitle) {
+      const recSrc = sources.find((s) => titlesMatchForNotebook(uploadRec.sourceTitle, s.title, !isCanvas));
+      if (recSrc) matchedSrc = recSrc;
+    }
+
+    if (!matchedSrc) {
+      return { status: 'none', matchedSourceTitle: '', sourceId: '', uploadRec, reason: '' };
+    }
+
+    const localUpdated = String(item.updated || '');
+    const localChars = Number(item.char_len || 0);
+    const localMsgs = Number(item.n_msgs || 0);
+    const matchedTitle = String(matchedSrc.title || uploadRec?.sourceTitle || itemTitle);
+
+    if (uploadRec) {
+      if (localUpdated && uploadRec.updated && localUpdated > uploadRec.updated) {
+        return { status: 'stale', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || uploadRec.sourceId || '', uploadRec, reason: 'Modified locally since last upload' };
+      }
+      if (isCanvas && localChars > 0 && uploadRec.charLen > 0 && localChars !== uploadRec.charLen) {
+        return { status: 'stale', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || uploadRec.sourceId || '', uploadRec, reason: 'Content length changed since last upload' };
+      }
+      if (!isCanvas && localMsgs > 0 && uploadRec.nMsgs > 0 && localMsgs !== uploadRec.nMsgs) {
+        return { status: 'stale', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || uploadRec.sourceId || '', uploadRec, reason: 'New messages added since last upload' };
+      }
+      return { status: 'current', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || uploadRec.sourceId || '', uploadRec, reason: `Uploaded to notebook as "${matchedTitle}"` };
+    }
+
+    const srcUpdatedMs = matchedSrc.updated ? Date.parse(String(matchedSrc.updated)) : NaN;
+    const itemUpdatedMs = localUpdated ? Date.parse(localUpdated) : NaN;
+    if (!Number.isNaN(srcUpdatedMs) && !Number.isNaN(itemUpdatedMs) && itemUpdatedMs > (srcUpdatedMs + 5000)) {
+      return { status: 'stale', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || '', uploadRec: null, reason: `Local version is newer than "${matchedTitle}" in notebook` };
+    }
+    return { status: 'current', matchedSourceTitle: matchedTitle, sourceId: matchedSrc.source_id || '', uploadRec: null, reason: `Already in notebook as "${matchedTitle}"` };
+  }
+
+  function applyNlmCardState(card, item, type) {
+    if (!card) return;
+    const isCanvas = type === 'canvases';
+    const defaultLabel = isCanvas ? '📄 Upload .md' : '📄 Upload chat';
+    const defaultTitle = isCanvas
+      ? 'Upload as a named .md source file to this notebook'
+      : 'Upload this chat transcript as a named .md source file to this notebook';
+    const st = getNotebookUploadState(item, type);
+    const statusBadge = card.querySelector('.ctx-nlm-status-badge');
+    const nlmBtn = card.querySelector('[data-action="nlm-push"]');
+
+    if (statusBadge) {
+      if (st.status === 'current') {
+        statusBadge.style.display = '';
+        statusBadge.className = 'ctx-card-badge ctx-nlm-status-badge ctx-badge-in-nb';
+        statusBadge.textContent = '✓ In Notebook';
+        statusBadge.title = st.reason || `Already in notebook as "${st.matchedSourceTitle}"`;
+      } else if (st.status === 'stale') {
+        statusBadge.style.display = '';
+        statusBadge.className = 'ctx-card-badge ctx-nlm-status-badge ctx-badge-nb-stale';
+        statusBadge.textContent = '↻ Update needed';
+        statusBadge.title = st.reason || `Local copy changed — update "${st.matchedSourceTitle}" in notebook`;
+      } else {
+        statusBadge.style.display = 'none';
+        statusBadge.textContent = '';
+        statusBadge.title = '';
+      }
+    }
+
+    if (nlmBtn && !nlmBtn.dataset.uploading) {
+      nlmBtn.classList.remove('nlm-in-nb', 'nlm-update');
+      if (st.status === 'current') {
+        nlmBtn.textContent = '✓ In Notebook';
+        nlmBtn.classList.add('nlm-in-nb');
+        nlmBtn.disabled = true;
+        nlmBtn.title = st.reason || `Already uploaded as "${st.matchedSourceTitle}"`;
+      } else if (st.status === 'stale') {
+        nlmBtn.textContent = '↻ Update in Notebook';
+        nlmBtn.classList.add('nlm-update');
+        nlmBtn.disabled = false;
+        nlmBtn.title = `${st.reason || 'Local copy modified'}. Uploads new version — remember to delete old "${st.matchedSourceTitle}" from Sources.`;
+      } else {
+        nlmBtn.textContent = defaultLabel;
+        nlmBtn.disabled = false;
+        nlmBtn.title = defaultTitle;
+      }
     }
   }
 
@@ -2836,16 +3323,28 @@
       content.appendChild(domEl('div', { className: 'ctx-degraded-notice' }, '⚡ Lexical-only mode (embedder warming up)'));
     }
     if (type === 'related') { relatedScoreByChatId.clear(); items.forEach(it => { const id = it.chat_id || it.id; if (id) relatedScoreByChatId.set(id, typeof it.score === 'number' ? it.score : 0.5); }); }
+    if (isNotebookLMHost()) {
+      const nbId = getCurrentNotebookId();
+      if (nbId && (_activeNbSources.nbId !== nbId || (Date.now() - _activeNbSources.lastFetched) > 30000)) {
+        refreshActiveNotebookSources(false);
+      }
+    }
     items.forEach((item, idx) => {
       const card = document.createElement('div');
       card.className = 'ctx-card';
+      card._ctxItem = item;
+      card._ctxType = type;
 
       const cid = item.chat_id || item.id;
       const title = decodeHtmlEntities(item.title || item.chat_title || 'Untitled');
       const score = (typeof item.score === 'number' && !Number.isNaN(item.score)) ? `${Math.min(100, Math.round(item.score * 100))}% match` : null;
+      const rawType = item.type ? String(item.type).toLowerCase() : '';
+      const isMdCanvas = type === 'canvases' && (!rawType || rawType === 'markdown' || rawType === 'md');
+      const showTitleMdSuffix = isMdCanvas && !/\.md$/i.test(title);
       const typeBadge = (() => {
         if (!item.type) return null;
         const t = String(item.type).toLowerCase();
+        if (t === 'markdown' || t === 'md') return '🎨 md';
         if (t === 'skill') return '🧩 skill';
         if (t === 'skill_ref') return '🧩 skill (closed)';
         if (t === 'document') return '📄 document';
@@ -2928,7 +3427,14 @@
                 refreshChatBulkBar(items, type);
               }
             }) : null,
-            domEl('div', { className: 'ctx-card-title' }, title)
+            showTitleMdSuffix
+              ? domEl('div', { className: 'ctx-card-title', title: `${title}.md` },
+                  domEl('span', { className: 'ctx-card-title-text' }, title),
+                  domEl('span', { className: 'ctx-card-title-ext' }, '.md')
+                )
+              : domEl('div', { className: 'ctx-card-title', title },
+                  domEl('span', { className: 'ctx-card-title-text' }, title)
+                )
           ),
           domEl('div', { style: 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-start;' },
             (item.has_summary || (item.summary && String(item.summary).trim()))
@@ -2942,12 +3448,11 @@
             cardFilesBadge,
             cardCanvasesBadge,
             topicBadge,
-            sizeBadge,
             chunksBadge,
             sourceBadge,
             dateBadge,
             score ? domEl('span', { className: 'ctx-card-badge ctx-badge-score' }, score) : null,
-            typeBadge ? domEl('span', { className: 'ctx-card-badge ctx-badge-canvas' }, typeBadge) : null
+            isNotebookLMHost() ? domEl('span', { className: 'ctx-card-badge ctx-nlm-status-badge', style: 'display:none;' }, '') : null
           )
         ),
         (type === 'canvases' && (item.chat_title || item.chat_id || item.chat_url)) ? domEl('div', { className: 'ctx-card-meta', style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
@@ -3000,10 +3505,22 @@
               ? 'Ask the AI to summarize, tag, and save this Canvas automatically via MCP'
               : 'Ask the AI to summarize, tag, and save this Chat automatically via MCP',
           }, (item.has_summary || item.summary) ? '↻ Re-summarize' : '✨ Summary') : null,
-          (window.location.hostname.includes('notebooklm.google.com') || window.location.hostname.includes('notebook.google.com')) ? domEl('button', { className: 'ctx-card-btn nlm-push', 'data-action': 'nlm-push', title: 'Upload as a named .md source file to this notebook' }, '📄 Upload .md') : null,
+          isNotebookLMHost()
+            ? domEl('button', {
+                className: 'ctx-card-btn nlm-push',
+                'data-action': 'nlm-push',
+                title: type === 'canvases'
+                  ? 'Upload as a named .md source file to this notebook'
+                  : 'Upload this chat transcript as a named .md source file to this notebook',
+              }, type === 'canvases' ? '📄 Upload .md' : '📄 Upload chat')
+            : null,
           domEl('button', { className: 'ctx-card-btn', 'data-action': 'copy' }, '📋 Copy'),
           domEl('button', { className: 'ctx-card-btn', 'data-action': 'view', title: type === 'canvases' ? 'Open full Canvas in sidebar' : 'Open original chat on AI web' }, type === 'canvases' ? '👁️ View' : '↗ View'),
-          (cid || item.chat_id) ? domEl('button', { className: 'ctx-card-btn', 'data-action': 'dashboard', title: 'Open this chat in Chat Context Dashboard' }, '🧭 Dashboard') : null
+          (cid || item.chat_id) ? domEl('button', { className: 'ctx-card-btn', 'data-action': 'dashboard', title: 'Open this chat in Chat Context Dashboard' }, '🧭 Dashboard') : null,
+          (typeBadge || sizeBadge) ? domEl('div', { className: 'ctx-card-footer-meta' },
+            typeBadge ? domEl('span', { className: 'ctx-card-badge ctx-badge-canvas' }, typeBadge) : null,
+            sizeBadge
+          ) : null
         )
       ].filter(Boolean);
       if ((type === 'related' || type === 'search' || type === 'chats') && cid && selectedChatItems.has(cid)) {
@@ -3018,9 +3535,12 @@
           e.stopPropagation();
           drawerSearchTopicId = topicEl.dataset.topicId ? parseInt(topicEl.dataset.topicId, 10) : null;
           drawerSearchTopicName = topicEl.dataset.topicName || '';
+          const liveQ = document.getElementById('ctx-search-input')?.value.trim() || '';
+          currentQuery = liveQ;
           if (currentTab !== 'search') switchTab('search', false);
           updateSearchControlUI();
-          if (currentQuery) executeSearch(currentQuery);
+          if (liveQ) executeSearch(liveQ);
+          else showEmptyState(`Filtered by topic "${drawerSearchTopicName}" — type a query to search`);
         };
       }
 
@@ -3036,47 +3556,139 @@
       // Action buttons
       const nlmBtn = card.querySelector('[data-action="nlm-push"]');
       if (nlmBtn) {
-        const formatUploadFeedback = (out, label) => {
-          if (!out || !out.ok) {
-            nlmBtn.textContent = '✕ Failed';
-            showDrawerToast(`Upload failed: ${out?.error || 'unknown error'}`, 'err');
-          } else if (out.method === 'download') {
-            nlmBtn.textContent = '⬇ Saved .md';
-            showDrawerToast(`Downloaded "${out.filename}" — drop it into the open Add Sources dialog.`, 'info');
-          } else {
-            nlmBtn.textContent = '✓ Uploaded .md!';
-            showDrawerToast(`Uploaded "${out.filename || label}" as a .md source.`, 'ok');
-          }
-          setTimeout(() => { nlmBtn.textContent = '📄 Upload .md'; }, 2600);
-        };
+        applyNlmCardState(card, item, type);
         nlmBtn.onclick = async (e) => {
           e.stopPropagation();
+          const currentState = getNotebookUploadState(item, type);
+          if (currentState.status === 'current') {
+            showDrawerToast(`Already in this notebook as "${currentState.matchedSourceTitle}".`, 'info');
+            return;
+          }
+          const nbId = getCurrentNotebookId();
+          const isCanvas = type === 'canvases';
+          const isUpdating = currentState.status === 'stale';
+          const prevSourceTitle = currentState.matchedSourceTitle || '';
+          const itemId = isCanvas ? String(item.id || '') : String(cid || item.chat_id || item.id || '');
+          const itemKey = `${isCanvas ? 'canvas' : 'chat'}:${itemId}`;
+
+          nlmBtn.dataset.uploading = '1';
           nlmBtn.disabled = true;
-          nlmBtn.textContent = '⏳ Uploading...';
-          showDrawerToast(`Uploading "${title}" as .md...`, 'info');
+          nlmBtn.textContent = isUpdating ? '⏳ Updating...' : '⏳ Uploading...';
+          showDrawerToast(isUpdating ? `Uploading updated "${title}"...` : `Uploading "${title}"...`, 'info');
+
           try {
-            if (type === 'canvases' && (item.content || snippet)) {
-              const out = await pushFileToNotebookLM(title, item.content || snippet);
-              formatUploadFeedback(out, title);
-              return;
+            let uploadTitle = title;
+            let uploadText = '';
+            const metaSnap = {
+              updated: String(item.updated || ''),
+              charLen: Number(item.char_len || 0),
+              nMsgs: Number(item.n_msgs || 0),
+            };
+            if (isCanvas) {
+              if (item.content && String(item.content).trim().length >= 40) {
+                uploadText = String(item.content);
+              } else if (item.id) {
+                const cvRes = await sendMsgAsync({ action: 'GET_CANVAS_FULL', canvas_id: item.id });
+                uploadText = cvRes?.canvas?.content || '';
+                if (!uploadText) {
+                  nlmBtn.textContent = '✕ Failed';
+                  showDrawerToast(`Could not load full canvas "${title}" (${cvRes?.error || 'empty content'}).`, 'err');
+                  setTimeout(() => {
+                    delete nlmBtn.dataset.uploading;
+                    applyNlmCardState(card, item, type);
+                  }, 2600);
+                  return;
+                }
+                metaSnap.charLen = uploadText.length;
+                if (cvRes?.canvas?.updated) metaSnap.updated = String(cvRes.canvas.updated);
+              } else {
+                uploadText = snippet || '';
+              }
+            } else {
+              const res = await sendMsgAsync({ action: 'GET_CHAT_DETAIL', chat_id: cid });
+              if (!res || !res.success || !res.data) {
+                nlmBtn.textContent = '✕ Failed';
+                showDrawerToast(`Could not load chat from server (${res?.error || 'server offline'}).`, 'err');
+                setTimeout(() => {
+                  delete nlmBtn.dataset.uploading;
+                  applyNlmCardState(card, item, type);
+                }, 2600);
+                return;
+              }
+              const msgsArr = res.data.messages || [];
+              uploadText = msgsArr.map((m) => `**${m.role}:** ${m.text}`).join('\n\n') || snippet || '';
+              uploadTitle = res.data.title || title || cid;
+              metaSnap.nMsgs = msgsArr.length;
+              metaSnap.charLen = uploadText.length;
+              if (res.data.updated) metaSnap.updated = String(res.data.updated);
             }
-            const res = await sendMsgAsync({ action: 'GET_CHAT_DETAIL', chat_id: cid });
-            if (!res || !res.success || !res.data) {
+
+            const out = await pushFileToNotebookLM(uploadTitle, uploadText);
+            if (!out || !out.ok) {
               nlmBtn.textContent = '✕ Failed';
-              showDrawerToast(`Could not load chat from server (${res?.error || 'server offline'}).`, 'err');
-              setTimeout(() => { nlmBtn.textContent = '📄 Upload .md'; }, 2600);
+              showDrawerToast(`Upload failed: ${out?.error || 'unknown error'}`, 'err');
+              setTimeout(() => {
+                delete nlmBtn.dataset.uploading;
+                applyNlmCardState(card, item, type);
+              }, 2600);
               return;
             }
-            const msgs = (res.data.messages || []).map((m) => `**${m.role}:** ${m.text}`).join('\n\n');
-            const docTitle = res.data.title || title || cid;
-            const out = await pushFileToNotebookLM(docTitle, msgs || snippet || '');
-            formatUploadFeedback(out, docTitle);
+            if (out.method === 'download') {
+              nlmBtn.textContent = '⬇ Saved .md';
+              const extra = isUpdating && prevSourceTitle ? ` Then delete old "${prevSourceTitle}" from Sources.` : '';
+              showDrawerToast(`Downloaded "${out.filename}" — drop it into the open Add Sources dialog.${extra}`, 'info');
+              setTimeout(() => {
+                delete nlmBtn.dataset.uploading;
+                applyNlmCardState(card, item, type);
+              }, 2600);
+              return;
+            }
+
+            const uploadedName = out.filename || uploadTitle;
+            if (nbId) {
+              saveNlmUploadRecord(nbId, itemKey, {
+                itemId,
+                itemType: isCanvas ? 'canvas' : 'chat',
+                title: uploadTitle,
+                sourceTitle: uploadedName,
+                sourceId: out.sourceId || '',
+                uploadedAt: new Date().toISOString(),
+                updated: metaSnap.updated,
+                charLen: metaSnap.charLen,
+                nMsgs: metaSnap.nMsgs,
+              });
+              _activeNbSources.nbId = nbId;
+              _activeNbSources.sources = mergeNotebookSourceLists(_activeNbSources.sources || [], [{
+                title: uploadedName,
+                source_id: out.sourceId || '',
+                matched_canvas_id: isCanvas ? itemId : '',
+                matched_chat_id: isCanvas ? String(item.chat_id || '') : itemId,
+                updated: new Date().toISOString(),
+                fromLiveUpload: true,
+              }]);
+              if (typeof _nlmRpcCache === 'object' && _nlmRpcCache) {
+                _nlmRpcCache = { nbId: '', ts: 0, data: null };
+              }
+            }
+
+            if (isUpdating) {
+              nlmBtn.textContent = '✓ Updated!';
+              showDrawerToast(`Uploaded updated "${uploadedName}". Delete old "${prevSourceTitle}" from Sources to avoid duplicates.`, 'warn');
+            } else {
+              nlmBtn.textContent = '✓ Uploaded!';
+              showDrawerToast(`Uploaded "${uploadedName}" to notebook.`, 'ok');
+            }
+            setTimeout(() => {
+              delete nlmBtn.dataset.uploading;
+              applyNlmCardState(card, item, type);
+            }, 1800);
           } catch (err) {
             nlmBtn.textContent = '✕ Failed';
             showDrawerToast(`Upload failed: ${err?.message || 'unknown error'}`, 'err');
-            setTimeout(() => { nlmBtn.textContent = '📄 Upload .md'; }, 2600);
-          } finally {
-            nlmBtn.disabled = false;
+            setTimeout(() => {
+              delete nlmBtn.dataset.uploading;
+              applyNlmCardState(card, item, type);
+            }, 2600);
           }
         };
       }
@@ -3092,8 +3704,8 @@
             const resp = await sendMsgAsync({ action: 'GET_CANVAS_FULL', canvas_id: item.id });
             const fullContent = resp?.canvas?.content || '';
             if (fullContent) {
-              const payload = `# Canvas: ${title}\n\n${fullContent}`;
-              const res = insertIntoGeminiPrompt(payload, title, { raw: true });
+              const payload = `# Canvas: ${title} [canvas_id: ${item.id}]\n\n${fullContent}`;
+              const res = insertIntoGeminiPrompt(payload, title, { raw: true, maxChars: 10000 });
               insertBtn.textContent = res === 'inserted' ? '✓ Inserted Full!' : '✓ Copied Full!';
             } else {
               insertBtn.textContent = '✕ Empty';
@@ -3111,7 +3723,13 @@
           insertBtn.disabled = true;
           insertBtn.textContent = '⏳ Loading...';
           try {
-            const res = await sendMsgAsync({ action: 'CONTINUE_CHAT', chat_id: cid });
+            const res = await sendMsgAsync({
+              action: 'CONTINUE_CHAT',
+              chat_id: cid,
+              token_budget: 1400,
+              include_related_sessions: false,
+              compact: true,
+            });
             if (!res || !res.success || !res.data) {
               insertBtn.textContent = '✕ Failed';
               showDrawerToast(`Could not load continuation brief (${res?.error || 'server offline'}).`, 'err');
@@ -3155,8 +3773,9 @@
         linkBtn.onclick = () => {
           if (!linkBtn.dataset.origLabel) linkBtn.dataset.origLabel = linkBtn.textContent;
           const orig = linkBtn.dataset.origLabel;
+          const cvChatUrl = item.chat_url || item.url || '';
           const linkText = type === 'canvases'
-            ? `[[CANVAS: ${title}]] (canvas_id: \`${item.id || ''}\`${item.url ? `, chat: ${item.url}` : ''})`
+            ? `[[CANVAS: ${title}]] (canvas_id: \`${item.id || ''}\`${cvChatUrl ? `, chat: ${cvChatUrl}` : ''})`
             : `${item.url ? `[${title}](${item.url})` : title} (chat_id: \`${cid || ''}\`)`;
           const res = insertIntoGeminiPrompt(linkText, title, { raw: true, insertedToast: 'Inserted link into prompt.' });
           linkBtn.textContent = res === 'inserted' ? '✓ Linked!' : '✓ Copied!';
@@ -3370,7 +3989,7 @@
     const payload = {
       query: packQuery,
       chat_ids: chatIds,
-      max_chars: Math.min(20000, Math.max(8000, chatIds.length * 2000))
+      max_chars: Math.min(10000, Math.max(4500, chatIds.length * 1800))
     };
 
     sendMsgAsync({ action: 'GET_PACK', payload }).then(async (response) => {
@@ -3396,6 +4015,19 @@
         } else {
           btnEl.textContent = '✓ Uploaded .md!';
           showDrawerToast(`Uploaded "${out.filename}" as a .md source.`, 'ok');
+          const nbId = getCurrentNotebookId();
+          if (nbId && out.filename) {
+            _activeNbSources.nbId = nbId;
+            _activeNbSources.sources = mergeNotebookSourceLists(_activeNbSources.sources || [], [{
+              title: out.filename,
+              source_id: out.sourceId || '',
+              updated: new Date().toISOString(),
+              fromLiveUpload: true,
+            }]);
+            if (typeof _nlmRpcCache === 'object' && _nlmRpcCache) {
+              _nlmRpcCache = { nbId: '', ts: 0, data: null };
+            }
+          }
         }
         setTimeout(restoreBtn, 2600);
       } else {
@@ -3505,7 +4137,7 @@
       let chat;
       try { chat = extractChat(); } catch (err) {}
       if (chat && chat.id) {
-        getActiveBaseUrl().then((u) => window.open(`${u}/api/export/chat/${chat.id}?format=markdown`, '_blank'));
+        getActiveBaseUrl().then((u) => window.open(`${u}/api/export/chat/${encodeURIComponent(chat.id)}?format=markdown`, '_blank'));
       } else {
         getActiveBaseUrl().then((u) => window.open(`${u}/api/export/all?format=zip`, '_blank'));
       }
@@ -5175,12 +5807,16 @@
             domEl('span', { style: 'max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, cv.title || 'Untitled')
           );
           cvPill.onclick = () => {
-            if (typeof switchTab === 'function') switchTab('canvases', true);
+            const fp = document.getElementById('ctx-files-popup');
+            if (fp) fp.style.display = 'none';
             const inp = document.getElementById('ctx-search-input');
+            const clr = document.getElementById('ctx-search-clear-btn');
             if (inp && cv.title) {
               inp.value = cv.title;
-              if (typeof loadCanvases === 'function') loadCanvases(cv.title);
+              if (clr) clr.style.display = 'block';
             }
+            if (typeof switchTab === 'function') switchTab('canvases', false);
+            if (typeof loadCanvases === 'function') loadCanvases(cv.title || '');
           };
           canvasesList.appendChild(cvPill);
         }
@@ -6642,7 +7278,8 @@
           if (chat && chat.messages && chat.messages.length > 0 && window.location.href.includes(it.convoId)) {
             const resp = await sendMsgAsync({ action: 'SYNC_CHAT', payload: { ...chat, is_manual: false } });
             if (resp && resp.success) {
-              const savedCid = resp.chat_id || chat.id;
+              syncedCount++;
+              const savedCid = resp.chat_id || resp.data?.chat_id || chat.id;
               if (savedCid) {
                 setStatus('syncing', 'Saving AI images...');
                 const hRes = await harvestVisibleChatImages(savedCid, { maxPerPass: 60 });
@@ -6650,7 +7287,6 @@
                   setStatus('synced', `Backfilled ${syncedCount} (+${hRes.saved} img)`);
                 }
               }
-              syncedCount++;
               recordedSet.add(it.chatId);
               lastDomFingerprint = getDomFingerprint();
             }
@@ -6826,7 +7462,7 @@
       requestGeminiMonacoAndReplay();
     }
     if (window.location.hostname.includes('claude.ai')) {
-      refreshArtifactFrames();
+      Promise.resolve(refreshArtifactFrames()).catch(() => {});
       if (_cachedArtifactFrames.length) {
         chat.canvases = chat.canvases || [];
         for (const fa of _cachedArtifactFrames) {
@@ -6890,7 +7526,7 @@
       } else {
         lastSentHash = currentHash;
         lastDomFingerprint = getDomFingerprint();
-        const savedChatId = response.chat_id || chat.id;
+        const savedChatId = response.chat_id || response.data?.chat_id || chat.id;
         const baseMsg = chat.source === 'notebooklm'
           ? `Synced (${(chat.notebook_sources || []).length} src, ${(chat.notebook_studio || []).length} studio)`
           : `Synced (${chat.messages.length}${chat.canvases && chat.canvases.length ? `, ${chat.canvases.length} 🎨` : ''})`;
@@ -6926,10 +7562,137 @@
     });
   }
 
+  // Gemini @-mentions broken custom-MCP icon fix:
+  // Gemini renders <img class="at-mentions-v2-item-icon" src=""> for custom MCP connectors.
+  // Replace that empty-src broken icon for Chat Context with the inline SVG from ui/icon.svg
+  // using DOM SVG APIs (no innerHTML / Trusted Types safe) while keeping Angular's <img> intact.
+  let _ccGeminiMentionIconSeq = 0;
+  function createChatContextInlineSvg(refImg) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const gradId = `cc_gemini_icon_bg_${++_ccGeminiMentionIconSeq}`;
+    const mk = (tag, attrs) => {
+      const node = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      return node;
+    };
+    const svg = mk('svg', {
+      xmlns: NS,
+      viewBox: '0 0 128 128',
+      width: '20',
+      height: '20',
+      fill: 'none',
+      'aria-hidden': 'true',
+      focusable: 'false',
+      'data-cc-gemini-mention-icon': '1',
+      class: 'at-mentions-v2-item-icon',
+    });
+    if (refImg && refImg.attributes) {
+      for (let i = 0; i < refImg.attributes.length; i++) {
+        const attrName = refImg.attributes[i].name;
+        if (attrName.startsWith('_ngcontent-')) {
+          svg.setAttribute(attrName, '');
+        }
+      }
+    }
+    const cs = refImg && window.getComputedStyle ? window.getComputedStyle(refImg) : null;
+    const cw = cs ? parseFloat(cs.width) : 0;
+    const ch = cs ? parseFloat(cs.height) : 0;
+    const sizePx = (cw >= 14 && cw <= 36 && Math.abs(cw - ch) <= 2) ? `${Math.round(cw)}px` : '20px';
+    svg.style.width = sizePx;
+    svg.style.height = sizePx;
+    svg.style.minWidth = sizePx;
+    svg.style.flexShrink = '0';
+    svg.style.display = 'inline-block';
+    svg.style.verticalAlign = 'middle';
+    if (cs && cs.marginRight && parseFloat(cs.marginRight) > 0) {
+      svg.style.marginRight = cs.marginRight;
+    }
+
+    const defs = mk('defs', {});
+    const lg = mk('linearGradient', {
+      id: gradId,
+      x1: '12',
+      y1: '8',
+      x2: '116',
+      y2: '122',
+      gradientUnits: 'userSpaceOnUse',
+    });
+    lg.appendChild(mk('stop', { offset: '0%', 'stop-color': '#132038' }));
+    lg.appendChild(mk('stop', { offset: '100%', 'stop-color': '#0b1220' }));
+    defs.appendChild(lg);
+    svg.appendChild(defs);
+
+    svg.appendChild(mk('rect', { x: '4', y: '4', width: '120', height: '120', rx: '28', fill: `url(#${gradId})`, stroke: '#243552', 'stroke-width': '3' }));
+    svg.appendChild(mk('path', { d: 'M61 20 C42 20 29 31 28 47 C19 52 17 66 24 77 C21 89 31 101 46 102 C52 107 58 108 61 105 Z', fill: '#0ea5e9' }));
+    svg.appendChild(mk('rect', { x: '35', y: '45', width: '18', height: '8.5', rx: '4.25', fill: '#e0f2fe' }));
+    svg.appendChild(mk('rect', { x: '30', y: '65', width: '23', height: '8.5', rx: '4.25', fill: '#e0f2fe' }));
+    svg.appendChild(mk('path', { d: 'M67 20 L94 20 C106 20 114 28 114 40 L114 82 C114 89 110 95 104 99 L110 114 L89 102 L67 102 Z', fill: '#e0f2fe' }));
+    svg.appendChild(mk('circle', { cx: '81', cy: '49', r: '5.5', fill: '#0b1220' }));
+    svg.appendChild(mk('circle', { cx: '100', cy: '49', r: '5.5', fill: '#0b1220' }));
+    svg.appendChild(mk('path', { d: 'M78 70 C88 73 97 71 103 64', stroke: '#0b1220', 'stroke-width': '7', 'stroke-linecap': 'round' }));
+    return svg;
+  }
+
+  function isChatContextMentionButton(btn) {
+    if (!btn) return false;
+    const label = String(
+      btn.getAttribute('aria-label') ||
+      btn.querySelector('.at-mentions-v2-item-title')?.textContent ||
+      ''
+    ).trim().toLowerCase();
+    const itemKey = String(btn.getAttribute('data-item-key') || '').toLowerCase();
+    return label === 'chat context' || /^chat context\b/.test(label) || itemKey.includes('::chat context');
+  }
+
+  function patchGeminiChatContextMentionIcons() {
+    if (!window.location.hostname.includes('gemini.google.com')) return;
+    const buttons = document.querySelectorAll('button.at-mentions-v2-item');
+    if (!buttons.length) return;
+    for (let i = 0; i < buttons.length; i++) {
+      const btn = buttons[i];
+      const img = btn.querySelector('img.at-mentions-v2-item-icon');
+      const existingSvg = btn.querySelector('svg[data-cc-gemini-mention-icon="1"]');
+      const rawSrc = img ? String(img.getAttribute('src') || '').trim() : '';
+      const shouldReplace = Boolean(img && !rawSrc && isChatContextMentionButton(btn));
+
+      if (shouldReplace) {
+        if (!existingSvg) {
+          const svg = createChatContextInlineSvg(img);
+          if (img.parentNode) img.parentNode.insertBefore(svg, img);
+        }
+        if (img.dataset.ccReplacedBrokenIcon !== '1') {
+          img.style.setProperty('display', 'none', 'important');
+          img.dataset.ccReplacedBrokenIcon = '1';
+        }
+      } else {
+        if (existingSvg) existingSvg.remove();
+        if (img && img.dataset.ccReplacedBrokenIcon === '1') {
+          img.style.removeProperty('display');
+          delete img.dataset.ccReplacedBrokenIcon;
+        }
+      }
+    }
+  }
+
+  function isSelfMentionIconMutation(m) {
+    if (!m || m.type !== 'childList') return false;
+    const added = m.addedNodes || [];
+    const removed = m.removedNodes || [];
+    if (added.length === 0 && removed.length === 0) return false;
+    for (let j = 0; j < added.length; j++) {
+      if (added[j].nodeType !== 1 || !added[j].hasAttribute?.('data-cc-gemini-mention-icon')) return false;
+    }
+    for (let j = 0; j < removed.length; j++) {
+      if (removed[j].nodeType !== 1 || !removed[j].hasAttribute?.('data-cc-gemini-mention-icon')) return false;
+    }
+    return true;
+  }
+
   // 1. Observe chat DOM updates (children and character text changes)
   const observer = new MutationObserver((mutations) => {
     let hasExternalMutation = false;
     for (let i = 0; i < mutations.length; i++) {
+      if (isSelfMentionIconMutation(mutations[i])) continue;
       const target = mutations[i].target;
       if (!target) continue;
       const el = target.nodeType === 1 ? target : target.parentElement;
@@ -6940,6 +7703,7 @@
     }
     if (!hasExternalMutation) return;
 
+    patchGeminiChatContextMentionIcons();
     if (!document.getElementById('chat-context-widget')) createUI();
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
@@ -7094,7 +7858,7 @@
   window.addEventListener('popstate', onNavEvent);
   const onRuntimeMessage = (msg, _sender, sendResponse) => {
     if (msg && msg.action === 'ROUTE_CHANGED') scheduleTransientTimer(handleRouteChange, 50);
-    if (msg && msg.action === 'TOGGLE_DRAWER') toggleDrawer();
+    if (msg && msg.action === 'TOGGLE_DRAWER') { toggleDrawer(); sendResponse({ ok: true }); return false; }
     if (msg && msg.action === 'CAPTURE_DOM_SNAPSHOT') {
       try {
         const sel = String(msg.selector || '').trim();
@@ -7220,6 +7984,7 @@
   // 4. Lifecycle initialization
   function init() {
     createUI();
+    patchGeminiChatContextMentionIcons();
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
       applyCensorCheck(getNormalizedCurrentUrl(), () => {
@@ -7249,6 +8014,7 @@
           _ctxLastOrganizeStamp = latest;
           cachedCanvases = null;
           cachedRelated = null;
+          searchResultCache.clear();
           const q = document.getElementById('ctx-search-input')?.value.trim() || '';
           if (currentTab === 'canvases') loadCanvases(q);
           else if (currentTab === 'related') loadRelatedChats(true);

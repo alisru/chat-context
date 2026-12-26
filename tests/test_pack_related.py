@@ -14,6 +14,8 @@ class TestRelatedContextPack(unittest.TestCase):
         os.environ["CHAT_CONTEXT_DB"] = str(self.db_path)
 
         from ctx import db as db_mod
+        self._db_mod = db_mod
+        self._orig_db_path = db_mod.DB_PATH
         db_mod.DB_PATH = self.db_path
         db_mod.init_db(self.db_path)
 
@@ -80,6 +82,7 @@ class TestRelatedContextPack(unittest.TestCase):
         self.client = TestClient(srv_mod.app)
 
     def tearDown(self):
+        self._db_mod.DB_PATH = self._orig_db_path
         if self._orig_db is None:
             os.environ.pop("CHAT_CONTEXT_DB", None)
         else:
@@ -101,9 +104,10 @@ class TestRelatedContextPack(unittest.TestCase):
         self.assertIn("Saved summary: maps functional atheism and hypocrisy across traditions.", txt)
         self.assertIn("CRITICAL_MIDDLE_SIGNAL", txt)
         self.assertIn("[chat_id: chat-mid-1]", txt)
-        # Explicitly selected chat 2 still appears with its saved summary + fallback message
+        # Explicitly selected chat 2 still appears with its saved summary + no-match notice
         self.assertIn("Saved summary: Thai chili and bok choy container potting notes.", txt)
-        self.assertIn("Remember to water the Thai chilies with Seasol.", txt)
+        self.assertIn("[no excerpts matched query", txt)
+        self.assertNotIn("Remember to water the Thai chilies with Seasol.", txt)
 
     def test_chat_ids_only_pack_prepends_saved_summary(self):
         resp = self.client.post(

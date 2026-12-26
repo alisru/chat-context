@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .db import DB_PATH
+from .db import CHATS_WRITE_LOCK, DB_PATH
 from .embed import chunk_messages_with_spans
 from .storage_codec import (
     EMB_BYTES_F32,
@@ -653,45 +653,51 @@ def optimize_database(
             orig_jm = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             current_ps = int(con.execute("PRAGMA page_size").fetchone()[0])
             did_change_ps = False
-            if page_size_16k and current_ps != 16384:
+            if not CHATS_WRITE_LOCK.acquire(blocking=False):
+                print("[storage_migrate] Warning: CHATS_WRITE_LOCK busy; skipping journal_mode/VACUUM.", file=sys.stderr, flush=True)
+            else:
                 try:
-                    if orig_jm == "wal":
-                        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    jm_row = con.execute("PRAGMA journal_mode=DELETE").fetchone()
-                    if jm_row and str(jm_row[0]).lower() == "delete":
-                        con.execute("PRAGMA page_size=16384")
-                        con.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                        con.execute("VACUUM")
-                        did_change_ps = True
-                except sqlite3.OperationalError:
-                    pass
-                finally:
-                    if orig_jm == "wal":
+                    if page_size_16k and current_ps != 16384:
                         try:
-                            con.execute("PRAGMA journal_mode=WAL")
-                        except Exception as jm_err:
-                            print(f"[storage_migrate] Warning: failed to restore journal_mode=WAL: {jm_err}", file=sys.stderr, flush=True)
-            if not did_change_ps and (
-                embeddings_migrated > 0
-                or embeddings_split > 0
-                or messages_compressed > 0
-                or chunks_deduped > 0
-                or chunks_compressed > 0
-                or kg_pruned > 0
-            ):
-                try:
-                    free_bytes = shutil.disk_usage(target.parent).free
-                except OSError:
-                    free_bytes = -1
-                if free_bytes >= 0 and free_bytes < int(before_bytes * 2.1):
-                    print(f"[storage_migrate] Warning: skipping VACUUM due to low free disk space ({free_bytes} < {int(before_bytes * 2.1)} bytes).", file=sys.stderr, flush=True)
-                else:
-                    try:
-                        con.execute("VACUUM")
-                        if orig_jm == "wal":
-                            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except sqlite3.OperationalError as vac_err:
-                        print(f"[storage_migrate] Warning: VACUUM deferred ({vac_err}).", file=sys.stderr, flush=True)
+                            if orig_jm == "wal":
+                                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            jm_row = con.execute("PRAGMA journal_mode=DELETE").fetchone()
+                            if jm_row and str(jm_row[0]).lower() == "delete":
+                                con.execute("PRAGMA page_size=16384")
+                                con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                                con.execute("VACUUM")
+                                did_change_ps = True
+                        except sqlite3.OperationalError:
+                            pass
+                        finally:
+                            if orig_jm == "wal":
+                                try:
+                                    con.execute("PRAGMA journal_mode=WAL")
+                                except Exception as jm_err:
+                                    print(f"[storage_migrate] Warning: failed to restore journal_mode=WAL: {jm_err}", file=sys.stderr, flush=True)
+                    if not did_change_ps and (
+                        embeddings_migrated > 0
+                        or embeddings_split > 0
+                        or messages_compressed > 0
+                        or chunks_deduped > 0
+                        or chunks_compressed > 0
+                        or kg_pruned > 0
+                    ):
+                        try:
+                            free_bytes = shutil.disk_usage(target.parent).free
+                        except OSError:
+                            free_bytes = -1
+                        if free_bytes >= 0 and free_bytes < int(before_bytes * 2.1):
+                            print(f"[storage_migrate] Warning: skipping VACUUM due to low free disk space ({free_bytes} < {int(before_bytes * 2.1)} bytes).", file=sys.stderr, flush=True)
+                        else:
+                            try:
+                                con.execute("VACUUM")
+                                if orig_jm == "wal":
+                                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            except sqlite3.OperationalError as vac_err:
+                                print(f"[storage_migrate] Warning: VACUUM deferred ({vac_err}).", file=sys.stderr, flush=True)
+                finally:
+                    CHATS_WRITE_LOCK.release()
 
         page_size_after = int(con.execute("PRAGMA page_size").fetchone()[0])
     except Exception:

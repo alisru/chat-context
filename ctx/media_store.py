@@ -20,6 +20,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 
 
@@ -599,8 +600,17 @@ def _dir_size(path: Path) -> tuple[int, int]:
     return total, count
 
 
-def compute_storage_stats(con=None, root_dir: Path | None = None) -> dict[str, Any]:
+_STORAGE_STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def compute_storage_stats(con=None, root_dir: Path | None = None, *, max_age_s: float = 0.0) -> dict[str, Any]:
     data_root = _data_dir(root_dir)
+    cache_key = str(data_root)
+    now_mono = time.monotonic()
+    if max_age_s > 0:
+        cached = _STORAGE_STATS_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < max_age_s:
+            return dict(cached[1])
     buckets: dict[str, dict[str, Any]] = {}
 
     # 1. Main chats.sqlite (+ WAL/SHM)
@@ -669,7 +679,7 @@ def compute_storage_stats(con=None, root_dir: Path | None = None) -> dict[str, A
 
     total_bytes = sum(b["bytes"] for b in buckets.values())
     total_files = sum(b["files"] for b in buckets.values())
-    return {
+    res_stats = {
         "ok": True,
         "data_dir": str(data_root),
         "total_bytes": total_bytes,
@@ -678,6 +688,8 @@ def compute_storage_stats(con=None, root_dir: Path | None = None) -> dict[str, A
         "buckets": buckets,
         "settings": load_storage_settings(root_dir),
     }
+    _STORAGE_STATS_CACHE[cache_key] = (now_mono, res_stats)
+    return dict(res_stats)
 
 
 def render_media_manager_html() -> str:

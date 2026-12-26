@@ -2309,7 +2309,7 @@ def build_bm25f_corpus_index(con: sqlite3.Connection) -> dict[str, Any]:
 
 
 _BM25F_CACHE_LOCK = threading.Lock()
-_BM25F_INDEX_CACHE: OrderedDict[str, tuple[tuple[int, int, str, int], dict[str, Any]]] = OrderedDict()
+_BM25F_INDEX_CACHE: OrderedDict[str, tuple[tuple[int, str, int], dict[str, Any]]] = OrderedDict()
 _BM25F_CACHE_MAX = 2
 
 
@@ -2319,16 +2319,35 @@ def invalidate_bm25f_cache() -> None:
         _BM25F_INDEX_CACHE.clear()
 
 
+def _get_fast_local_idf_or_cached(
+    con: sqlite3.Connection,
+    cid: str,
+    chat_title: str,
+    clean_turns: list[dict[str, Any]],
+) -> dict[str, Any]:
+    db_file = _get_db_file(con)
+    if db_file:
+        with _BM25F_CACHE_LOCK:
+            entry = _BM25F_INDEX_CACHE.get(db_file)
+            if entry is not None:
+                _BM25F_INDEX_CACHE.move_to_end(db_file)
+                return entry[1]
+    n_docs = max(1, len(clean_turns))
+    df: Counter[str] = Counter()
+    for t in clean_turns:
+        txt = t.get("text", "") if isinstance(t, dict) else ""
+        for tok in set(_tokenize_field(txt)):
+            df[tok] += 1
+    idf_uni = {tok: math.log((n_docs - c + 0.5) / (c + 0.5) + 1.0) + 1.0 for tok, c in df.items()}
+    default_idf = math.log(n_docs + 1.5) + 1.0
+    topic_tags = [t for t in _tokenize_field(chat_title) if t not in ALL_STOPS][:4] or ["general-topic"]
+    return {"idf_uni": idf_uni, "default_idf": default_idf, "topic_tags": {cid: topic_tags}}
+
+
 def _get_or_build_bm25f_index(con: sqlite3.Connection) -> dict[str, Any]:
     db_file = _get_db_file(con)
     if not db_file or not _table_exists(con, "chats"):
         return build_bm25f_corpus_index(con)
-    # CNC-14: PRAGMA data_version detects external WAL writes in <0.02 ms
-    try:
-        dv_row = con.execute("PRAGMA data_version;").fetchone()
-        data_ver = int(dv_row[0]) if dv_row else 0
-    except Exception:
-        data_ver = 0
     chat_cols = _table_columns(con, "chats")
     upd_expr = "COALESCE(MAX(updated), '')" if "updated" in chat_cols else "''"
     row = con.execute(f"SELECT COUNT(*), {upd_expr} FROM chats").fetchone()
@@ -2336,20 +2355,18 @@ def _get_or_build_bm25f_index(con: sqlite3.Connection) -> dict[str, Any]:
     if _table_exists(con, "messages"):
         mr = con.execute("SELECT COUNT(*) FROM messages").fetchone()
         msg_cnt = int(mr[0] or 0) if mr else 0
-    total_changes = int(getattr(con, "total_changes", 0))
-    ver_key = (data_ver, total_changes, int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
+    ver_key = (int(row[0] or 0) if row else 0, str(row[1] or "") if row else "", msg_cnt)
     with _BM25F_CACHE_LOCK:
         entry = _BM25F_INDEX_CACHE.get(db_file)
         if entry is not None and entry[0] == ver_key:
             _BM25F_INDEX_CACHE.move_to_end(db_file)
             return entry[1]
-    idx = build_bm25f_corpus_index(con)
-    with _BM25F_CACHE_LOCK:
+        idx = build_bm25f_corpus_index(con)
         _BM25F_INDEX_CACHE[db_file] = (ver_key, idx)
         _BM25F_INDEX_CACHE.move_to_end(db_file)
         while len(_BM25F_INDEX_CACHE) > _BM25F_CACHE_MAX:
             _BM25F_INDEX_CACHE.popitem(last=False)
-    return idx
+        return idx
 
 
 def _score_bm25f_pair(
@@ -3517,6 +3534,7 @@ def continue_chat(
     token_budget: int = 3500,
     workspace: str | None = None,
     engine: str = "paragon",
+    debug: bool = False,
 ) -> dict[str, Any]:
     """Attempt 10 — Unified Harvest Paragon continuation engine."""
     t0 = time.perf_counter()
@@ -3576,7 +3594,10 @@ def continue_chat(
     fsm = DialogueActStateMachine(clean_turns, profile=profile).run()
 
     # Mechanism 5: 3-Field BM25F + Guard-Band OS-CFAR Cross-Session Linker
-    corpus_idx = _get_or_build_bm25f_index(con)
+    if include_related_sessions and related_limit > 0:
+        corpus_idx = _get_or_build_bm25f_index(con)
+    else:
+        corpus_idx = _get_fast_local_idf_or_cached(con, cid, chat_meta["title"], clean_turns)
     topic_tags = list(corpus_idx["topic_tags"].get(cid, []))
     if not topic_tags:
         topic_tags = [t for t in _tokenize_field(chat_meta["title"]) if t not in ALL_STOPS][:4] or ["general-topic"]
@@ -3648,8 +3669,14 @@ def continue_chat(
         v57_packet, v57_mode, v57_stats = build_v57_packet(
             str(chat_meta.get("title") or cid),
             v57_turns,
+            token_budget=token_budget,
         )
-        semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2) if v57_packet else ""
+        if "semantic_state" in v57_stats:
+            semantic_state = str(v57_stats.pop("semantic_state") or "")
+        elif v57_packet:
+            semantic_state = extract_semantic_state(v57_packet, max_per_bucket=2)
+        else:
+            semantic_state = ""
     except Exception:
         pass
 
@@ -3657,7 +3684,7 @@ def continue_chat(
     out_est_tokens = int(v57_stats.get("v57_tok", est_tokens)) if (engine_norm == "v57" and v57_packet) else est_tokens
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return {
+    res_cc: dict[str, Any] = {
         "found": True,
         "engine": engine_norm,
         "chat": chat_meta,
@@ -3670,34 +3697,36 @@ def continue_chat(
         "anti_goals": fsm.anti_goals,
         "locked_decisions": fsm.locked_decisions,
         "open_loops": fsm.open_loops,
-        "friction_spikes": psochic_radar["friction_spikes"],
         "psochic_radar": psochic_radar,
         "dialogue_fsm": {
             "act_counts": fsm.act_counts,
             "state_transitions": fsm.state_transitions,
         },
         "dedup_stats": dedup.stats,
-        "linked_canvases": linked_canvases,
+        "linked_canvases": linked_canvases[:10],
         "sampling": {
             "total_turns": len(clean_turns),
             "raw_turns": stored_msgs,
-            "turns": sampled_turns,
             "middle_arc_summary": middle_keyframes,
         },
         "cross_session_reflection": {
             "related_sessions": related_sessions,
-            "related_memories": related_memories,
             "memory_notes": related_memories,
         },
         "continuation_brief": out_brief,
         "estimated_tokens": out_est_tokens,
-        "v57_packet": v57_packet,
         "v57_mode": v57_mode,
         "v57_stats": v57_stats,
         "semantic_state": semantic_state,
         "token_budget": token_budget,
         "latency_ms": elapsed_ms,
     }
+    if engine_norm == "v57" or debug:
+        res_cc["v57_packet"] = v57_packet
+    if debug:
+        res_cc["friction_spikes"] = psochic_radar["friction_spikes"]
+        res_cc["sampling"]["turns"] = sampled_turns
+    return res_cc
 
 
 class ChatContinuationEngine:
@@ -3714,6 +3743,7 @@ class ChatContinuationEngine:
         token_budget: int = 3500,
         workspace: str | None = None,
         engine: str = "paragon",
+        debug: bool = False,
     ) -> dict[str, Any]:
         return continue_chat(
             self.con,
@@ -3723,6 +3753,7 @@ class ChatContinuationEngine:
             token_budget=token_budget,
             workspace=workspace,
             engine=engine,
+            debug=debug,
         )
 
 

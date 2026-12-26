@@ -18,7 +18,17 @@ def _norm_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip().lower())
 
 
+_SYNC_COLS_READY: set[str] = set()
+
+
 def ensure_sync_columns(con: sqlite3.Connection) -> None:
+    try:
+        db_row = con.execute("PRAGMA database_list").fetchone()
+        db_key = str(db_row[2] or "") if db_row and len(db_row) >= 3 else ""
+    except sqlite3.Error:
+        db_key = ""
+    if db_key and db_key in _SYNC_COLS_READY:
+        return
     cols = {r[1] for r in con.execute("PRAGMA table_info(chats)").fetchall()}
     changed = False
     if "sync_status" not in cols:
@@ -32,6 +42,8 @@ def ensure_sync_columns(con: sqlite3.Connection) -> None:
         changed = True
     if changed:
         con.commit()
+    if db_key:
+        _SYNC_COLS_READY.add(db_key)
 
 
 def _resolve_chat_row(

@@ -32,7 +32,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .db import CANVASES_DIR, DB_PATH, DRAFTS_DIR, ROOT, connect, connect_scribe, get_scribe_db_path, init_db
+from .db import (
+    CANVASES_DIR,
+    DB_PATH,
+    DRAFTS_DIR,
+    ROOT,
+    SCRIBE_WRITE_LOCK,
+    connect,
+    connect_scribe,
+    get_scribe_db_path,
+    init_db,
+    run_with_sqlite_retry,
+)
 
 logger = logging.getLogger("ctx.server")
 from .embed import (
@@ -262,28 +273,70 @@ def _is_allowed_local_host(host_hdr: str, client_host: str = "") -> bool:
     return hostname in _LOCAL_HOSTNAMES
 
 
-_ALLOWED_EXT_IDS_CACHE: tuple[float, float, list[str]] = (0.0, 0.0, [])
+_ALLOWED_EXT_IDS_CACHE: tuple[float, int, list[str]] = (0.0, 0, [])
 _ALLOWED_EXT_IDS_LOCK = threading.Lock()
+_EXT_ID_RE = re.compile(r"^[a-p]{32}$")
+_UNPINNED_EXT_IDS: OrderedDict[str, float] = OrderedDict()
+_UNPINNED_EXT_IDS_LOCK = threading.Lock()
+_UNPINNED_EXT_IDS_MAX = 32
+
+
+def _is_valid_extension_id(ext_id: str) -> bool:
+    return bool(_EXT_ID_RE.fullmatch(str(ext_id or "").strip().lower()))
+
+
+def _record_unpinned_extension_id(ext_id: str) -> bool:
+    """Track recently seen valid unpinned Chrome extension IDs (returns True if newly added)."""
+    clean = str(ext_id or "").strip().lower()
+    if not _is_valid_extension_id(clean):
+        return False
+    now = time.time()
+    with _UNPINNED_EXT_IDS_LOCK:
+        is_new = clean not in _UNPINNED_EXT_IDS
+        _UNPINNED_EXT_IDS[clean] = now
+        _UNPINNED_EXT_IDS.move_to_end(clean)
+        while len(_UNPINNED_EXT_IDS) > _UNPINNED_EXT_IDS_MAX:
+            _UNPINNED_EXT_IDS.popitem(last=False)
+    return is_new
+
+
+def _get_unpinned_extension_ids() -> list[str]:
+    with _UNPINNED_EXT_IDS_LOCK:
+        return list(reversed(_UNPINNED_EXT_IDS.keys()))
+
+
+def _clear_unpinned_extension_id(ext_id: str | None = None) -> None:
+    with _UNPINNED_EXT_IDS_LOCK:
+        if ext_id is None:
+            _UNPINNED_EXT_IDS.clear()
+        else:
+            _UNPINNED_EXT_IDS.pop(str(ext_id).strip().lower(), None)
+
+
+def _reset_allowed_extension_ids_cache() -> None:
+    global _ALLOWED_EXT_IDS_CACHE
+    with _ALLOWED_EXT_IDS_LOCK:
+        _ALLOWED_EXT_IDS_CACHE = (0.0, 0, [])
 
 
 def _get_allowed_extension_ids() -> list[str]:
     global _ALLOWED_EXT_IDS_CACHE
     now = time.monotonic()
-    cfg_mtime = 0.0
+    cfg_mtime_ns = 0
     try:
         from .config import CONFIG_PATH, load_config
         try:
-            cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else 0.0
+            cfg_mtime_ns = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.exists() else 0
         except OSError:
-            cfg_mtime = 0.0
+            cfg_mtime_ns = 0
         with _ALLOWED_EXT_IDS_LOCK:
-            cached_ts, cached_mtime, cached_ids = _ALLOWED_EXT_IDS_CACHE
-            if cached_mtime == cfg_mtime and (now - cached_ts) < 5.0:
+            cached_ts, cached_mtime_ns, cached_ids = _ALLOWED_EXT_IDS_CACHE
+            if cached_mtime_ns == cfg_mtime_ns and (now - cached_ts) < 5.0:
                 return list(cached_ids)
         raw = load_config().get("allowed_extension_ids")
         ids = [str(x).strip().lower() for x in raw if str(x).strip()] if isinstance(raw, list) else []
         with _ALLOWED_EXT_IDS_LOCK:
-            _ALLOWED_EXT_IDS_CACHE = (now, cfg_mtime, ids)
+            _ALLOWED_EXT_IDS_CACHE = (now, cfg_mtime_ns, ids)
         return list(ids)
     except Exception:
         return []
@@ -329,8 +382,15 @@ async def _remote_auth_guard(request, call_next):
         return Response(status_code=403, content="Forbidden: invalid Host header for local request")
     path = request.url.path
     is_unlock_post = request.method == "POST" and path == "/api/auth/unlock"
+    is_public_icon = request.method in ("GET", "HEAD") and path in ("/favicon.ico", "/icon.png", "/icon.svg")
+    is_well_known_mcp = request.method in ("GET", "HEAD") and path in (
+        "/.well-known/mcp.json",
+        "/.well-known/mcp/server-card.json",
+        "/.well-known/mcp/server-cards.json",
+    )
     is_public_viewer = request.method == "GET" and path == "/public"
     is_public_api = path.startswith("/api/public/") or path == "/api/public"
+    is_public_comments_post = request.method == "POST" and path == "/api/public/comments"
     is_app_harness_read = request.method == "GET" and (path.startswith("/app/") or path.startswith("/api/app/"))
     is_mcp_readonly_path = path in ("/mcp", "/mcp/readonly")
     is_mcp_scoped_path = path in ("/mcp/chats", "/mcp/canvases", "/mcp/files", "/mcp/git", "/mcp/dev")
@@ -373,11 +433,16 @@ async def _remote_auth_guard(request, call_next):
         is_ext_origin = origin_low.startswith("chrome-extension://")
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if is_ext_origin and not allowed_ext_ids:
-            if not getattr(app.state, "_warned_unpinned_ext_origin", False):
+            ext_id = urllib.parse.urlparse(origin_low).netloc
+            is_new_id = _record_unpinned_extension_id(ext_id)
+            if is_new_id or not getattr(app.state, "_warned_unpinned_ext_origin", False):
                 app.state._warned_unpinned_ext_origin = True
+                shown_id = ext_id if _is_valid_extension_id(ext_id) else "invalid-id"
                 logger.warning(
-                    "Unpinned chrome-extension:// origin allowed on state-changing request; "
-                    "configure allowed_extension_ids in config.json to restrict extension access."
+                    "Unpinned chrome-extension:// origin (%s) allowed on state-changing request; "
+                    "configure allowed_extension_ids in data/config.json (or click Pin Ext in Console) "
+                    "to restrict extension access.",
+                    shown_id,
                 )
             if sec_fetch == "cross-site":
                 return Response(status_code=403, content="Forbidden: cross-site request blocked for unpinned extension origin")
@@ -400,10 +465,12 @@ async def _remote_auth_guard(request, call_next):
             return Response(status_code=401, content="Unauthorized: invalid, revoked, or expired read-only share key")
         request.state.auth_role = "readonly"
         request.state.share_key = key_rec
-        # Strict allowlist: read-only keys can ONLY access /mcp, /mcp/readonly, GET /api/public/*, and GET /public
+        # Strict allowlist: read-only keys can ONLY access /mcp, /mcp/readonly, GET /api/public/*,
+        # POST /api/public/comments (only when student_mode is enabled), and GET /public
         allowed_ro = (
             (is_mcp_readonly_path and request.method in ("HEAD", "GET", "POST"))
             or (is_public_api and request.method == "GET")
+            or (is_public_comments_post and bool(key_rec.get("student_mode")))
             or is_public_viewer
             or is_app_harness_read
         )
@@ -418,7 +485,7 @@ async def _remote_auth_guard(request, call_next):
     if (path == "/mcp/readonly" or is_public_api) and request.method != "OPTIONS":
         return Response(status_code=401, content="Unauthorized: valid read-only share key (ctx_ro_...) required")
 
-    if not is_local and request.method != "OPTIONS" and not is_unlock_post and not is_public_viewer:
+    if not is_local and request.method != "OPTIONS" and not is_unlock_post and not is_public_viewer and not is_public_icon and not is_well_known_mcp:
         if not (bearer_admin_ok or q_admin_ok or c_ok):
             accept = (request.headers.get("accept") or "").lower()
             if request.method == "GET" and "text/html" in accept:
@@ -442,7 +509,11 @@ async def _remote_auth_guard(request, call_next):
                 )
                 return Response(status_code=401, content=unlock_html, media_type="text/html")
             return Response(status_code=401, content="Unauthorized: valid Bearer token required")
-    return await call_next(request)
+    try:
+        return await call_next(request)
+    except Exception as _exc:
+        logger.error("Unhandled route exception %s %s: %s", request.method, request.url.path, _exc)
+        raise
 
 
 @app.post("/api/auth/unlock")
@@ -518,7 +589,7 @@ app.add_middleware(
         "https://notebooklm.google.com",
         "https://notebook.google.com",
     ],
-    allow_origin_regex=r"^(chrome-extension://[a-z0-9]+|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com))$",
+    allow_origin_regex=r"^(chrome-extension://[a-p]{32}|https://(gemini\.google\.com|claude\.ai|chatgpt\.com|chat\.openai\.com|notebooklm\.google\.com|notebook\.google\.com))$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "Mcp-Session-Id", "Last-Event-Id"],
@@ -548,6 +619,44 @@ async def app_icon_png():
     if png.is_file():
         return FileResponse(png, media_type="image/png")
     return Response(status_code=204)
+
+
+def _build_mcp_server_card(request: Request) -> dict:
+    """Build unauthenticated SEP-2127 MCP Server Card JSON (no tools list, no secrets)."""
+    from .mcp_server import _get_server_icons
+
+    base, _is_tunnel, _src = _resolve_public_base_url(request)
+    icons = _get_server_icons()
+    return {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "io.github.alisru/chat-context",
+        "title": "Chat Context",
+        "description": "Local-first AI memory, hybrid search, knowledge graph, skills library, and Living Canvases.",
+        "version": _APP_VERSION,
+        "websiteUrl": "https://github.com/alisru/chat-context",
+        "repository": {"url": "https://github.com/alisru/chat-context", "source": "github"},
+        "protocolVersions": ["2025-11-25"],
+        "icons": icons,
+        "remotes": [{"type": "streamable-http", "url": f"{base}/mcp"}],
+        "authentication": {"type": "bearer", "required": True},
+    }
+
+
+@app.head("/.well-known/mcp.json", include_in_schema=False)
+@app.head("/.well-known/mcp/server-card.json", include_in_schema=False)
+@app.head("/.well-known/mcp/server-cards.json", include_in_schema=False)
+async def mcp_server_card_head():
+    return Response(status_code=200, media_type="application/json")
+
+
+@app.get("/.well-known/mcp.json", include_in_schema=False)
+@app.get("/.well-known/mcp/server-card.json", include_in_schema=False)
+@app.get("/.well-known/mcp/server-cards.json", include_in_schema=False)
+async def mcp_server_card(request: Request):
+    return JSONResponse(
+        content=_build_mcp_server_card(request),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 def get_con():
@@ -726,10 +835,26 @@ def resolve_mcp_agent_id(payload: dict, request: Request) -> str:
 
 
 def _mcp_call_log_meta(payload: dict, request: Request, agent_id: Optional[str] = None) -> str:
-    """Return compact sanitized `tool= mode= agent=` metadata for tools/call logs (never logs bodies/secrets)."""
-    if not isinstance(payload, dict) or payload.get("method") != "tools/call":
+    """Return compact sanitized metadata for tools/call and initialize logs (never logs bodies/secrets)."""
+    if not isinstance(payload, dict):
         return ""
+    method = payload.get("method")
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    if method == "initialize":
+        parts: list[str] = []
+        pv = _clean_mcp_label(params.get("protocolVersion"), max_len=24)
+        if pv:
+            parts.append(f"protocolVersion={pv}")
+        cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        cname = _clean_mcp_label(cinfo.get("name"), max_len=36)
+        if cname:
+            parts.append(f"client={cname}")
+        cver = _clean_mcp_label(cinfo.get("version"), max_len=24)
+        if cver:
+            parts.append(f"clientVer={cver}")
+        return (" " + " ".join(parts)) if parts else ""
+    if method != "tools/call":
+        return ""
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
     parts: list[str] = []
     tname = _clean_mcp_label(params.get("name"))
@@ -825,14 +950,17 @@ def _mcp_record_and_attach_tokens(
     est_out_tok = max(0, round(out_chars / 3.8))
 
     if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
-        res_meta = resp["result"].setdefault("_meta", {})
-        if isinstance(res_meta, dict):
-            res_meta["token_estimate"] = {
-                "est_in_tok": est_in_tok,
-                "est_out_tok": est_out_tok,
-                "in_chars": in_chars,
-                "out_chars": out_chars,
-            }
+        res_obj = resp["result"]
+        content = res_obj.get("content")
+        already_has_meta = False
+        if isinstance(content, list) and content:
+            last_c = content[-1]
+            if isinstance(last_c, dict) and isinstance(last_c.get("text"), str) and '"_meta"' in last_c["text"]:
+                already_has_meta = True
+        if not already_has_meta:
+            res_meta = res_obj.setdefault("_meta", {})
+            if isinstance(res_meta, dict):
+                res_meta["tok"] = {"in": est_in_tok, "out": est_out_tok}
 
     entry = {
         "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1073,14 +1201,23 @@ def _load_dev_runner_config(root: Path | None = None) -> dict:
     """Load off-by-default dev_runner_mcp config from config.json with safe sibling fallbacks."""
     base_root = Path(root) if root is not None else ROOT
     raw: dict = {}
-    cfg_path = base_root / "config.json"
-    if cfg_path.is_file():
+    if root is None:
         try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            from .config import load_config
+            loaded = load_config()
             if isinstance(loaded, dict):
                 raw = loaded
         except Exception:
             raw = {}
+    else:
+        cfg_path = base_root / "config.json"
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except Exception:
+                raw = {}
     enabled = bool(raw.get("dev_runner_enabled", _DEV_RUNNER_DEFAULTS["dev_runner_enabled"]))
     url = str(raw.get("dev_runner_url") or _DEV_RUNNER_DEFAULTS["dev_runner_url"]).strip()
     dr_dir = str(raw.get("dev_runner_dir") or "").strip()
@@ -1334,15 +1471,18 @@ def _resolve_public_base_url(request: Optional[Request] = None) -> tuple[str, bo
 
 
 @app.get("/api/share-keys")
-def api_list_share_keys(request: Request):
+def api_list_share_keys(request: Request, con=Depends(get_con)):
     from .share_keys import list_share_keys
+    from .share_comments import count_open_comments_by_key
     base, is_tunnel, base_src = _resolve_public_base_url(request)
     keys = list_share_keys()
+    open_counts = count_open_comments_by_key(con)
     for k in keys:
         tok = k.get("token", "")
         k["mcp_url"] = f"{base}/mcp/readonly?token={tok}"
         k["api_canvases_url"] = f"{base}/api/public/canvases?token={tok}"
         k["viewer_url"] = f"{base}/public?token={tok}"
+        k["open_comments_count"] = int(open_counts.get(str(k.get("id") or ""), 0))
     return {
         "keys": keys,
         "public_base_url": base,
@@ -1429,12 +1569,18 @@ def api_create_share_key(request: Request, body: dict = Body(default={})):
         topic_ids=b.get("topic_ids") or [],
         workspace=str(b.get("workspace") or "default"),
         expires_days=b.get("expires_days"),
+        student_mode=bool(b.get("student_mode", False)),
+        student_name=str(b.get("student_name") or ""),
+        comments_paused=bool(b.get("comments_paused", False)),
+        max_comments_per_hour=b.get("max_comments_per_hour"),
+        max_comments_per_day=b.get("max_comments_per_day"),
     )
     base, is_tunnel, base_src = _resolve_public_base_url(request)
     tok = rec["token"]
     rec["mcp_url"] = f"{base}/mcp/readonly?token={tok}"
     rec["api_canvases_url"] = f"{base}/api/public/canvases?token={tok}"
     rec["viewer_url"] = f"{base}/public?token={tok}"
+    rec["open_comments_count"] = 0
     return {
         "ok": True,
         "key": rec,
@@ -1442,6 +1588,27 @@ def api_create_share_key(request: Request, body: dict = Body(default={})):
         "tunnel_detected": is_tunnel,
         "base_url_source": base_src,
     }
+
+
+@app.patch("/api/share-keys/{key_id}")
+def api_update_share_key(key_id: str, body: dict = Body(default={})):
+    from .share_keys import update_share_key
+    b = body or {}
+    try:
+        updated = update_share_key(
+            key_id,
+            label=b["label"] if "label" in b else None,
+            student_mode=bool(b["student_mode"]) if "student_mode" in b else None,
+            student_name=b["student_name"] if "student_name" in b else None,
+            comments_paused=bool(b["comments_paused"]) if "comments_paused" in b else None,
+            max_comments_per_hour=b["max_comments_per_hour"] if "max_comments_per_hour" in b else None,
+            max_comments_per_day=b["max_comments_per_day"] if "max_comments_per_day" in b else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not updated:
+        raise HTTPException(404, "Share key not found")
+    return {"ok": True, "key": updated}
 
 
 @app.post("/api/share-keys/{key_id}/revoke")
@@ -1460,6 +1627,77 @@ def api_delete_share_key(key_id: str):
     return {"ok": True, "id": key_id, "deleted": True}
 
 
+# ── Admin Student Questions & Comments Inbox ───────────────────────────────
+
+@app.get("/api/share-comments")
+def api_list_share_comments(
+    share_key_id: str = "",
+    canvas_id: str = "",
+    status: str = "",
+    kind: str = "",
+    scope_filter: str = "",
+    include_spam: bool = False,
+    limit: int = 100,
+    con=Depends(get_con),
+):
+    from .share_comments import list_share_comments
+    from .share_keys import list_share_keys
+    key_labels = {str(k.get("id") or ""): str(k.get("label") or "") for k in list_share_keys()}
+    comments = list_share_comments(
+        con,
+        share_key_id=share_key_id,
+        canvas_id=canvas_id if canvas_id else None,
+        status=status,
+        kind=kind,
+        scope_filter=scope_filter,
+        limit=limit,
+        include_spam=include_spam or (status.strip().lower() == "spam"),
+        include_internal=True,
+    )
+    for c in comments:
+        c["share_key_label"] = key_labels.get(c["share_key_id"], c["share_key_id"])
+    return {"ok": True, "count": len(comments), "comments": comments}
+
+
+@app.post("/api/share-comments/{comment_id}/reply")
+def api_reply_share_comment(comment_id: int, body: dict = Body(default={}), con=Depends(get_con)):
+    from .share_comments import ShareCommentError, reply_share_comment
+    b = body or {}
+    try:
+        updated = reply_share_comment(
+            con,
+            comment_id,
+            str(b.get("reply") or ""),
+            mark_status=str(b.get("status") or "answered"),
+        )
+    except ShareCommentError as exc:
+        raise HTTPException(exc.status_code, exc.message)
+    if not updated:
+        raise HTTPException(404, "Comment not found")
+    return {"ok": True, "comment": updated}
+
+
+@app.patch("/api/share-comments/{comment_id}")
+def api_update_share_comment(comment_id: int, body: dict = Body(default={}), con=Depends(get_con)):
+    from .share_comments import ShareCommentError, update_share_comment_status
+    b = body or {}
+    try:
+        updated = update_share_comment_status(con, comment_id, str(b.get("status") or ""))
+    except ShareCommentError as exc:
+        raise HTTPException(exc.status_code, exc.message)
+    if not updated:
+        raise HTTPException(404, "Comment not found")
+    return {"ok": True, "comment": updated}
+
+
+@app.delete("/api/share-comments/{comment_id}")
+def api_delete_share_comment(comment_id: int, con=Depends(get_con)):
+    from .share_comments import delete_share_comment
+    if not delete_share_comment(con, comment_id):
+        raise HTTPException(404, "Comment not found")
+    return {"ok": True, "id": comment_id, "deleted": True}
+
+
 # ── Public Read-Only REST API (strictly scoped by share key) ───────────────
 
 def _require_share_key(request: Request, required_scope: Optional[str] = None) -> dict:
@@ -1475,10 +1713,19 @@ def _require_share_key(request: Request, required_scope: Optional[str] = None) -
 def api_public_info(request: Request, con=Depends(get_con)):
     key_rec = _require_share_key(request)
     from .mcp_server import _readonly_list_canvases
+    from .share_comments import make_form_token
     canvases_count = 0
     if "canvases" in (key_rec.get("scopes") or []):
         canvases_count = _readonly_list_canvases(con, key_rec, limit=200).get("count", 0)
-    return {
+    student_mode = bool(key_rec.get("student_mode"))
+    comments_paused = bool(key_rec.get("comments_paused"))
+    effective_name = str(
+        key_rec.get("effective_author_name")
+        or key_rec.get("student_name")
+        or key_rec.get("label")
+        or "Student"
+    ).strip()
+    out = {
         "readonly": True,
         "label": key_rec.get("label"),
         "scopes": key_rec.get("scopes", []),
@@ -1486,7 +1733,115 @@ def api_public_info(request: Request, con=Depends(get_con)):
         "workspace": key_rec.get("workspace", "default"),
         "canvases_count": canvases_count,
         "expires_at": key_rec.get("expires_at"),
+        "student_mode": student_mode,
+        "student_name": effective_name if student_mode else "",
+        "comments_paused": comments_paused,
+        "max_comments_per_hour": int(key_rec.get("max_comments_per_hour") or 12),
+        "max_comments_per_day": int(key_rec.get("max_comments_per_day") or 60),
     }
+    if student_mode and not comments_paused:
+        out["form_token"] = make_form_token(str(key_rec.get("id") or ""), API_TOKEN)
+    return out
+
+
+@app.get("/api/public/comments")
+def api_public_list_comments(
+    request: Request,
+    canvas_id: str = "",
+    limit: int = 100,
+    con=Depends(get_con),
+):
+    key_rec = _require_share_key(request)
+    from .share_comments import list_share_comments, make_form_token
+    if canvas_id and canvas_id != "__general__":
+        if "canvases" not in (key_rec.get("scopes") or []):
+            raise HTTPException(403, "Share key does not include 'canvases' scope")
+        from .mcp_server import _readonly_get_canvas
+        chk = _readonly_get_canvas(con, key_rec, canvas_id=canvas_id)
+        if chk.get("error"):
+            raise HTTPException(404, chk["error"])
+    comments = list_share_comments(
+        con,
+        share_key_id=str(key_rec.get("id") or ""),
+        canvas_id=canvas_id if canvas_id else None,
+        limit=limit,
+        include_spam=False,
+        include_internal=False,
+    )
+    out = {
+        "readonly": True,
+        "student_mode": bool(key_rec.get("student_mode")),
+        "comments_paused": bool(key_rec.get("comments_paused")),
+        "count": len(comments),
+        "comments": comments,
+    }
+    if key_rec.get("student_mode") and not key_rec.get("comments_paused"):
+        out["form_token"] = make_form_token(str(key_rec.get("id") or ""), API_TOKEN)
+    return out
+
+
+@app.post("/api/public/comments")
+async def api_public_create_comment(request: Request, con=Depends(get_con)):
+    key_rec = _require_share_key(request)
+    if not bool(key_rec.get("student_mode")):
+        raise HTTPException(403, "Student mode is not enabled for this share link")
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        raise HTTPException(403, "Cross-site comment submission blocked")
+    raw = await request.body()
+    if len(raw) > 16 * 1024:
+        raise HTTPException(413, "Comment payload too large")
+    try:
+        b = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload")
+    if not isinstance(b, dict):
+        raise HTTPException(400, "Request body must be a JSON object")
+
+    canvas_id = str(b.get("canvas_id") or "").strip()
+    canvas_title = ""
+    if canvas_id == "__general__":
+        canvas_id = ""
+    if canvas_id:
+        if "canvases" not in (key_rec.get("scopes") or []):
+            raise HTTPException(403, "Share key does not include 'canvases' scope")
+        from .mcp_server import _readonly_get_canvas
+        cv = _readonly_get_canvas(con, key_rec, canvas_id=canvas_id)
+        if cv.get("error"):
+            raise HTTPException(404, "Canvas not found or not permitted by this share key")
+        canvas_title = str(cv.get("title") or "")
+
+    from .share_comments import ShareCommentError, make_form_token, submit_share_comment
+    try:
+        created = submit_share_comment(
+            con,
+            key_rec,
+            body=str(b.get("body") or ""),
+            kind=str(b.get("kind") or "question"),
+            canvas_id=canvas_id,
+            canvas_title=canvas_title,
+            section_ref=str(b.get("section_ref") or ""),
+            website=str(b.get("website") or ""),
+            form_token=str(b.get("form_token") or ""),
+            secret_key=API_TOKEN,
+            client_ip=_client_rate_key(request),
+        )
+    except ShareCommentError as exc:
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "error": exc.message, "code": exc.code},
+            headers=headers,
+        )
+    return JSONResponse(
+        status_code=201,
+        content={
+            "ok": True,
+            "comment": created,
+            "flagged_for_review": bool(created.get("flagged_for_review")),
+            "form_token": make_form_token(str(key_rec.get("id") or ""), API_TOKEN),
+        },
+    )
 
 
 @app.get("/api/public/canvases")
@@ -1612,15 +1967,17 @@ def api_public_skill_detail(skill_name: str, request: Request):
 
 @app.get("/public")
 def public_readonly_viewer():
-    """Lightweight, self-contained Read-Only Canvas Viewer for shared public links."""
+    """Lightweight, self-contained Read-Only Canvas Viewer (with optional Student Mode Q&A)."""
     html = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Chat Context — Shared Read-Only View</title>
+<title>Chat Context - Shared View</title>
 <style>
-  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;}
+  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;}
   *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;display:flex;flex-direction:column}
-  header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--panel)}
+  header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
   .badge{font-size:11px;padding:3px 8px;border-radius:999px;background:#1f6feb22;border:1px solid #388bfd55;color:#79c0ff;font-weight:600}
+  .badge.student{background:#23863622;border-color:#3fb95066;color:#7ee787}
+  .badge.paused{background:#9e6a0322;border-color:#d2992266;color:#e3b341}
   .wrap{display:flex;flex:1;min-height:0}
   aside{width:320px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--panel)}
   .search{padding:10px;border-bottom:1px solid var(--border)}
@@ -1633,15 +1990,36 @@ def public_readonly_viewer():
   pre.doc{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.6;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:18px}
   button{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer}
   button:hover{background:#30363d}
+  button.primary{background:#238636;border-color:#2ea043;color:#fff;font-weight:600}
+  button.primary:hover{background:#2ea043}
+  .qa-box{margin-top:20px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}
+  .qa-box h3{margin:0 0 8px;font-size:15px}
+  .qa-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .qa-input, .qa-textarea, .qa-select{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-size:13px;font-family:inherit}
+  .qa-textarea{width:100%;min-height:84px;resize:vertical}
+  .hp-field{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;opacity:0}
+  .qa-item{padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;margin-top:10px}
+  .qa-meta{font-size:11px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+  .qa-tag{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--border);text-transform:uppercase;font-weight:600}
+  .qa-tag.question{color:#79c0ff;border-color:#388bfd55}.qa-tag.comment{color:#d2a8ff;border-color:#a371f755}
+  .qa-tag.answered,.qa-tag.resolved{color:#7ee787;border-color:#3fb95055}.qa-tag.open{color:#e3b341;border-color:#d2992255}
+  .qa-reply{margin-top:8px;padding:8px 10px;border-left:3px solid var(--ok);background:#0f1f14;border-radius:4px;font-size:12.5px;white-space:pre-wrap}
+  .qa-msg{font-size:12px;margin-top:6px}.qa-msg.ok{color:#7ee787}.qa-msg.err{color:#f85149}
   .err{color:#f85149;padding:16px}
 </style></head><body>
 <header>
   <strong id="hdr-label">Shared Canvases</strong>
-  <span class="badge">READ-ONLY</span>
+  <span id="hdr-badge" class="badge">READ-ONLY</span>
   <span id="hdr-meta" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
 </header>
 <div class="wrap">
   <aside>
+    <div id="general-nav" style="padding:8px 8px 0;display:none">
+      <div class="item" id="btn-general-qa" style="margin-bottom:4px;border-color:#30363d">
+        <div class="item-title">General Questions &amp; Comments</div>
+        <div class="item-meta">Ask about anything in this share link</div>
+      </div>
+    </div>
     <div class="search"><input id="q" placeholder="Filter shared canvases..."/></div>
     <div id="list" class="list"></div>
   </aside>
@@ -1654,21 +2032,119 @@ const listEl = document.getElementById('list');
 const mainEl = document.getElementById('main');
 const qEl = document.getElementById('q');
 let items = [];
+let shareInfo = {};
+let formToken = '';
 function esc(s){return String(s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-async function api(path){
+async function api(path, opts){
   const sep = path.includes('?') ? '&' : '?';
-  const r = await fetch(path + sep + 'token=' + encodeURIComponent(tok));
-  if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status));
-  return r.json();
+  const r = await fetch(path + sep + 'token=' + encodeURIComponent(tok), opts);
+  const txt = await r.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch (_) {}
+  if (!r.ok) throw new Error((data && (data.error || data.detail)) || txt || ('HTTP ' + r.status));
+  return data;
+}
+function renderCommentItem(c){
+  const st = esc(c.status || 'open');
+  const kd = esc(c.kind || 'question');
+  const sec = c.section_ref ? `<span>Section: ${esc(c.section_ref)}</span>` : '';
+  const reply = c.owner_reply ? `<div class="qa-reply"><strong>Reply:</strong>\n${esc(c.owner_reply)}</div>` : '';
+  return `<div class="qa-item">`
+    + `<div class="qa-meta"><span class="qa-tag ${kd}">${kd}</span><span class="qa-tag ${st}">${st}</span>`
+    + `<strong>${esc(c.author_name || 'Student')}</strong><span>${esc((c.created_at||'').slice(0,19).replace('T',' '))}</span>${sec}</div>`
+    + `<div style="white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.5">${esc(c.body||'')}</div>${reply}</div>`;
+}
+function buildQaSection(targetCanvasId, heading){
+  const canPost = !!shareInfo.student_mode && !shareInfo.comments_paused;
+  const pausedMsg = shareInfo.comments_paused ? `<p style="font-size:12px;color:#e3b341;margin:0 0 10px">Comments are currently paused for this share link.</p>` : '';
+  const formHtml = canPost ? `
+    <div style="position:relative">
+      <div class="qa-row">
+        <select id="qa-kind" class="qa-select"><option value="question">Question</option><option value="comment">Comment</option></select>
+        ${targetCanvasId ? `<input id="qa-section" class="qa-input" maxlength="200" placeholder="Optional heading or line reference..." style="flex:1;min-width:180px"/>` : ''}
+        <span style="font-size:11px;color:var(--muted);margin-left:auto">Posting as <strong>${esc(shareInfo.student_name || shareInfo.label || 'Student')}</strong></span>
+      </div>
+      <div class="hp-field" aria-hidden="true"><label>Website <input id="qa-website" name="website" tabindex="-1" autocomplete="off"/></label></div>
+      <textarea id="qa-body" class="qa-textarea" maxlength="2000" placeholder="Write your question or comment (3 to 2000 characters)..."></textarea>
+      <div class="qa-row" style="margin-top:8px;margin-bottom:0">
+        <button id="qa-submit" class="primary" type="button">Submit</button>
+        <span id="qa-count" style="font-size:11px;color:var(--muted)">0 / 2000</span>
+        <span id="qa-status" class="qa-msg" style="margin-top:0"></span>
+      </div>
+    </div>` : pausedMsg;
+  return `<section class="qa-box"><h3>${esc(heading)}</h3>${formHtml}<div id="qa-list" style="margin-top:12px"><p style="font-size:12px;color:var(--muted)">Loading...</p></div></section>`;
+}
+async function wireQaSection(targetCanvasId){
+  const listTarget = document.getElementById('qa-list');
+  const qs = targetCanvasId ? ('?canvas_id=' + encodeURIComponent(targetCanvasId)) : '?canvas_id=__general__';
+  async function refresh(){
+    if (!listTarget) return;
+    try{
+      const d = await api('/api/public/comments' + qs);
+      if (d.form_token) formToken = d.form_token;
+      const arr = d.comments || [];
+      listTarget.innerHTML = arr.length ? arr.map(renderCommentItem).join('') : '<p style="font-size:12px;color:var(--muted);margin:0">No questions or comments yet.</p>';
+    }catch(e){ listTarget.innerHTML = `<div class="qa-msg err">${esc(e.message)}</div>`; }
+  }
+  const bodyEl = document.getElementById('qa-body');
+  const cntEl = document.getElementById('qa-count');
+  const btnEl = document.getElementById('qa-submit');
+  const stEl = document.getElementById('qa-status');
+  if (bodyEl && cntEl){ bodyEl.oninput = () => { cntEl.textContent = `${bodyEl.value.length} / 2000`; }; }
+  if (btnEl && bodyEl){
+    btnEl.onclick = async () => {
+      stEl.className = 'qa-msg';
+      stEl.textContent = 'Sending...';
+      btnEl.disabled = true;
+      try{
+        const secEl = document.getElementById('qa-section');
+        const hpEl = document.getElementById('qa-website');
+        const kdEl = document.getElementById('qa-kind');
+        const res = await api('/api/public/comments', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            canvas_id: targetCanvasId || '',
+            kind: kdEl ? kdEl.value : 'question',
+            body: bodyEl.value,
+            section_ref: secEl ? secEl.value : '',
+            website: hpEl ? hpEl.value : '',
+            form_token: formToken,
+          }),
+        });
+        if (res.form_token) formToken = res.form_token;
+        bodyEl.value = '';
+        if (secEl) secEl.value = '';
+        if (cntEl) cntEl.textContent = '0 / 2000';
+        stEl.className = 'qa-msg ok';
+        stEl.textContent = res.flagged_for_review ? 'Submitted for review (link check).' : 'Submitted.';
+        await refresh();
+      }catch(e){
+        stEl.className = 'qa-msg err';
+        stEl.textContent = e.message || 'Failed to submit.';
+      }finally{ btnEl.disabled = false; }
+    };
+  }
+  await refresh();
+}
+async function openGeneralQa(){
+  document.querySelectorAll('.item').forEach(el=>el.classList.remove('active'));
+  const gBtn = document.getElementById('btn-general-qa');
+  if (gBtn) gBtn.classList.add('active');
+  mainEl.innerHTML = `<h2 style="margin:0 0 6px;font-size:20px">General Questions &amp; Comments</h2>`
+    + `<p style="font-size:12.5px;color:var(--muted);margin:0 0 8px">Messages here apply to the whole shared collection and are visible only to the owner and this link.</p>`
+    + buildQaSection('', 'Ask a General Question or Leave a Comment');
+  await wireQaSection('');
 }
 async function loadCanvas(id){
   document.querySelectorAll('.item').forEach(el=>el.classList.toggle('active', el.dataset.id===id));
   mainEl.innerHTML = '<p style="color:var(--muted)">Loading...</p>';
   try{
     const d = await api('/api/public/canvases/' + encodeURIComponent(id));
+    const qaHtml = shareInfo.student_mode ? buildQaSection(id, 'Questions & Comments on This Canvas') : '';
     mainEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px"><h2 style="margin:0;font-size:19px">${esc(d.title)}</h2><button id="btn-copy" style="margin-left:auto">Copy Markdown</button></div>`
       + `<div style="font-size:12px;color:var(--muted);margin-bottom:14px">${esc(d.type||'markdown')} · Updated ${esc((d.updated||'').slice(0,19).replace('T',' '))}</div>`
-      + `<pre class="doc">${esc(d.content||'')}</pre>`;
+      + `<pre class="doc">${esc(d.content||'')}</pre>${qaHtml}`;
     document.getElementById('btn-copy').onclick = async () => {
       const btn = document.getElementById('btn-copy');
       const text = d.content || '';
@@ -1687,6 +2163,7 @@ async function loadCanvas(id){
       }
       setTimeout(() => { btn.textContent = 'Copy Markdown'; }, 1400);
     };
+    if (shareInfo.student_mode) await wireQaSection(id);
   }catch(e){ mainEl.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 function renderList(){
@@ -1700,13 +2177,28 @@ function renderList(){
 async function init(){
   if (!tok){ mainEl.innerHTML = '<div class="err">Missing ?token=ctx_ro_... in URL.</div>'; return; }
   try{
-    const info = await api('/api/public/info');
-    document.getElementById('hdr-label').textContent = info.label || 'Shared Canvases';
-    document.getElementById('hdr-meta').textContent = `Scopes: ${(info.scopes||[]).join(', ')} · ${info.canvases_count||0} canvases`;
-    const data = await api('/api/public/canvases?limit=200');
-    items = data.canvases || [];
-    renderList();
-    if (items.length) loadCanvas(items[0].id);
+    shareInfo = await api('/api/public/info');
+    if (shareInfo.form_token) formToken = shareInfo.form_token;
+    document.getElementById('hdr-label').textContent = shareInfo.label || 'Shared Canvases';
+    const badge = document.getElementById('hdr-badge');
+    if (shareInfo.student_mode){
+      badge.textContent = shareInfo.comments_paused
+        ? `STUDENT (PAUSED) · ${shareInfo.student_name || shareInfo.label || 'Student'}`
+        : `STUDENT MODE · ${shareInfo.student_name || shareInfo.label || 'Student'}`;
+      badge.className = shareInfo.comments_paused ? 'badge paused' : 'badge student';
+      const gNav = document.getElementById('general-nav');
+      if (gNav) gNav.style.display = 'block';
+      const gBtn = document.getElementById('btn-general-qa');
+      if (gBtn) gBtn.onclick = openGeneralQa;
+    }
+    document.getElementById('hdr-meta').textContent = `Scopes: ${(shareInfo.scopes||[]).join(', ')} · ${shareInfo.canvases_count||0} canvases`;
+    if ((shareInfo.scopes||[]).includes('canvases')){
+      const data = await api('/api/public/canvases?limit=200');
+      items = data.canvases || [];
+      renderList();
+    }
+    if (items.length) await loadCanvas(items[0].id);
+    else if (shareInfo.student_mode) await openGeneralQa();
   }catch(e){ mainEl.innerHTML = `<div class="err">Access denied: ${esc(e.message)}</div>`; }
 }
 qEl.addEventListener('input', renderList);
@@ -1729,7 +2221,7 @@ init();
 
 
 @app.get("/api/tree")
-def tree(include_canvas_containers: bool = False, con=Depends(get_con)):
+def tree(include_canvas_containers: bool = False, compact: bool = False, con=Depends(get_con)):
     topics = [dict(r) for r in con.execute("SELECT id, name, user_named FROM topics ORDER BY name")]
     where_sql = "" if include_canvas_containers else "WHERE LOWER(COALESCE(c.source, '')) != 'local-canvas'"
     chats = [
@@ -1757,13 +2249,15 @@ def tree(include_canvas_containers: bool = False, con=Depends(get_con)):
         t["updated"] = member_chats[0]["updated"] if member_chats else ""
     unsorted_chats = by.get(None, [])
     unsorted_updated = unsorted_chats[0]["updated"] if unsorted_chats else ""
-    return {
+    out_tree = {
         "topics": [t for t in topics if t["chats"]],
         "unsorted": unsorted_chats,
         "unsorted_updated": unsorted_updated,
         "recent": chats[:30],
-        "all": chats,
     }
+    if not compact:
+        out_tree["all"] = chats
+    return out_tree
 
 
 _RECORDED_URL_PATTERNS = (
@@ -2516,21 +3010,42 @@ def delete_chat(chat_id: str, con=Depends(get_con)):
 
 
 
+_SCRIBE_TABLE_READY: set[tuple[str, int]] = set()
+
+
 def _ensure_scribe_table(con):
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS scribe_entries (
-            id TEXT PRIMARY KEY,
-            chat_id TEXT NOT NULL,
-            site TEXT,
-            url TEXT,
-            title TEXT,
-            text TEXT,
-            status TEXT DEFAULT 'draft',
-            updated TEXT
+    db_file = ""
+    ctime_ns = 0
+    try:
+        dl = con.execute("PRAGMA database_list").fetchone()
+        db_file = str(dl[2] or "") if (dl and len(dl) >= 3) else ""
+        if db_file:
+            ctime_ns = int(os.stat(db_file).st_ctime_ns)
+    except OSError:
+        db_file = ""
+    key = (db_file, ctime_ns) if db_file else None
+    if key is not None and key in _SCRIBE_TABLE_READY:
+        return
+    with SCRIBE_WRITE_LOCK:
+        if key is not None and key in _SCRIBE_TABLE_READY:
+            return
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scribe_entries (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                site TEXT,
+                url TEXT,
+                title TEXT,
+                text TEXT,
+                status TEXT DEFAULT 'draft',
+                updated TEXT
+            )
+            """
         )
-        """
-    )
+        con.commit()
+        if key is not None:
+            _SCRIBE_TABLE_READY.add(key)
 
 
 def _sync_scribe_chat(con, chat_id: str, site: str, url: str, page_title: str, workspace: str = "default"):
@@ -2695,7 +3210,7 @@ def api_scribe_ingest(body: dict = Body(default={}), con=Depends(get_scribe_con)
     if status not in ("draft", "posted"):
         status = "draft"
     updated = str(body.get("posted_at") or body.get("updated_at") or datetime.datetime.now(datetime.timezone.utc).isoformat())
-    try:
+    def _do_ingest():
         con.execute(
             """
             INSERT INTO scribe_entries(id, chat_id, site, url, title, text, status, updated)
@@ -2711,10 +3226,9 @@ def api_scribe_ingest(body: dict = Body(default={}), con=Depends(get_scribe_con)
             """,
             (entry_id, chat_id, site, norm_url, title, text, status, updated),
         )
-        res = _sync_scribe_chat(con, chat_id, site, norm_url, title, workspace=str(body.get("workspace") or "default"))
-    except Exception:
-        con.rollback()
-        raise
+        return _sync_scribe_chat(con, chat_id, site, norm_url, title, workspace=str(body.get("workspace") or "default"))
+
+    res = run_with_sqlite_retry(_do_ingest, con=con, lock=SCRIBE_WRITE_LOCK)
     return {"ok": True, "id": entry_id, **res}
 
 
@@ -2787,12 +3301,11 @@ def api_scribe_delete(body: dict = Body(default={}), con=Depends(get_scribe_con)
     row = con.execute("SELECT chat_id, site, url, title FROM scribe_entries WHERE id=?", (entry_id,)).fetchone()
     if not row:
         return {"ok": True, "deleted": False}
-    try:
+    def _do_delete():
         con.execute("DELETE FROM scribe_entries WHERE id=?", (entry_id,))
         return _sync_scribe_chat(con, row["chat_id"], row["site"] or "", row["url"] or "", row["title"] or "")
-    except Exception:
-        con.rollback()
-        raise
+
+    return run_with_sqlite_retry(_do_delete, con=con, lock=SCRIBE_WRITE_LOCK)
 
 
 @app.post("/api/canvases/remediate")
@@ -2958,12 +3471,18 @@ def api_canvas_patch_node(canvas_id: str, body: dict = Body(default={}), con=Dep
         new_content=str(b.get("new_content") or ""),
         mode=str(b.get("mode") or "replace"),
         expected_hash=str(b.get("expected_hash") or ""),
+        expected_doc_hash=str(b.get("expected_doc_hash") or ""),
+        base_version=_parse_int(b.get("base_version"), 0, min_val=0, name="base_version"),
+        anchor_text=str(b.get("anchor_text") or ""),
+        context_before=str(b.get("context_before") or ""),
+        context_after=str(b.get("context_after") or ""),
+        operation_id=str(b.get("operation_id") or ""),
         start_line=_parse_int(b.get("start_line"), 0, min_val=0, name="start_line"),
         end_line=_parse_int(b.get("end_line"), 0, min_val=0, name="end_line"),
         push_live=bool(b.get("push_live", True)),
     )
     if res.get("error"):
-        raise HTTPException(409 if "Hash mismatch" in str(res["error"]) else 404, res["error"])
+        raise HTTPException(409 if (res.get("conflict") or "Hash mismatch" in str(res["error"])) else 404, res["error"])
     _bump_rev()
     return res
 
@@ -3093,7 +3612,8 @@ def _extract_smart_canvas_preview(raw_content: str, ctype: str, title_low: str, 
     raw_str = str(raw_content or "")
     stripped_head = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw_str[:24576].strip())
 
-    if ct_low == "gdrive_link" or stripped_head.startswith("Google Workspace Artifact ("):
+    from .db import is_gdrive_stub
+    if is_gdrive_stub(ct_low, stripped_head) or stripped_head.startswith("Google Workspace Artifact ("):
         return ""
 
     is_html_or_code = ct_low in ("html", "code") or bool(
@@ -3184,8 +3704,9 @@ def _query_canvases(
     phrase = " ".join(domain_tokens[:2]) if len(domain_tokens) >= 2 else (q_clean.lower() if len(q_clean) >= 4 else "")
 
     # Fast length check without allocating/trimming megabyte blobs per row
+    from .db import gdrive_stub_sql
     base_where = (
-        "length(cv.content) >= 40 AND LOWER(COALESCE(cv.type, '')) != 'gdrive_link' "
+        f"length(cv.content) >= 40 AND {gdrive_stub_sql('cv', exclude=True)} "
         "AND COALESCE(cv.title, '') NOT LIKE '%Sources & Studio Media' "
         "AND COALESCE(cv.title, '') NOT LIKE 'NotebookLM Viewer%'"
     )
@@ -3462,9 +3983,8 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
             "turn_count": int(r[6] or 0),
         }
         for r in con.execute(
-            "SELECT id, title, source, updated, url, COALESCE(sync_status, 'synced'), "
-            "(SELECT COUNT(*) FROM messages m WHERE m.chat_id = chats.id) AS turn_count "
-            "FROM chats ORDER BY COALESCE(updated, '') DESC LIMIT 40"
+            "SELECT id, title, source, updated, url, COALESCE(sync_status, 'synced'), COALESCE(n_msgs, 0) AS turn_count "
+            "FROM chats ORDER BY updated DESC LIMIT 40"
         ).fetchall()
     ]
     unsynced_chats = list_unsynced_chats(con, limit=30)
@@ -3473,7 +3993,7 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
     storage_summary = {}
     try:
         from .media_store import compute_storage_stats
-        st = compute_storage_stats(con)
+        st = compute_storage_stats(con, max_age_s=30.0)
         storage_summary = {
             "total_human": st.get("total_human", "0 B"),
             "total_bytes": st.get("total_bytes", 0),
@@ -3518,6 +4038,8 @@ def api_control_panel_status(request: Request, con=Depends(get_con)):
         "tunnel_detected": is_tunnel,
         "base_url_source": base_src,
         "api_token": API_TOKEN if is_local_req else "",
+        "allowed_extension_ids": _get_allowed_extension_ids() if is_local_req else [],
+        "unpinned_extension_ids": _get_unpinned_extension_ids() if is_local_req else [],
         "counts": {
             "chats": chats_cnt,
             "canvases": canvases_cnt,
@@ -4134,9 +4656,11 @@ def api_save_hosted_app(body: dict = Body(default={}), con=Depends(get_con)):
         project_name=str(body.get("project_name") or ""),
         tags=body.get("tags"),
         summary=str(body.get("summary") or ""),
+        expected_doc_hash=str(body.get("expected_doc_hash") or ""),
+        base_version_num=_parse_int(body.get("base_version"), 0, min_val=0, name="base_version"),
     )
     if res.get("error"):
-        raise HTTPException(400, res["error"])
+        raise HTTPException(409 if res.get("conflict") else 400, res["error"])
     return res
 
 
@@ -4206,12 +4730,19 @@ def app_harness_raw(canvas_id: str, request: Request, flash_line: int = 0, flash
 
 @app.get("/api/app/{canvas_id}/meta")
 def api_app_harness_meta(canvas_id: str, request: Request, con=Depends(get_con)):
-    from .app_harness import compute_content_hash, detect_artifact_type, get_canvas_spotlight, list_canvas_versions, touch_canvas_viewer
+    from .app_harness import _cv_versions_table, compute_content_hash, detect_artifact_type, ensure_canvas_versions_schema, get_canvas_spotlight, touch_canvas_viewer
     canvas, readonly, _ro_tok = _load_canvas_for_harness(canvas_id, request, con)
     touch_canvas_viewer(canvas["id"])
     body = str(canvas.get("content") or "")
     atype = detect_artifact_type(body, str(canvas.get("title") or ""), str(canvas.get("type") or ""))
-    vers = list_canvas_versions(con, canvas["id"], limit=50)
+    ensure_canvas_versions_schema(con)
+    tbl = _cv_versions_table(con)
+    vrow = con.execute(
+        f"SELECT COUNT(*), COALESCE(MAX(version_num), 0) FROM {tbl} WHERE canvas_id = ?",
+        (canvas["id"],),
+    ).fetchone()
+    v_count = int(vrow[0] or 0) if vrow else 0
+    v_latest = int(vrow[1] or 0) if vrow else 0
     return {
         "id": canvas["id"],
         "title": canvas.get("title") or canvas["id"],
@@ -4221,8 +4752,8 @@ def api_app_harness_meta(canvas_id: str, request: Request, con=Depends(get_con))
         "char_count": len(body),
         "line_count": body.count("\n") + (1 if body else 0),
         "readonly": readonly,
-        "version_count": len(vers),
-        "latest_version": vers[0]["version_num"] if vers else 0,
+        "version_count": v_count,
+        "latest_version": v_latest,
         "spotlight": get_canvas_spotlight(canvas["id"]),
     }
 
@@ -4384,8 +4915,8 @@ def api_app_harness_focus(canvas_id: str, body: dict = Body(default={}), con=Dep
     res = focus_canvas_spotlight(
         con,
         canvas_id,
-        line=int(body.get("line") or 0),
-        end_line=int(body.get("end_line") or 0),
+        line=_parse_int(body.get("line"), 0, min_val=0, name="line"),
+        end_line=_parse_int(body.get("end_line"), 0, min_val=0, name="end_line"),
         lines=lines_list,
         query=str(body.get("query") or ""),
         node_title=str(body.get("node_title") or ""),
@@ -4617,7 +5148,7 @@ def recent_canvases(
     context_text: str = "",
     con=Depends(get_con),
 ):
-    effective_k = max(1, min(100, int(limit if limit is not None else k)))
+    effective_k = max(1, min(200, int(limit if limit is not None else k)))
     return _query_canvases(con, q=q, sort=sort, chat_url=chat_url, context_text=context_text, k=effective_k)
 
 
@@ -4805,7 +5336,7 @@ def organize_save(payload: dict = Body(...), con=Depends(get_con)):
         project_name=payload.get("project_name"),
         items=payload.get("items"),
     )
-    if res.get("saved") or res.get("ok"):
+    if res.get("updated", 0) > 0 or res.get("saved") or res.get("ok"):
         _bump_rev()
     return res
 
@@ -5501,13 +6032,13 @@ def _fts5_safe_tokens(text: str) -> list[str]:
     return out
 
 
-def _filtered_chunk_ids(con, topic_id=None, source=None, chat_ids=None, must_words=None, workspace=None):
+def _filtered_chunk_ids(con, topic_id=None, source=None, chat_ids=None, must_words=None, workspace=None, since=None, role=None):
     """Return allowed chunk IDs from SQLite when metadata/phrase filters are active, or None if unfiltered.
 
     Never requires k.emb IS NOT NULL or length(k.emb) == 1536, and uses FTS5 phrase matching
     + title lookup instead of full-table INSTR(LOWER(k.text)) scans.
     """
-    if topic_id is None and not source and not chat_ids and not must_words and not workspace:
+    if topic_id is None and not source and not chat_ids and not must_words and not workspace and not since and not role:
         return None
 
     must_id_set: set[int] | None = None
@@ -5581,6 +6112,14 @@ def _filtered_chunk_ids(con, topic_id=None, source=None, chat_ids=None, must_wor
     if workspace:
         clauses.append("COALESCE(c.workspace, 'default') = ?")
         params.append(workspace)
+    if since:
+        clauses.append("COALESCE(c.updated, c.started, '') >= ?")
+        params.append(str(since).strip())
+    if role:
+        role_low = str(role).strip().lower()
+        if role_low in ("user", "assistant", "system", "tool"):
+            clauses.append("EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = k.chat_id AND LOWER(m.role) = ?)")
+            params.append(role_low)
     if chat_ids:
         chat_id_list = list(chat_ids)
         if len(chat_id_list) <= 900:
@@ -5744,6 +6283,8 @@ def _search(
     include_weak: bool = False,
     include_text: bool = True,
     return_meta: bool = False,
+    role: str = None,
+    since: str = None,
 ):
     from .text_hygiene import _STOPWORDS as _HYG_STOP, clean_display_snippet, noise_score, sanitize_title
 
@@ -5817,6 +6358,8 @@ def _search(
         chat_ids=chat_ids,
         must_words=must_words,
         workspace=workspace,
+        since=since,
+        role=role,
     )
     allowed_set = set(allowed) if allowed is not None else None
 
@@ -6189,7 +6732,13 @@ _QUERY_EMBED_POOL = _EmbedPoolExecutor(max_workers=1)
 _QUERY_EMBED_INFLIGHT = threading.Event()
 
 
+_EMBED_COOLDOWN_UNTIL: float = 0.0
+
+
 def _embed_query_bounded(text: str, timeout_s: float = 3.5):
+    global _EMBED_COOLDOWN_UNTIL
+    if time.monotonic() < _EMBED_COOLDOWN_UNTIL:
+        raise TimeoutError("Embedding worker in cooldown; degraded to lexical_only")
     if _QUERY_EMBED_INFLIGHT.is_set():
         raise TimeoutError("Embedding model warming/busy; degraded to lexical_only")
     _QUERY_EMBED_INFLIGHT.set()
@@ -6208,6 +6757,7 @@ def _embed_query_bounded(text: str, timeout_s: float = 3.5):
     try:
         return fut.result(timeout=timeout_s)
     except _EmbedTimeoutError:
+        _EMBED_COOLDOWN_UNTIL = time.monotonic() + 45.0
         try:
             from .ram_telemetry import log_ram_event
             log_ram_event("embed_query_timeout", extra={"timeout_s": timeout_s, "q_len": len(text or "")})
@@ -6430,6 +6980,32 @@ def search(
             }
         except Exception as exc:
             logger.warning("ProductionSearchEngine failed, falling back to _search: %s", exc)
+            _fallback_res = _search(
+                con,
+                q_str,
+                k=k,
+                sort=sort,
+                mode=mode,
+                group_by=group_by,
+                must_contain=must_contain,
+                min_score=min_score,
+                topic_id=topic_id,
+                source=source,
+                workspace=workspace,
+                rerank=rerank,
+                offset=offset,
+                include_weak=include_weak,
+                include_text=include_text,
+                return_meta=True,
+                role=role,
+                since=since,
+            )
+            if isinstance(_fallback_res, dict):
+                _diag = dict(_fallback_res.get("diagnostics") or {})
+                _diag["fallback_from"] = "ProductionSearchEngine"
+                _diag["fallback_error"] = str(exc)[:200]
+                _fallback_res["diagnostics"] = _diag
+            return _fallback_res
 
     return _search(
         con,
@@ -6448,6 +7024,8 @@ def search(
         include_weak=include_weak,
         include_text=include_text,
         return_meta=True,
+        role=role,
+        since=since,
     )
 
 
@@ -6605,7 +7183,8 @@ def list_sources(con=Depends(get_con)):
 def pack(body: dict = Body(...), con=Depends(get_con)):
     """Build a paste-ready context pack.
     body: {query?: str, chat_ids?: [..], topic_id?: int, max_chars?: int}"""
-    max_chars = _parse_int(body.get("max_chars"), 12000, min_val=200, max_val=500000, name="max_chars")
+    max_chars = _parse_int(body.get("max_chars"), 6000, min_val=200, max_val=500000, name="max_chars")
+    full_raw = bool(body.get("full", False))
     raw_ids = body.get("chat_ids")
     if raw_ids is None:
         ids = []
@@ -6721,19 +7300,11 @@ def pack(body: dict = Body(...), con=Depends(get_con)):
                 added_excerpt = True
 
             if not added_excerpt:
-                # Fallback when query matched no chunks in this explicitly selected chat
-                avail = budget - block_len - 2
-                if avail > 100:
-                    msgs = con.execute("SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
-                    full_text = "\n\n".join(f"[{m['role']}] {decompress_text(m['text'])}" for m in msgs)
-                    if full_text:
-                        if len(full_text) <= avail:
-                            slice_text = full_text
-                        else:
-                            half = avail // 2
-                            slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
-                        block_parts.append(slice_text + "\n")
-                        block_len += len(slice_text) + 1
+                # Query matched no chunks in this explicitly selected chat: emit explicit no-match notice
+                no_match_line = f"[no excerpts matched query {q!r}]\n"
+                if block_len + len(no_match_line) <= budget:
+                    block_parts.append(no_match_line)
+                    block_len += len(no_match_line)
 
             block = "".join(block_parts)
             if used + len(block) > max_chars and parts:
@@ -6760,26 +7331,79 @@ def pack(body: dict = Body(...), con=Depends(get_con)):
             parts.append(block)
             used += len(block) + 1
     elif ids:
+        from .ingest import sanitize_scraped_turn
         meta_by_id = _load_chat_meta(ids)
         per_chat_budget = max(400, (max_chars - used) // len(ids))
         for cid in ids:
             c = meta_by_id.get(cid)
             if not c:
                 continue
-            msgs = con.execute("SELECT role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
-            full_text = "\n\n".join(f"[{m['role']}] {decompress_text(m['text'])}" for m in msgs)
-            title_hdr = f"=== {c['title']} ({c['started'][:10]}) ===\n"
+            msgs = con.execute("SELECT idx, role, text FROM messages WHERE chat_id=? ORDER BY idx", (cid,)).fetchall()
+            title_hdr = f"=== {c['title']} ({c['started'][:10]}) [chat_id: {cid}] ===\n"
             sum_line = f"Summary: {c['summary']}\n" if c["summary"] else ""
             budget = min(per_chat_budget, max_chars - used)
             if budget <= 200:
                 break
             hdr_block = title_hdr + (sum_line if len(title_hdr) + len(sum_line) < budget - 80 else "")
             body_budget = max(100, budget - len(hdr_block) - 1)
-            if len(full_text) <= body_budget:
-                slice_text = full_text
+
+            def _clean_turn_body(role_val: str, raw_blob) -> str:
+                raw_txt = decompress_text(raw_blob)
+                try:
+                    cleaned = sanitize_scraped_turn(str(role_val or ""), raw_txt)
+                    return cleaned if cleaned else raw_txt
+                except Exception:
+                    return raw_txt
+
+            if full_raw or len(msgs) <= 6:
+                full_text = "\n\n".join(
+                    f"[{m['role']}] {_clean_turn_body(m['role'], m['text'])}" for m in msgs
+                )
+                if len(full_text) <= body_budget:
+                    slice_text = full_text
+                else:
+                    half = body_budget // 2
+                    slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
             else:
-                half = body_budget // 2
-                slice_text = full_text[:half] + "\n\n... [middle truncated] ...\n\n" + full_text[-half:]
+                def _cap_turn(txt: str, cap: int) -> str:
+                    t = txt.strip()
+                    if len(t) <= cap:
+                        return t
+                    return t[:cap].rstrip() + "..."
+
+                open_cap = min(700, max(200, body_budget // 5))
+                tail_cap = min(900, max(250, body_budget // 4))
+                open_turns = []
+                for m in msgs[:4]:
+                    ct = _clean_turn_body(m["role"], m["text"]).strip()
+                    if ct:
+                        open_turns.append(f"[#{m['idx']} {m['role']}] {_cap_turn(ct, open_cap)}")
+                    if len(open_turns) >= 2:
+                        break
+                tail_turns = []
+                for m in reversed(msgs[-8:]):
+                    ct = _clean_turn_body(m["role"], m["text"]).strip()
+                    if ct:
+                        tail_turns.append(f"[#{m['idx']} {m['role']}] {_cap_turn(ct, tail_cap)}")
+                    if len(tail_turns) >= 4:
+                        break
+                tail_turns.reverse()
+                omitted = max(0, len(msgs) - len(open_turns) - len(tail_turns))
+                mid_note = (
+                    f"... [{omitted} middle turns omitted — query /api/pack or get_chat(chat_id='{cid}') for specific turns] ..."
+                    if omitted > 0
+                    else ""
+                )
+                open_str = "\n\n".join(open_turns)
+                # Fit tail turns inside remaining budget, dropping oldest of the tail if necessary
+                while tail_turns:
+                    candidate = "\n\n".join(p for p in (open_str, mid_note, "\n\n".join(tail_turns)) if p)
+                    if len(candidate) <= body_budget:
+                        break
+                    tail_turns.pop(0)
+                slice_text = "\n\n".join(p for p in (open_str, mid_note, "\n\n".join(tail_turns)) if p)
+                if len(slice_text) > body_budget:
+                    slice_text = slice_text[:body_budget].rstrip() + "..."
             block = hdr_block + slice_text + "\n"
             parts.append(block)
             used += len(block) + 1
@@ -6804,8 +7428,10 @@ def rename(body: dict = Body(...), con=Depends(get_con)):
 def topics_recluster(threshold: float = 0.68, con=Depends(get_con)):
     if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
         raise HTTPException(400, detail="threshold must be in (0, 1]")
+    from .db import CHATS_WRITE_LOCK
     from .topics import recluster
-    n = recluster(con, threshold=threshold)
+    with CHATS_WRITE_LOCK:
+        n = recluster(con, threshold=threshold)
     _bump_rev()
     return {"ok": True, "clusters": n}
 
@@ -6854,24 +7480,27 @@ def _bump_rev():
 
 
 def _run_once():
+    from .db import CHATS_WRITE_LOCK
     retry_delays = (0.5, 1.0, 2.0)
     for attempt in range(len(retry_delays) + 1):
+        did_work = False
         STATUS.update(state="ingesting", done=0, total=0, error=None)
         con = connect()
         try:
-            from .db import CHATS_WRITE_LOCK
-            with CHATS_WRITE_LOCK:
-                new_ag, skip_ag, fail_ag = ingest_antigravity(con)
-                new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
-                new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
-                INBOX.mkdir(parents=True, exist_ok=True)
-                new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
-                if con.in_transaction:
+            new_ag, skip_ag, fail_ag = ingest_antigravity(con)
+            new_ai, skip_ai, fail_ai = ingest_folder(con, AI_LOGS_DIR)
+            new_gchat, skip_gchat, fail_gchat = ingest_folder(con, AI_LOGS_DIR / "google_chat_log")
+            INBOX.mkdir(parents=True, exist_ok=True)
+            new_inbox, skip_inbox, fail_inbox = ingest_folder(con, INBOX)
+            if con.in_transaction:
+                with CHATS_WRITE_LOCK:
                     con.commit()
 
             new = new_ag + new_ai + new_gchat + new_inbox
             skip = skip_ag + skip_ai + skip_gchat + skip_inbox
             fail = fail_ag + fail_ai + fail_gchat + fail_inbox
+            if new > 0:
+                did_work = True
 
             STATUS["state"] = "embedding"
             from .ram_telemetry import trace_ram_delta
@@ -6880,6 +7509,7 @@ def _run_once():
             unload_model()
 
             if embedded > 0:
+                did_work = True
                 try:
                     v7_meta = DB_PATH.parent / "chunks.fractal_v7" / "adapter_meta.json"
                     should_rebuild = not v7_meta.exists()
@@ -6912,10 +7542,12 @@ def _run_once():
                 with CHATS_WRITE_LOCK:
                     with trace_ram_delta("worker_recluster"):
                         recluster(con, _threshold)
+                did_work = True
             elif unassigned_count >= 1:
                 with CHATS_WRITE_LOCK:
                     with trace_ram_delta("worker_centroid_assign", min_abs_delta_mb=2.0):
                         assign_new_chats_to_topics(con, _threshold)
+                did_work = True
 
             try:
                 alias_cnt = con.execute("SELECT COUNT(*) FROM term_aliases").fetchone()[0]
@@ -6945,7 +7577,8 @@ def _run_once():
         finally:
             con.close()
             STATUS["state"] = "idle"
-            gc.collect()
+            if did_work:
+                gc.collect()
 
 
 _last_run = 0.0
@@ -7138,23 +7771,26 @@ def _writer_loop():
                                 _graph_queue.put_nowait(g_item)
                             except queue.Full:
                                 print(f"[graph] Queue full; skipped deferred graph index for {g_item[0]}", flush=True)
-                        ing_cid = str(changed_info.get("chat_id") or payload.get("chat_id") or payload.get("id") or "")
-                        try:
-                            from .sync_status import mark_chat_synced
-                            mark_chat_synced(
-                                con,
-                                ing_cid,
-                                title=str(payload.get("title") or ""),
-                                source=str(payload.get("source") or ""),
-                            )
-                        except Exception:
-                            pass
-                        try:
-                            cmds_applied = _apply_inline_ctx_commands(con, payload, ing_cid)
-                            if cmds_applied:
-                                print(f"[inline-cmd] Applied {len(cmds_applied)} ctx: command(s) from {ing_cid}: {[c['type'] for c in cmds_applied]}")
-                        except Exception as ic_err:
-                            print(f"[inline-cmd] Error parsing inline commands: {ic_err}")
+                        _res_str = str(_res or "")
+                        _canon_res_cid = _res_str if (_res_str and not _res_str.startswith("censored-")) else ""
+                        ing_cid = str(_canon_res_cid or changed_info.get("chat_id") or payload.get("chat_id") or payload.get("id") or "")
+                        with CHATS_WRITE_LOCK:
+                            try:
+                                from .sync_status import mark_chat_synced
+                                mark_chat_synced(
+                                    con,
+                                    ing_cid,
+                                    title=str(payload.get("title") or ""),
+                                    source=str(payload.get("source") or ""),
+                                )
+                            except Exception:
+                                pass
+                            try:
+                                cmds_applied = _apply_inline_ctx_commands(con, payload, ing_cid)
+                                if cmds_applied:
+                                    print(f"[inline-cmd] Applied {len(cmds_applied)} ctx: command(s) from {ing_cid}: {[c['type'] for c in cmds_applied]}")
+                            except Exception as ic_err:
+                                print(f"[inline-cmd] Error parsing inline commands: {ic_err}")
                         try:
                             from . import skills_library
                             hres = skills_library.harvest_from_payload(payload)
@@ -7251,7 +7887,19 @@ def ingest_chat(payload: dict = Body(...)):
         _writer_queue.put_nowait(payload)
     except queue.Full:
         raise HTTPException(503, detail="ingest queue full; retry shortly")
-    return JSONResponse({"ok": True, "queued": True, "status": "accepted"}, status_code=202)
+    resp_body: dict = {"ok": True, "queued": True, "status": "accepted"}
+    try:
+        raw_url_in = str(payload.get("url") or "").strip()
+        raw_id_in = str(payload.get("id") or payload.get("chat_id") or "").strip()
+        if raw_url_in:
+            canon_id, _, _ = canonicalize_chat_ref("", raw_url_in)
+            if canon_id:
+                resp_body["chat_id"] = canon_id
+        if "chat_id" not in resp_body and raw_id_in:
+            resp_body["chat_id"] = raw_id_in
+    except Exception:
+        pass
+    return JSONResponse(resp_body, status_code=202)
 
 
 @app.get("/api/workspaces")
@@ -7284,8 +7932,19 @@ def api_run_watchers(workspace: str = "default", con=Depends(get_con)):
     dis = cfg.get("watcher_disabled") if isinstance(cfg.get("watcher_disabled"), list) else []
     roots = {k: Path(str(v)) for k, v in ov.items() if str(v).strip()}
     res = run_all_watchers(con, roots=roots, workspace=workspace, disabled=dis)
-    _bump_rev()
-    _wake.set()
+    changed = any(
+        isinstance(v, dict)
+        and (
+            int(v.get("new") or 0) > 0
+            or int(v.get("updated") or 0) > 0
+            or int(v.get("changed") or 0) > 0
+            or int(v.get("ingested") or 0) > 0
+        )
+        for v in (res or {}).values()
+    )
+    if changed:
+        _bump_rev()
+        _wake.set()
     return {"ok": True, "watchers": res}
 
 
@@ -7313,9 +7972,58 @@ def api_set_config(body: dict = Body(...)):
             for sk in ("oauth_client_secret", "picker_api_key"):
                 if in_gs.get(sk) == "***REDACTED***" and cur_gs.get(sk):
                     in_gs[sk] = cur_gs[sk]
+        for pk in ("allowed_extension_ids", "allowed_folders", "dev_runner_enabled", "dev_runner_url"):
+            incoming.pop(pk, None)
         cur.update(incoming)
     save_config(cur)
+    _reset_allowed_extension_ids_cache()
     return {"ok": True, "config": api_get_config()}
+
+
+@app.get("/api/security/extension-ids")
+def api_get_extension_ids(request: Request):
+    if getattr(request.state, "auth_role", "") != "admin" or getattr(request.state, "share_key", None):
+        raise HTTPException(403, "Admin or local access required")
+    from .config import CONFIG_PATH
+    return {
+        "ok": True,
+        "config_path": str(CONFIG_PATH),
+        "allowed_extension_ids": _get_allowed_extension_ids(),
+        "unpinned_extension_ids": _get_unpinned_extension_ids(),
+    }
+
+
+@app.post("/api/security/pin-extension-id")
+def api_pin_extension_id(request: Request, body: dict = Body(default={})):
+    if getattr(request.state, "auth_role", "") != "admin" or getattr(request.state, "share_key", None):
+        raise HTTPException(403, "Admin or local access required")
+    origin_low = (request.headers.get("origin") or "").strip().lower()
+    if origin_low.startswith("chrome-extension://"):
+        raise HTTPException(403, "Extensions cannot pin themselves; approve from Console or data/config.json")
+    ext_id = str((body or {}).get("extension_id") or "").strip().lower()
+    if not _is_valid_extension_id(ext_id):
+        raise HTTPException(400, "Invalid Chrome extension_id (expected 32 lowercase characters a-p)")
+    from .config import CONFIG_PATH, load_config, save_config
+    cfg = load_config()
+    raw_ids = cfg.get("allowed_extension_ids")
+    allowed = [str(x).strip().lower() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else []
+    already_present = ext_id in allowed
+    if not already_present:
+        allowed.append(ext_id)
+    cfg["allowed_extension_ids"] = allowed
+    save_config(cfg)
+    _reset_allowed_extension_ids_cache()
+    _clear_unpinned_extension_id(ext_id)
+    if allowed:
+        app.state._warned_unpinned_ext_origin = False
+    return {
+        "ok": True,
+        "pinned": ext_id,
+        "already_present": already_present,
+        "config_path": str(CONFIG_PATH),
+        "allowed_extension_ids": allowed,
+        "unpinned_extension_ids": _get_unpinned_extension_ids(),
+    }
 
 
 @app.get("/api/update/check")
@@ -7466,7 +8174,7 @@ def api_fs_browse(path: str = ""):
             "dirs": [{"name": f"🏠 Home ({_P(home).name or home})", "path": home}] + roots,
         }
 
-    p = _P(os.path.expanduser(raw))
+    p = _validate_safe_dir(raw, allow_home=True)
     if not p.exists() or not p.is_dir():
         raise HTTPException(400, f"Directory not found: {raw}")
 
@@ -7789,6 +8497,23 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
                     kept_writable.append(w)
             if len(kept_writable) != len(writable_list):
                 cfg["writable_folders"] = kept_writable
+                try:
+                    from .self_dev import load_self_dev_config, save_self_dev_config
+                    sd_cfg = load_self_dev_config(ROOT)
+                    sd_w = [str(x) for x in (sd_cfg.get("writable_folders") or []) if str(x).strip()]
+                    sd_kept = []
+                    for w in sd_w:
+                        w_keys = {_norm_folder_key(w)}
+                        try:
+                            w_keys.add(_norm_folder_key(str(Path(w).expanduser().resolve())))
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                        if not (target_keys & w_keys):
+                            sd_kept.append(w)
+                    if len(sd_kept) != len(sd_w):
+                        save_self_dev_config({"writable_folders": sd_kept}, root_dir=ROOT)
+                except Exception:
+                    pass
             save_config(cfg)
         writable_keys = {_norm_folder_key(w) for w in (cfg.get("writable_folders") or []) if str(w).strip()}
         out_folders = []
@@ -7849,8 +8574,26 @@ def api_setup_folders(body: dict = Body(default={}), con=Depends(get_con)):
         cfg["writable_folders"] = kept_writable
         save_config(cfg)
         try:
-            from .self_dev import save_self_dev_config
-            save_self_dev_config({"writable_folders": kept_writable}, root_dir=ROOT)
+            from .self_dev import load_self_dev_config, save_self_dev_config
+            sd_cfg = load_self_dev_config(ROOT)
+            sd_w = [str(x) for x in (sd_cfg.get("writable_folders") or []) if str(x).strip()]
+            sd_kept: list[str] = []
+            for w in sd_w:
+                w_keys = {_norm_folder_key(w)}
+                try:
+                    w_keys.add(_norm_folder_key(str(Path(w).expanduser().resolve())))
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                if not (target_keys & w_keys):
+                    sd_kept.append(w)
+            if want_writable:
+                try:
+                    resolved_entry = str(Path(matched_entry).expanduser().resolve())
+                except (OSError, RuntimeError, ValueError):
+                    resolved_entry = matched_entry
+                if _norm_folder_key(resolved_entry) not in {_norm_folder_key(x) for x in sd_kept}:
+                    sd_kept.append(resolved_entry)
+            save_self_dev_config({"writable_folders": sd_kept}, root_dir=ROOT)
         except Exception:
             pass
         writable_keys = {_norm_folder_key(w) for w in kept_writable}
@@ -7962,7 +8705,10 @@ def api_folders_git_commit(body: dict = Body(default={})):
     raw_path = str(b.get("path") or "").strip()
     safe = _validate_safe_dir(raw_path) if raw_path else ROOT
     message = str(b.get("message") or "").strip()
-    return git_commit(safe, message=message)
+    files = b.get("files")
+    if files is not None and not isinstance(files, list):
+        return {"ok": False, "error": "files must be a list of file paths"}
+    return git_commit(safe, message=message, files=files)
 
 
 @app.post("/api/folders/git/merge")
@@ -8061,6 +8807,7 @@ async def api_import_upload(
     request: Request,
     workspace: str = "default",
     semantic_split: bool = True,
+    con=Depends(get_con),
 ):
     """Ingest one or more browser-uploaded export files (supports single file or webkitdirectory folder).
     Streams the request body to disk with incremental size enforcement and offloads parsing/import off the event loop.
@@ -8069,6 +8816,14 @@ async def api_import_upload(
     from email.parser import BytesParser
     from email.policy import default as email_default_policy
     from .importers import import_archive_path
+
+    active_db_file = ""
+    try:
+        dl = con.execute("PRAGMA database_list").fetchone()
+        if dl and len(dl) >= 3 and dl[2]:
+            active_db_file = str(dl[2])
+    except Exception:
+        active_db_file = ""
 
     max_upload_bytes = 100 * 1024 * 1024
     raw_cl = (request.headers.get("content-length") or "").strip()
@@ -8239,8 +8994,15 @@ async def api_import_upload(
             if saved == 0:
                 raise HTTPException(400, "No valid files uploaded")
 
-            worker_con = connect()
+            target_db_p = Path(active_db_file) if active_db_file else None
+            worker_con = connect(db_path=target_db_p) if target_db_p is not None else connect()
             try:
+                if target_db_p is not None and worker_con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats'"
+                ).fetchone() is None:
+                    worker_con.close()
+                    init_db(target_db_p)
+                    worker_con = connect(db_path=target_db_p)
                 return import_archive_path(extract_root, con=worker_con, workspace=workspace, semantic_split=semantic_split)
             finally:
                 worker_con.close()
@@ -8255,9 +9017,12 @@ async def api_import_upload(
 def api_export_notebooklm(
     topic_id: Optional[int] = None,
     workspace: Optional[str] = None,
+    since: Optional[str] = None,
+    role: Optional[str] = None,
     max_chars: int = 350000,
     con=Depends(get_con),
 ):
+    from .db import resolve_canvas_content
     max_chars = max(1000, min(int(max_chars or 350000), 5_000_000))
     clauses = ["1=1"]
     params = []
@@ -8267,6 +9032,14 @@ def api_export_notebooklm(
     if workspace:
         clauses.append("COALESCE(c.workspace, 'default') = ?")
         params.append(workspace)
+    if since:
+        clauses.append("COALESCE(c.updated, c.started, '') >= ?")
+        params.append(str(since).strip())
+    if role:
+        role_low = str(role).strip().lower()
+        if role_low in ("user", "assistant", "system", "tool"):
+            clauses.append("EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id AND LOWER(m.role) = ?)")
+            params.append(role_low)
     rows = con.execute(
         f"SELECT c.id, c.title, c.source, c.updated, c.url FROM chats c WHERE {' AND '.join(clauses)} ORDER BY COALESCE(c.updated, '') DESC LIMIT 200",
         tuple(params),
@@ -8279,8 +9052,10 @@ def api_export_notebooklm(
         ph = ",".join("?" for _ in batch)
         for m in con.execute(f"SELECT chat_id, role, text FROM messages WHERE chat_id IN ({ph}) ORDER BY chat_id, idx", tuple(batch)).fetchall():
             msgs_by_chat.setdefault(m["chat_id"], []).append(m)
-        for cv in con.execute(f"SELECT chat_id, title, content FROM canvases WHERE chat_id IN ({ph})", tuple(batch)).fetchall():
-            cvs_by_chat.setdefault(cv["chat_id"], []).append(cv)
+        for cv in con.execute(f"SELECT chat_id, title, file_path, content FROM canvases WHERE chat_id IN ({ph})", tuple(batch)).fetchall():
+            cvs_by_chat.setdefault(cv["chat_id"], []).append(
+                {"title": cv["title"], "content": resolve_canvas_content(cv["file_path"], cv["content"])}
+            )
 
     parts = []
     part_idx = 1
@@ -8402,12 +9177,12 @@ def _reject_cross_origin_mutating_get(request: Request) -> None:
 
 
 @app.get("/api/doctor")
-def api_doctor(request: Request, fix: bool = False, auto_fix: bool = False, dry_run: bool = True):
+def api_doctor(request: Request, fix: bool = False, auto_fix: bool = False, dry_run: bool = True, deep: bool = False):
     if (fix or auto_fix) and not dry_run:
         _reject_cross_origin_mutating_get(request)
     from .env_doctor import EnvironmentDoctor
     doc = EnvironmentDoctor(DB_PATH, ROOT)
-    res = doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose()
+    res = doc.repair(dry_run=dry_run) if (fix or auto_fix) else doc.diagnose(deep=deep)
     if isinstance(res, dict):
         try:
             from .ram_telemetry import get_ram_summary
@@ -8486,6 +9261,9 @@ _OPEN_TABS_CMD_QUEUE: deque[dict[str, Any]] = deque(maxlen=64)
 
 def _enrich_open_tabs_with_db(con, tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
+    lookup_ids: set[str] = set()
+    lookup_urls: set[str] = set()
+    staged: list[tuple[dict[str, Any], str, str, str]] = []
     for raw in tabs:
         if not isinstance(raw, dict):
             continue
@@ -8498,28 +9276,64 @@ def _enrich_open_tabs_with_db(con, tabs: list[dict[str, Any]]) -> list[dict[str,
             "title": str(raw.get("title") or "").strip(),
             "url": url,
             "active": bool(raw.get("active")),
+            "discarded": bool(raw.get("discarded")),
+            "frozen": bool(raw.get("frozen")),
+            "status": str(raw.get("status") or "").strip(),
+            "is_ai": bool(raw.get("is_ai", raw.get("is_ai_chat", False))),
+            "is_ai_chat": bool(raw.get("is_ai_chat", raw.get("is_ai", False))),
             "group_id": int(raw.get("group_id")) if isinstance(raw.get("group_id"), (int, float)) else -1,
+            "group_title": str(raw.get("group_title") or "").strip()[:60],
+            "group_color": str(raw.get("group_color") or "").strip().lower()[:20],
+            "group_collapsed": bool(raw.get("group_collapsed", False)),
             "chat_id": str(raw.get("chat_id") or "").strip(),
             "source": str(raw.get("source") or "").strip(),
         }
+        canon_id, norm_url = "", ""
         try:
             canon_id, norm_url, src = canonicalize_chat_ref(url=url)
             if src and not tab_rec["source"]:
                 tab_rec["source"] = str(src)
-            row = con.execute(
-                "SELECT id, title, source FROM chats WHERE id=? OR url=? OR url=? LIMIT 1",
-                (canon_id, norm_url, url),
-            ).fetchone()
-            if row:
-                tab_rec["chat_id"] = str(row["id"] or "")
-                if not tab_rec["title"]:
-                    tab_rec["title"] = str(row["title"] or "")
-                if not tab_rec["source"]:
-                    tab_rec["source"] = str(row["source"] or "")
-            elif canon_id and not tab_rec["chat_id"]:
-                tab_rec["chat_id"] = canon_id
+            if canon_id:
+                lookup_ids.add(canon_id)
+            if norm_url:
+                lookup_urls.add(norm_url)
+            lookup_urls.add(url)
         except Exception:
             pass
+        staged.append((tab_rec, canon_id, norm_url, url))
+
+    by_id: dict[str, Any] = {}
+    by_url: dict[str, Any] = {}
+    try:
+        id_list = list(lookup_ids)
+        for off in range(0, len(id_list), 500):
+            batch = id_list[off : off + 500]
+            ph = ",".join("?" for _ in batch)
+            for r in con.execute(f"SELECT id, url, title, source FROM chats WHERE id IN ({ph})", tuple(batch)).fetchall():
+                by_id[str(r["id"] or "")] = r
+                if r["url"]:
+                    by_url[str(r["url"])] = r
+        url_list = [u for u in lookup_urls if u not in by_url]
+        for off in range(0, len(url_list), 500):
+            batch = url_list[off : off + 500]
+            ph = ",".join("?" for _ in batch)
+            for r in con.execute(f"SELECT id, url, title, source FROM chats WHERE url IN ({ph})", tuple(batch)).fetchall():
+                by_id[str(r["id"] or "")] = r
+                if r["url"]:
+                    by_url[str(r["url"])] = r
+    except Exception:
+        pass
+
+    for tab_rec, canon_id, norm_url, url in staged:
+        row = by_id.get(canon_id) or by_url.get(norm_url) or by_url.get(url)
+        if row:
+            tab_rec["chat_id"] = str(row["id"] or "")
+            if not tab_rec["title"]:
+                tab_rec["title"] = str(row["title"] or "")
+            if not tab_rec["source"]:
+                tab_rec["source"] = str(row["source"] or "")
+        elif canon_id and not tab_rec["chat_id"]:
+            tab_rec["chat_id"] = canon_id
         enriched.append(tab_rec)
     return enriched
 
@@ -8540,6 +9354,63 @@ def api_set_open_tabs(payload: dict = Body(...)):
         _OPEN_TABS_STATE["tabs"] = tabs
         _OPEN_TABS_STATE["updated_at"] = now
     return {"ok": True, "count": len(tabs), "updated_at": now, "tabs": tabs}
+
+
+@app.get("/tabs", response_class=HTMLResponse)
+def page_tabs():
+    """Serve the Virtual Tab Landscape tool directly inside the Chat Context app."""
+    p = ROOT / "ui" / "tabs.html"
+    if not p.is_file():
+        return HTMLResponse("<h1>ui/tabs.html not found</h1>", status_code=404)
+    return HTMLResponse(p.read_text(encoding="utf-8"))
+
+
+@app.post("/api/tabs/open-popup")
+def api_tabs_open_popup(request: Request):
+    """Focus or open Virtual Tab Landscape (/tabs) in a standalone desktop window (local-only)."""
+    client_host = request.client.host if request.client else ""
+    forwarded = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("x-forwarded-host")
+        or request.headers.get("x-forwarded-proto")
+        or request.headers.get("via")
+        or request.headers.get("forwarded")
+    )
+    is_local = client_host in ("127.0.0.1", "::1", "testclient") and not forwarded
+    if not is_local:
+        raise HTTPException(403, "Popup launcher is local-only")
+
+    title = "Virtual Tab Landscape"
+    port = request.url.port or 8767
+    url = f"http://127.0.0.1:{port}/tabs"
+    try:
+        from .control_panel import (
+            focus_standalone_window_win32,
+            get_ui_window_mode,
+            open_app_popup,
+        )
+
+        # Single-window invariant (ADR #4): focus existing window before spawning a new one.
+        if focus_standalone_window_win32(title):
+            return {"ok": True, "focused": True, "url": url, "title": title}
+
+        cur_mode = get_ui_window_mode(ROOT)
+        # Explicit Pop Out always launches a standalone window (never a regular browser tab).
+        eff_mode = "app_shared" if cur_mode == "browser" else cur_mode
+        open_app_popup(url, width=1360, height=860, title=title, mode=eff_mode)
+
+        def _bring_front() -> None:
+            for delay in (0.7, 1.0, 1.6):
+                time.sleep(delay)
+                if focus_standalone_window_win32(title):
+                    break
+
+        threading.Thread(target=_bring_front, name="cc-focus-tabs-popup", daemon=True).start()
+        return {"ok": True, "focused": False, "mode": eff_mode, "url": url, "title": title}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
 
 
 @app.get("/api/open-tabs")
@@ -8611,6 +9482,1240 @@ def api_focus_open_tab(payload: dict = Body(...)):
     return {"ok": True, "queued": cmd, "tab": matched}
 
 
+@app.post("/api/open-tabs/command")
+def api_open_tabs_command(payload: dict = Body(...)):
+    """Queue a browser tab management command: focus, close, close_window, open, move, group, ungroup, toggle_group, undo, refresh, or insert-only handover."""
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in ("focus", "close", "close_window", "open", "move", "group", "ungroup", "toggle_group", "discard", "undo", "refresh", "reload_extension", "handover"):
+        return JSONResponse({"ok": False, "error": f"Unsupported action: {action!r}"}, status_code=400)
+
+    cmd: dict[str, Any] = {"action": action}
+    if action == "open":
+        url = str(payload.get("url") or "").strip()
+        if not url:
+            return JSONResponse({"ok": False, "error": "url is required for action='open'"}, status_code=400)
+        cmd["url"] = url
+        cmd["active"] = bool(payload.get("active", True))
+        if payload.get("window_id") is not None:
+            cmd["window_id"] = payload.get("window_id")
+        if payload.get("discard"):
+            cmd["discard"] = True
+    elif action == "close_window":
+        if payload.get("window_id") is None:
+            return JSONResponse({"ok": False, "error": "window_id is required for action='close_window'"}, status_code=400)
+        cmd["window_id"] = int(payload["window_id"])
+    elif action == "toggle_group":
+        if payload.get("group_id") is not None:
+            cmd["group_id"] = int(payload["group_id"])
+        if payload.get("window_id") is not None:
+            cmd["window_id"] = int(payload["window_id"])
+        if payload.get("title"):
+            cmd["title"] = str(payload["title"]).strip()[:60]
+        if cmd.get("group_id") is None and not (cmd.get("window_id") is not None and cmd.get("title")):
+            return JSONResponse({"ok": False, "error": "group_id or (window_id + title) is required for toggle_group"}, status_code=400)
+        cmd["collapsed"] = bool(payload.get("collapsed", True))
+    elif action == "undo":
+        uf = str(payload.get("undo_action") or "").strip().lower()
+        if uf in ("close", "move", "group"):
+            cmd["undo_action"] = uf
+    elif action in ("refresh", "reload_extension"):
+        pass
+    elif action == "handover":
+        text = str(payload.get("text") or "")
+        if not text:
+            return JSONResponse({"ok": False, "error": "text is required for action='handover'"}, status_code=400)
+        return api_handover_open_tab(payload)
+    else:
+        raw_ids = payload.get("tab_ids")
+        tab_ids = [int(x) for x in raw_ids if x is not None] if isinstance(raw_ids, list) else []
+        if payload.get("tab_id") is not None and not tab_ids:
+            tab_ids = [int(payload.get("tab_id"))]
+        if not tab_ids:
+            return JSONResponse({"ok": False, "error": "tab_id or tab_ids is required"}, status_code=400)
+        if action == "focus":
+            cmd["tab_id"] = tab_ids[0]
+            if payload.get("window_id") is not None:
+                cmd["window_id"] = payload.get("window_id")
+        else:
+            cmd["tab_ids"] = tab_ids
+            if action in ("move", "group") and payload.get("window_id") is not None:
+                cmd["window_id"] = int(payload.get("window_id"))
+            if action == "move":
+                if payload.get("index") is not None:
+                    cmd["index"] = int(payload.get("index"))
+                if payload.get("ungroup"):
+                    cmd["ungroup"] = True
+                if payload.get("group_id") is not None:
+                    cmd["group_id"] = int(payload.get("group_id"))
+                if payload.get("group_title"):
+                    cmd["group_title"] = str(payload.get("group_title")).strip()[:60]
+                if payload.get("group_color"):
+                    cmd["group_color"] = _normalize_ghost_color(payload.get("group_color"))
+                if "group_collapsed" in payload:
+                    cmd["group_collapsed"] = bool(payload.get("group_collapsed"))
+            if action == "group":
+                if payload.get("group_id") is not None:
+                    cmd["group_id"] = int(payload.get("group_id"))
+                if payload.get("title"):
+                    cmd["title"] = str(payload.get("title")).strip()[:60]
+                if payload.get("color"):
+                    cmd["color"] = _normalize_ghost_color(payload.get("color"))
+                if "collapsed" in payload:
+                    cmd["collapsed"] = bool(payload.get("collapsed"))
+
+    with _OPEN_TABS_LOCK:
+        _OPEN_TABS_CMD_QUEUE.append(cmd)
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "queued": cmd}
+
+
+_SAVED_WINDOWS_LOCK = threading.Lock()
+_SAVED_WINDOWS_PATH = ROOT / "data" / "saved_windows.json"
+
+
+def _load_saved_windows() -> list[dict[str, Any]]:
+    try:
+        if not _SAVED_WINDOWS_PATH.is_file():
+            return []
+        raw = json.loads(_SAVED_WINDOWS_PATH.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _write_saved_windows(items: list[dict[str, Any]]) -> None:
+    _SAVED_WINDOWS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _SAVED_WINDOWS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(_SAVED_WINDOWS_PATH)
+
+
+@app.get("/api/open-tabs/windows")
+def api_list_saved_windows():
+    """List saved/compacted browser window snapshots stored in data/saved_windows.json."""
+    with _SAVED_WINDOWS_LOCK:
+        items = _load_saved_windows()
+    return {"ok": True, "count": len(items), "windows": items, "path": str(_SAVED_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/windows/save")
+def api_save_open_window(payload: dict = Body(...)):
+    """Save a live window's tabs to data/saved_windows.json, optionally closing the window afterward."""
+    raw_wid = payload.get("window_id")
+    if raw_wid is None:
+        return JSONResponse({"ok": False, "error": "window_id is required"}, status_code=400)
+    wid = int(raw_wid)
+    name = str(payload.get("name") or f"Window {wid}").strip()[:100]
+    project = str(payload.get("project") or "").strip()[:80]
+    close_after = bool(payload.get("close", False))
+
+    with _OPEN_TABS_LOCK:
+        live_tabs = [t for t in (_OPEN_TABS_STATE.get("tabs") or []) if str(t.get("window_id")) == str(wid)]
+    if not live_tabs:
+        return JSONResponse({"ok": False, "error": f"No open AI tabs found for window_id={wid}"}, status_code=404)
+
+    snap_tabs = [
+        {
+            "url": str(t.get("url") or ""),
+            "title": str(t.get("title") or ""),
+            "chat_id": str(t.get("chat_id") or ""),
+            "source": str(t.get("source") or ""),
+            "group_id": int(t.get("group_id", -1)) if isinstance(t.get("group_id"), (int, float)) else -1,
+            "group_title": str(t.get("group_title") or ""),
+            "group_color": str(t.get("group_color") or ""),
+            "group_collapsed": bool(t.get("group_collapsed", False)),
+        }
+        for t in live_tabs
+        if t.get("url")
+    ]
+    if not snap_tabs:
+        return JSONResponse({"ok": False, "error": f"No savable tab URLs for window_id={wid}"}, status_code=400)
+
+    snapshot_id = f"win_{int(time.time())}_{wid}"
+    record = {
+        "snapshot_id": snapshot_id,
+        "window_id": wid,
+        "name": name,
+        "project": project,
+        "saved_at": time.time(),
+        "tab_count": len(snap_tabs),
+        "tabs": snap_tabs,
+    }
+    with _SAVED_WINDOWS_LOCK:
+        items = _load_saved_windows()
+        items.append(record)
+        _write_saved_windows(items)
+
+    closed_queued = False
+    if close_after:
+        with _OPEN_TABS_LOCK:
+            _OPEN_TABS_CMD_QUEUE.append({"action": "close_window", "window_id": wid})
+            _OPEN_TABS_EVENT.set()
+            closed_queued = True
+
+    return {"ok": True, "snapshot": record, "closed_queued": closed_queued, "path": str(_SAVED_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/windows/restore")
+def api_restore_saved_window(payload: dict = Body(...)):
+    """Queue restore_window command to reopen a saved window snapshot in Chrome."""
+    sid = str(payload.get("snapshot_id") or "").strip()
+    if not sid:
+        return JSONResponse({"ok": False, "error": "snapshot_id is required"}, status_code=400)
+    delete_after = bool(payload.get("delete", False))
+
+    with _SAVED_WINDOWS_LOCK:
+        items = _load_saved_windows()
+        match = next((w for w in items if str(w.get("snapshot_id")) == sid), None)
+        if not match:
+            return JSONResponse({"ok": False, "error": f"Saved window not found: {sid}"}, status_code=404)
+        if delete_after:
+            items = [w for w in items if str(w.get("snapshot_id")) != sid]
+            _write_saved_windows(items)
+
+    cmd = {
+        "action": "restore_window",
+        "snapshot_id": sid,
+        "tabs": list(match.get("tabs") or []),
+        "focused": bool(payload.get("focused", True)),
+    }
+    with _OPEN_TABS_LOCK:
+        _OPEN_TABS_CMD_QUEUE.append(cmd)
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "queued": {"action": "restore_window", "snapshot_id": sid, "tab_count": len(cmd["tabs"])}, "deleted": delete_after}
+
+
+@app.delete("/api/open-tabs/windows/{snapshot_id}")
+def api_delete_saved_window(snapshot_id: str):
+    """Delete a saved window snapshot from data/saved_windows.json."""
+    sid = str(snapshot_id or "").strip()
+    with _SAVED_WINDOWS_LOCK:
+        items = _load_saved_windows()
+        remaining = [w for w in items if str(w.get("snapshot_id")) != sid]
+        if len(remaining) == len(items):
+            return JSONResponse({"ok": False, "error": f"Saved window not found: {sid}"}, status_code=404)
+        _write_saved_windows(remaining)
+    return {"ok": True, "deleted": sid, "remaining": len(remaining)}
+
+
+_GHOST_WINDOWS_LOCK = threading.Lock()
+_GHOST_WINDOWS_PATH = ROOT / "data" / "ghost_windows.json"
+_ALLOWED_TAB_GROUP_COLORS = {"grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"}
+
+
+def _load_ghost_windows(*, strict: bool = False) -> list[dict[str, Any]]:
+    if not _GHOST_WINDOWS_PATH.is_file():
+        return []
+    try:
+        raw = json.loads(_GHOST_WINDOWS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            if strict:
+                raise ValueError("ghost_windows.json root is not a list")
+            return []
+        return raw
+    except Exception:
+        if strict:
+            raise
+        return []
+
+
+def _write_ghost_windows(items: list[dict[str, Any]]) -> None:
+    import tempfile
+    _GHOST_WINDOWS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(_GHOST_WINDOWS_PATH.parent),
+        prefix=f".{_GHOST_WINDOWS_PATH.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(items, indent=2, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(_GHOST_WINDOWS_PATH))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+_UNDO_STATUS_LOCK = threading.Lock()
+_UNDO_STATUS_STATE: dict[str, Any] = {
+    "seq": 0,
+    "ok": None,
+    "action": "",
+    "restored_count": 0,
+    "failed_count": 0,
+    "remaining_stack": 0,
+    "message": "",
+    "error": "",
+    "ts": 0.0,
+}
+
+
+@app.post("/api/open-tabs/undo-result")
+def api_post_open_tabs_undo_result(payload: dict = Body(...)):
+    """Record the outcome of background.js executing an undo command for live UI feedback."""
+    with _UNDO_STATUS_LOCK:
+        seq = int(_UNDO_STATUS_STATE.get("seq") or 0) + 1
+        _UNDO_STATUS_STATE.update({
+            "seq": seq,
+            "ok": bool(payload.get("ok", False)),
+            "action": str(payload.get("action") or "")[:40],
+            "restored_count": int(payload.get("restored_count") or 0),
+            "failed_count": int(payload.get("failed_count") or 0),
+            "remaining_stack": int(payload.get("remaining_stack") or 0),
+            "message": str(payload.get("message") or "")[:240],
+            "error": str(payload.get("error") or "")[:240],
+            "ts": time.time(),
+        })
+        snap = dict(_UNDO_STATUS_STATE)
+    return {"ok": True, "status": snap}
+
+
+@app.get("/api/open-tabs/undo-status")
+def api_get_open_tabs_undo_status():
+    """Return the latest undo command execution status reported by background.js."""
+    with _UNDO_STATUS_LOCK:
+        snap = dict(_UNDO_STATUS_STATE)
+    return {"ok": True, **snap}
+
+
+def _slug_subgroup_id(raw: Any) -> str:
+    s = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-_")
+    return s[:60]
+
+
+def _normalize_ghost_subgroup(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or raw.get("name") or raw.get("id") or "").strip()[:60]
+    sid = _slug_subgroup_id(raw.get("id") or title)
+    if not sid:
+        return None
+    return {
+        "id": sid,
+        "title": title or sid,
+        "color": _normalize_ghost_color(raw.get("color") or "cyan"),
+        "collapsed": bool(raw.get("collapsed", False)),
+        "compacted": bool(raw.get("compacted", False)),
+    }
+
+
+def _normalize_ghost_subgroups(raw_list: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        ns = _normalize_ghost_subgroup(item)
+        if not ns or ns["id"] in seen:
+            continue
+        seen.add(ns["id"])
+        out.append(ns)
+    return out
+
+
+def _ghost_match_key(raw_url: str, chat_id: str = "") -> str:
+    if chat_id:
+        return f"chat:{str(chat_id).strip().lower()}"
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"gemini\.google\.com/(?:u/\d+/)?app/([a-zA-Z0-9_-]{8,})", s, re.I)
+    if m:
+        return f"chat:gemini-{m.group(1).lower()}"
+    m = re.search(r"chat(?:gpt\.com|\.openai\.com)/c/([a-zA-Z0-9_-]{8,})", s, re.I)
+    if m:
+        return f"chat:chatgpt-{m.group(1).lower()}"
+    m = re.search(r"claude\.ai/chat/([a-zA-Z0-9_-]{8,})", s, re.I)
+    if m:
+        return f"chat:claude-{m.group(1).lower()}"
+    m = re.search(r"notebook(?:lm)?\.google\.com/notebook/([a-zA-Z0-9_-]{8,})", s, re.I)
+    if m:
+        return f"chat:notebooklm-{m.group(1).lower()}"
+    try:
+        from urllib.parse import parse_qsl, urlparse
+        u = urlparse(s)
+        drop = {"google_abuse", "fbclid", "gclid", "sxsrf", "sca_esv", "screen_view_count", "pli", "pageid"}
+        kept = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if not k.lower().startswith("utm_") and k.lower() not in drop]
+        kept.sort()
+        qs = "&".join(f"{k}={v}" for k, v in kept)
+        path = u.path or ""
+        if re.search(r"(^|\.)(docs|drive)\.google\.com$", u.netloc or "", re.I):
+            path = re.sub(r"^(\/(?:document|spreadsheets|presentation|drive))\/u\/\d+(\/|$)", r"\1\2", path, flags=re.I)
+        if len(path) > 1 and path.endswith("/"):
+            path = path[:-1]
+        frag = f"#{u.fragment}" if u.fragment.startswith("/") else ""
+        return f"url:{u.scheme.lower()}://{u.netloc.lower()}{path}{('?' + qs) if qs else ''}{frag}"
+    except Exception:
+        return f"url:{s.lower()}"
+
+
+def _normalize_ghost_tab(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    url = str(raw.get("url") or "").strip()
+    if not url or not re.match(r"^https?://", url, re.I):
+        return None
+    raw_tid = raw.get("tab_id")
+    tab_id: int | None = None
+    if isinstance(raw_tid, int) and not isinstance(raw_tid, bool):
+        tab_id = raw_tid
+    elif isinstance(raw_tid, str) and raw_tid.isdigit():
+        tab_id = int(raw_tid)
+    return {
+        "url": url,
+        "title": str(raw.get("title") or url).strip()[:300],
+        "chat_id": str(raw.get("chat_id") or "").strip()[:120],
+        "tab_id": tab_id,
+        "source": str(raw.get("source") or "").strip()[:60],
+        "dup_key": str(raw.get("dup_key") or "").strip()[:1500],
+        "is_ai": bool(raw.get("is_ai", raw.get("is_ai_chat", False))),
+        "sub_group": _slug_subgroup_id(raw.get("sub_group") or ""),
+    }
+
+
+def _normalize_ghost_mode(raw: Any, default: str = "active") -> str:
+    m = str(raw or default).strip().lower()
+    return m if m in ("active", "preview") else default
+
+
+def _normalize_ghost_color(raw: Any) -> str:
+    c = str(raw or "blue").strip().lower()
+    return c if c in _ALLOWED_TAB_GROUP_COLORS else "blue"
+
+
+@app.get("/api/open-tabs/ghosts")
+def api_list_ghost_windows():
+    """List persistent active ghost windows stored in data/ghost_windows.json."""
+    with _GHOST_WINDOWS_LOCK:
+        items = _load_ghost_windows(strict=False)
+    return {"ok": True, "count": len(items), "ghosts": items, "path": str(_GHOST_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/ghosts/apply")
+def api_apply_ghost_window(payload: dict = Body(...)):
+    """Persist an active ghost window image and queue opening/moving/grouping its tabs in Chrome."""
+    raw_gid = str(payload.get("ghost_id") or "").strip()
+    if not raw_gid:
+        return JSONResponse({"ok": False, "error": "ghost_id is required"}, status_code=400)
+    ghost_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_gid)[:80]
+    title = str(payload.get("title") or ghost_id).strip()[:100]
+    color = _normalize_ghost_color(payload.get("color"))
+    force_new_window = bool(payload.get("force_new_window", False))
+
+    raw_tabs = payload.get("tabs")
+    norm_tabs: list[dict[str, Any]] = []
+    if isinstance(raw_tabs, list):
+        for rt in raw_tabs:
+            nt = _normalize_ghost_tab(rt)
+            if nt:
+                norm_tabs.append(nt)
+
+    now = time.time()
+    target_window_id: int | None = None
+    raw_twid = payload.get("target_window_id")
+    if isinstance(raw_twid, int) and not isinstance(raw_twid, bool):
+        target_window_id = raw_twid
+    elif isinstance(raw_twid, str) and raw_twid.isdigit():
+        target_window_id = int(raw_twid)
+
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            existing = next((g for g in items if str(g.get("ghost_id")) == ghost_id), None)
+            if not norm_tabs and existing:
+                norm_tabs = list(existing.get("tabs") or [])
+            if not norm_tabs:
+                return JSONResponse({"ok": False, "error": "At least one http(s) tab is required"}, status_code=400)
+            if existing is None:
+                norm_sgs = _normalize_ghost_subgroups(payload.get("sub_groups"))
+                record: dict[str, Any] = {
+                    "ghost_id": ghost_id,
+                    "project_key": str(payload.get("project_key") or "").strip()[:60],
+                    "title": title,
+                    "color": color,
+                    "mode": "active",
+                    "window_id": target_window_id if not force_new_window else None,
+                    "created_at": now,
+                    "updated_at": now,
+                    "last_applied_at": now,
+                    "sub_groups": norm_sgs,
+                    "tabs": norm_tabs,
+                }
+                items.append(record)
+            else:
+                if target_window_id is None and not force_new_window and existing.get("window_id") is not None:
+                    try:
+                        target_window_id = int(existing["window_id"])
+                    except (TypeError, ValueError):
+                        target_window_id = None
+                existing["title"] = title
+                existing["color"] = color
+                existing["mode"] = "active"
+                if payload.get("project_key"):
+                    existing["project_key"] = str(payload.get("project_key")).strip()[:60]
+                if "sub_groups" in payload and isinstance(payload.get("sub_groups"), list):
+                    norm_sgs = _normalize_ghost_subgroups(payload.get("sub_groups"))
+                    existing["sub_groups"] = norm_sgs
+                else:
+                    norm_sgs = _normalize_ghost_subgroups(existing.get("sub_groups"))
+                existing["tabs"] = norm_tabs
+                existing["updated_at"] = now
+                existing["last_applied_at"] = now
+                if force_new_window:
+                    existing["window_id"] = None
+                record = dict(existing)
+            _write_ghost_windows(items)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to persist ghost window: {exc}"}, status_code=500)
+
+    cmd = {
+        "action": "apply_ghost_window",
+        "ghost_id": ghost_id,
+        "title": title,
+        "color": color,
+        "target_window_id": None if force_new_window else target_window_id,
+        "force_new_window": force_new_window,
+        "sub_groups": norm_sgs,
+        "tabs": norm_tabs,
+    }
+    with _OPEN_TABS_LOCK:
+        _OPEN_TABS_CMD_QUEUE.append(cmd)
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "ghost": record, "queued": {"action": "apply_ghost_window", "ghost_id": ghost_id, "tab_count": len(norm_tabs)}}
+
+
+@app.post("/api/open-tabs/ghosts/save")
+def api_save_ghost_window(payload: dict = Body(...)):
+    """Create or update a persistent active ghost window record without dispatching a browser command."""
+    raw_gid = str(payload.get("ghost_id") or "").strip()
+    if not raw_gid:
+        return JSONResponse({"ok": False, "error": "ghost_id is required"}, status_code=400)
+    ghost_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_gid)[:80]
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            existing = next((g for g in items if str(g.get("ghost_id")) == ghost_id), None)
+            if existing is None:
+                raw_tabs = payload.get("tabs") if isinstance(payload.get("tabs"), list) else []
+                norm_tabs = [nt for rt in raw_tabs if (nt := _normalize_ghost_tab(rt))]
+                raw_wid = payload.get("window_id")
+                wid = int(raw_wid) if isinstance(raw_wid, int) and not isinstance(raw_wid, bool) else None
+                record: dict[str, Any] = {
+                    "ghost_id": ghost_id,
+                    "project_key": str(payload.get("project_key") or "").strip()[:60],
+                    "title": str(payload.get("title") or ghost_id).strip()[:100],
+                    "color": _normalize_ghost_color(payload.get("color")),
+                    "mode": _normalize_ghost_mode(payload.get("mode"), "active"),
+                    "window_id": wid,
+                    "created_at": now,
+                    "updated_at": now,
+                    "last_applied_at": None,
+                    "sub_groups": _normalize_ghost_subgroups(payload.get("sub_groups")),
+                    "tabs": norm_tabs,
+                }
+                items.append(record)
+            else:
+                if "title" in payload and str(payload.get("title") or "").strip():
+                    existing["title"] = str(payload["title"]).strip()[:100]
+                if "color" in payload:
+                    existing["color"] = _normalize_ghost_color(payload.get("color"))
+                if "mode" in payload:
+                    existing["mode"] = _normalize_ghost_mode(payload.get("mode"), existing.get("mode") or "active")
+                if "project_key" in payload:
+                    existing["project_key"] = str(payload.get("project_key") or "").strip()[:60]
+                if "sub_groups" in payload and isinstance(payload.get("sub_groups"), list):
+                    existing["sub_groups"] = _normalize_ghost_subgroups(payload.get("sub_groups"))
+                if "window_id" in payload:
+                    rw = payload.get("window_id")
+                    if rw is None:
+                        existing["window_id"] = None
+                    elif isinstance(rw, int) and not isinstance(rw, bool):
+                        existing["window_id"] = rw
+                    elif isinstance(rw, str) and rw.isdigit():
+                        existing["window_id"] = int(rw)
+                if "tabs" in payload and isinstance(payload.get("tabs"), list):
+                    existing["tabs"] = [nt for rt in payload["tabs"] if (nt := _normalize_ghost_tab(rt))]
+                existing["updated_at"] = now
+                record = dict(existing)
+            _write_ghost_windows(items)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to save ghost window: {exc}"}, status_code=500)
+    return {"ok": True, "ghost": record, "path": str(_GHOST_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/ghosts/save-batch")
+def api_save_ghost_windows_batch(payload: dict = Body(...)):
+    """Atomically persist preview ghost windows without touching any active ghost records."""
+    raw_ghosts = payload.get("ghosts")
+    if not isinstance(raw_ghosts, list):
+        return JSONResponse({"ok": False, "error": "ghosts list is required"}, status_code=400)
+    replace_previews = bool(payload.get("replace_previews", False))
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            active_items = [g for g in items if _normalize_ghost_mode(g.get("mode"), "active") == "active"]
+            active_ids = {str(g.get("ghost_id")) for g in active_items}
+            if replace_previews:
+                prev_map: dict[str, dict[str, Any]] = {}
+                next_items = list(active_items)
+            else:
+                prev_map = {
+                    str(g.get("ghost_id")): g
+                    for g in items
+                    if _normalize_ghost_mode(g.get("mode"), "active") == "preview"
+                }
+                next_items = list(items)
+            by_id = {str(g.get("ghost_id")): g for g in next_items}
+            saved_count = 0
+            for rg in raw_ghosts:
+                if not isinstance(rg, dict):
+                    continue
+                raw_gid = str(rg.get("ghost_id") or "").strip()
+                if not raw_gid:
+                    continue
+                gid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_gid)[:80]
+                if gid in active_ids:
+                    continue
+                norm_tabs = [nt for rt in (rg.get("tabs") or []) if (nt := _normalize_ghost_tab(rt))]
+                prev_rec = prev_map.get(gid) or {}
+                norm_sgs = (
+                    _normalize_ghost_subgroups(rg.get("sub_groups"))
+                    if isinstance(rg.get("sub_groups"), list)
+                    else _normalize_ghost_subgroups(prev_rec.get("sub_groups"))
+                )
+                rec = {
+                    "ghost_id": gid,
+                    "project_key": str(rg.get("project_key") or "").strip()[:60],
+                    "merge_into_ghost_id": str(rg.get("merge_into_ghost_id") or "").strip()[:80],
+                    "title": str(rg.get("title") or gid).strip()[:100],
+                    "color": _normalize_ghost_color(rg.get("color")),
+                    "mode": "preview",
+                    "window_id": None,
+                    "created_at": float(prev_rec.get("created_at") or now),
+                    "updated_at": now,
+                    "last_applied_at": None,
+                    "sub_groups": norm_sgs,
+                    "tabs": norm_tabs,
+                }
+                if gid in by_id:
+                    by_id[gid].update(rec)
+                else:
+                    next_items.append(rec)
+                    by_id[gid] = rec
+                saved_count += 1
+            _write_ghost_windows(next_items)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to batch-save preview ghosts: {exc}"}, status_code=500)
+    return {"ok": True, "saved_count": saved_count, "total": len(next_items), "path": str(_GHOST_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/ghosts/{ghost_id}/bound")
+def api_bind_ghost_window(ghost_id: str, payload: dict = Body(...)):
+    """Record the Chrome window_id and live tab_ids after background.js executes apply_ghost_window."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    raw_wid = payload.get("window_id")
+    if isinstance(raw_wid, bool) or raw_wid is None:
+        return JSONResponse({"ok": False, "error": "window_id is required"}, status_code=400)
+    try:
+        wid = int(raw_wid)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "window_id must be an integer"}, status_code=400)
+
+    tab_id_map = payload.get("tab_id_map") if isinstance(payload.get("tab_id_map"), dict) else {}
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            match = next((g for g in items if str(g.get("ghost_id")) == gid), None)
+            if not match:
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            only_if_window_unset = bool(payload.get("only_if_window_unset", False))
+            if not only_if_window_unset or match.get("window_id") is None:
+                match["window_id"] = wid
+            if not only_if_window_unset:
+                match["mode"] = "active"
+            match["updated_at"] = now
+            match["last_applied_at"] = now
+            match["last_moved_count"] = int(payload.get("moved_count") or 0)
+            match["last_opened_count"] = int(payload.get("opened_count") or 0)
+            match["last_discarded_count"] = int(payload.get("discarded_count") or 0)
+            if tab_id_map:
+                for t in match.get("tabs") or []:
+                    dk = str(t.get("dup_key") or "")
+                    u = str(t.get("url") or "")
+                    ck = _ghost_match_key(u, str(t.get("chat_id") or ""))
+                    new_tid = tab_id_map.get(ck) if ck else None
+                    if new_tid is None and dk:
+                        new_tid = tab_id_map.get(dk)
+                    if new_tid is None:
+                        new_tid = tab_id_map.get(u)
+                    if isinstance(new_tid, int) and not isinstance(new_tid, bool):
+                        t["tab_id"] = new_tid
+            _write_ghost_windows(items)
+            record = dict(match)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to bind ghost window: {exc}"}, status_code=500)
+    return {"ok": True, "ghost": record}
+
+
+def _tabs_to_ghost_roster_and_subgroups(raw_tabs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert live or saved-window tabs into normalized ghost tabs and sub_groups from Chrome tabGroups."""
+    sgs: list[dict[str, Any]] = []
+    sg_seen: dict[str, str] = {}
+    roster: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for t in raw_tabs:
+        if not isinstance(t, dict):
+            continue
+        url = str(t.get("url") or "").strip()
+        if not url or not re.match(r"^https?://", url, re.I):
+            continue
+        chat_id = str(t.get("chat_id") or "").strip()
+        dup_key = str(t.get("dup_key") or "").strip() or _ghost_match_key(url, chat_id)
+        dedupe_k = (dup_key or url).lower()
+        if dedupe_k in seen_keys:
+            continue
+        seen_keys.add(dedupe_k)
+        gt = str(t.get("group_title") or "").strip()[:60]
+        sg_id = ""
+        if gt:
+            sg_id = sg_seen.get(gt.lower()) or _slug_subgroup_id(gt)
+            if sg_id and gt.lower() not in sg_seen:
+                sg_seen[gt.lower()] = sg_id
+                if not any(x["id"] == sg_id for x in sgs):
+                    sgs.append({
+                        "id": sg_id,
+                        "title": gt,
+                        "color": _normalize_ghost_color(t.get("group_color") or "cyan"),
+                        "collapsed": bool(t.get("group_collapsed", False)),
+                        "compacted": False,
+                    })
+        raw_tid = t.get("tab_id")
+        tab_id = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
+        roster.append({
+            "url": url,
+            "title": str(t.get("title") or url).strip()[:300],
+            "chat_id": chat_id[:120],
+            "tab_id": tab_id,
+            "source": str(t.get("source") or "").strip()[:60],
+            "dup_key": dup_key[:1500],
+            "is_ai": bool(t.get("is_ai", t.get("is_ai_chat", False))),
+            "sub_group": sg_id,
+        })
+    return roster, sgs
+
+
+def _backup_ghost_windows(label: str = "reset") -> str:
+    if not _GHOST_WINDOWS_PATH.is_file():
+        return ""
+    bdir = ROOT / "data" / "backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    safe_lbl = re.sub(r"[^a-z0-9_-]+", "_", label.lower()).strip("_")[:24] or "reset"
+    bpath = bdir / f"ghost_windows_{ts}_{safe_lbl}.json.bak"
+    bpath.write_bytes(_GHOST_WINDOWS_PATH.read_bytes())
+    return str(bpath)
+
+
+@app.post("/api/open-tabs/ghosts/archive-window")
+def api_archive_window_as_ghost(payload: dict = Body(...)):
+    """Archive a live Chrome window directly into data/ghost_windows.json as a persistent GHOST · CLOSED card."""
+    raw_wid = payload.get("window_id")
+    if raw_wid is None or isinstance(raw_wid, bool):
+        return JSONResponse({"ok": False, "error": "window_id is required"}, status_code=400)
+    try:
+        wid = int(raw_wid)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "window_id must be an integer"}, status_code=400)
+    name = str(payload.get("name") or f"Archived Window {wid}").strip()[:100]
+    color = _normalize_ghost_color(payload.get("color") or "purple")
+    close_after = bool(payload.get("close", True))
+
+    with _OPEN_TABS_LOCK:
+        live_tabs = [t for t in (_OPEN_TABS_STATE.get("tabs") or []) if str(t.get("window_id")) == str(wid)]
+    if not live_tabs:
+        return JSONResponse({"ok": False, "error": f"No open tabs found for window_id={wid}"}, status_code=404)
+
+    roster, sgs = _tabs_to_ghost_roster_and_subgroups(live_tabs)
+    if not roster:
+        return JSONResponse({"ok": False, "error": f"No http(s) tab URLs found for window_id={wid}"}, status_code=400)
+
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:36] or str(wid)
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            existing_ids = {str(g.get("ghost_id")) for g in items}
+            base_gid = f"ghost-arch-{slug}"
+            ghost_id = base_gid if base_gid not in existing_ids else f"{base_gid}-{int(now) % 10000}"
+            record: dict[str, Any] = {
+                "ghost_id": ghost_id,
+                "project_key": slug,
+                "title": name,
+                "color": color,
+                "mode": "active",
+                "window_id": None,
+                "archived_from_window_id": wid,
+                "archived_at": now,
+                "created_at": now,
+                "updated_at": now,
+                "last_applied_at": None,
+                "sub_groups": sgs,
+                "tabs": roster,
+            }
+            items.append(record)
+            _write_ghost_windows(items)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to archive window as ghost: {exc}"}, status_code=500)
+
+    closed_queued = False
+    if close_after:
+        with _OPEN_TABS_LOCK:
+            _OPEN_TABS_CMD_QUEUE.append({"action": "close_window", "window_id": wid})
+            _OPEN_TABS_EVENT.set()
+            closed_queued = True
+    return {"ok": True, "ghost": record, "closed_queued": closed_queued, "tab_count": len(roster), "path": str(_GHOST_WINDOWS_PATH)}
+
+
+@app.post("/api/open-tabs/windows/{snapshot_id}/to-ghost")
+def api_convert_saved_window_to_ghost(snapshot_id: str, payload: dict = Body(default={})):
+    """Move a saved_windows.json snapshot into data/ghost_windows.json as a persistent GHOST · CLOSED card."""
+    sid = str(snapshot_id or "").strip()
+    if not sid:
+        return JSONResponse({"ok": False, "error": "snapshot_id is required"}, status_code=400)
+    remove_snapshot = bool((payload or {}).get("delete_snapshot", True))
+    with _SAVED_WINDOWS_LOCK:
+        saved_items = _load_saved_windows()
+        match = next((w for w in saved_items if str(w.get("snapshot_id")) == sid), None)
+        if not match:
+            return JSONResponse({"ok": False, "error": f"Saved window not found: {sid}"}, status_code=404)
+        roster, sgs = _tabs_to_ghost_roster_and_subgroups(list(match.get("tabs") or []))
+        if not roster:
+            return JSONResponse({"ok": False, "error": "Saved window has no http(s) URLs"}, status_code=400)
+        name = str((payload or {}).get("title") or match.get("name") or sid).strip()[:100]
+        color = _normalize_ghost_color((payload or {}).get("color") or "teal")
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:36] or "saved"
+        now = time.time()
+        try:
+            with _GHOST_WINDOWS_LOCK:
+                g_items = _load_ghost_windows(strict=True)
+                existing_ids = {str(g.get("ghost_id")) for g in g_items}
+                base_gid = f"ghost-arch-{slug}"
+                ghost_id = base_gid if base_gid not in existing_ids else f"{base_gid}-{int(now) % 10000}"
+                record: dict[str, Any] = {
+                    "ghost_id": ghost_id,
+                    "project_key": slug,
+                    "title": name,
+                    "color": color,
+                    "mode": "active",
+                    "window_id": None,
+                    "archived_from_window_id": match.get("window_id"),
+                    "archived_at": float(match.get("saved_at") or now),
+                    "created_at": float(match.get("saved_at") or now),
+                    "updated_at": now,
+                    "last_applied_at": None,
+                    "sub_groups": sgs,
+                    "tabs": roster,
+                }
+                g_items.append(record)
+                _write_ghost_windows(g_items)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"Failed to create ghost from snapshot: {exc}"}, status_code=500)
+        if remove_snapshot:
+            remaining = [w for w in saved_items if str(w.get("snapshot_id")) != sid]
+            _write_saved_windows(remaining)
+    return {"ok": True, "ghost": record, "deleted_snapshot": remove_snapshot, "tab_count": len(roster)}
+
+
+@app.post("/api/open-tabs/ghosts/reset")
+def api_reset_ghost_windows(payload: dict = Body(default={})):
+    """Safely reset draft preview ghosts or all ghosts (with automatic backup in data/backups/). Never closes Chrome tabs."""
+    scope = str((payload or {}).get("scope") or "previews").strip().lower()
+    if scope not in ("previews", "all"):
+        return JSONResponse({"ok": False, "error": f"Unsupported scope: {scope!r}. Use 'previews' or 'all'."}, status_code=400)
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            backup_path = _backup_ghost_windows(f"reset_{scope}") if items else ""
+            if scope == "previews":
+                remaining = [g for g in items if _normalize_ghost_mode(g.get("mode"), "active") == "active"]
+            else:
+                remaining = []
+            removed = len(items) - len(remaining)
+            _write_ghost_windows(remaining)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to reset ghosts: {exc}"}, status_code=500)
+    return {"ok": True, "scope": scope, "removed": removed, "remaining": len(remaining), "backup_path": backup_path}
+
+
+@app.delete("/api/open-tabs/ghosts/{ghost_id}")
+def api_delete_ghost_window(ghost_id: str):
+    """Remove a persistent active ghost window from data/ghost_windows.json (leaves live tabs open)."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            remaining = [g for g in items if str(g.get("ghost_id")) != gid]
+            if len(remaining) == len(items):
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            _write_ghost_windows(remaining)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to delete ghost window: {exc}"}, status_code=500)
+    return {"ok": True, "deleted": gid, "remaining": len(remaining)}
+
+
+@app.post("/api/open-tabs/ghosts/{ghost_id}/subgroups")
+def api_upsert_ghost_subgroup(ghost_id: str, payload: dict = Body(...)):
+    """Create or update a sub-project tab group inside a persistent ghost window."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    ns = _normalize_ghost_subgroup(payload)
+    if not ns:
+        return JSONResponse({"ok": False, "error": "title or id is required for sub-group"}, status_code=400)
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            match = next((g for g in items if str(g.get("ghost_id")) == gid), None)
+            if not match:
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            sgs = _normalize_ghost_subgroups(match.get("sub_groups"))
+            ex = next((s for s in sgs if s["id"] == ns["id"]), None)
+            if ex is None:
+                sgs.append(ns)
+            else:
+                if "title" in payload and str(payload.get("title") or "").strip():
+                    ex["title"] = ns["title"]
+                if "color" in payload:
+                    ex["color"] = ns["color"]
+                if "collapsed" in payload:
+                    ex["collapsed"] = bool(payload.get("collapsed"))
+                if "compacted" in payload:
+                    ex["compacted"] = bool(payload.get("compacted"))
+            match["sub_groups"] = sgs
+            match["updated_at"] = now
+            _write_ghost_windows(items)
+            record = dict(match)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to save sub-group: {exc}"}, status_code=500)
+    return {"ok": True, "subgroup": ns, "ghost": record}
+
+
+@app.delete("/api/open-tabs/ghosts/{ghost_id}/subgroups/{sub_id}")
+def api_delete_ghost_subgroup(ghost_id: str, sub_id: str, delete_tabs: bool = False):
+    """Delete a sub-project tab group; returns its tabs to General unless delete_tabs=true."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    sid = _slug_subgroup_id(sub_id)
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            match = next((g for g in items if str(g.get("ghost_id")) == gid), None)
+            if not match:
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            sgs = _normalize_ghost_subgroups(match.get("sub_groups"))
+            next_sgs = [s for s in sgs if s["id"] != sid]
+            if len(next_sgs) == len(sgs):
+                return JSONResponse({"ok": False, "error": f"Sub-group not found: {sid}"}, status_code=404)
+            match["sub_groups"] = next_sgs
+            if delete_tabs:
+                match["tabs"] = [t for t in (match.get("tabs") or []) if _slug_subgroup_id(t.get("sub_group")) != sid]
+            else:
+                for t in match.get("tabs") or []:
+                    if _slug_subgroup_id(t.get("sub_group")) == sid:
+                        t["sub_group"] = ""
+            match["updated_at"] = now
+            _write_ghost_windows(items)
+            record = dict(match)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to delete sub-group: {exc}"}, status_code=500)
+    return {"ok": True, "deleted": sid, "ghost": record}
+
+
+@app.post("/api/open-tabs/ghosts/{ghost_id}/subgroups/{sub_id}/compact")
+def api_compact_ghost_subgroup(ghost_id: str, sub_id: str):
+    """Close live Chrome tabs belonging to a sub-project tab group while preserving them in ghost_windows.json."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    sid = _slug_subgroup_id(sub_id)
+    now = time.time()
+    try:
+        with _OPEN_TABS_LOCK:
+            live_tabs = list(_OPEN_TABS_STATE.get("tabs") or [])
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            match = next((g for g in items if str(g.get("ghost_id")) == gid), None)
+            if not match:
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            sgs = _normalize_ghost_subgroups(match.get("sub_groups"))
+            sg = next((s for s in sgs if s["id"] == sid), None)
+            if not sg:
+                return JSONResponse({"ok": False, "error": f"Sub-group not found: {sid}"}, status_code=404)
+            sub_tabs = [t for t in (match.get("tabs") or []) if _slug_subgroup_id(t.get("sub_group")) == sid]
+            sub_ids: set[int] = set()
+            sub_keys: set[str] = set()
+            for st in sub_tabs:
+                if isinstance(st.get("tab_id"), int):
+                    sub_ids.add(st["tab_id"])
+                mk = st.get("dup_key") or _ghost_match_key(str(st.get("url") or ""), str(st.get("chat_id") or ""))
+                if mk:
+                    sub_keys.add(mk)
+            live_to_close: list[int] = []
+            seen_live: set[int] = set()
+            bound_wid = match.get("window_id")
+            for lt in live_tabs:
+                ltid = lt.get("tab_id")
+                if not isinstance(ltid, int) or ltid in seen_live:
+                    continue
+                lt_key = _ghost_match_key(str(lt.get("url") or ""), str(lt.get("chat_id") or ""))
+                hit = (ltid in sub_ids) or (bool(lt_key) and lt_key in sub_keys)
+                if not hit and bound_wid is not None and str(lt.get("window_id")) == str(bound_wid):
+                    gt = str(lt.get("group_title") or "").strip().lower()
+                    if gt and gt == sg["title"].strip().lower():
+                        hit = True
+                if hit:
+                    seen_live.add(ltid)
+                    live_to_close.append(ltid)
+            sg["compacted"] = True
+            sg["collapsed"] = True
+            match["sub_groups"] = sgs
+            match["updated_at"] = now
+            _write_ghost_windows(items)
+            record = dict(match)
+            sg_title = sg["title"]
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to compact sub-group: {exc}"}, status_code=500)
+
+    cmd_queued = False
+    if live_to_close:
+        with _OPEN_TABS_LOCK:
+            _OPEN_TABS_CMD_QUEUE.append({
+                "action": "compact_subgroup",
+                "ghost_id": gid,
+                "sub_group_id": sid,
+                "title": sg_title,
+                "tab_ids": live_to_close,
+            })
+            _OPEN_TABS_EVENT.set()
+            cmd_queued = True
+    return {"ok": True, "ghost": record, "closing_count": len(live_to_close), "tab_ids": live_to_close, "queued": cmd_queued}
+
+
+@app.post("/api/open-tabs/ghosts/{ghost_id}/subgroups/{sub_id}/reopen")
+def api_reopen_ghost_subgroup(ghost_id: str, sub_id: str, payload: dict = Body(default={})):
+    """Lazily reopen/move tabs belonging to a sub-project tab group into its dedicated Chrome tab group."""
+    gid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ghost_id or "").strip())[:80]
+    sid = _slug_subgroup_id(sub_id)
+    force_new_window = bool((payload or {}).get("force_new_window", False))
+    now = time.time()
+    try:
+        with _GHOST_WINDOWS_LOCK:
+            items = _load_ghost_windows(strict=True)
+            match = next((g for g in items if str(g.get("ghost_id")) == gid), None)
+            if not match:
+                return JSONResponse({"ok": False, "error": f"Ghost window not found: {gid}"}, status_code=404)
+            sgs = _normalize_ghost_subgroups(match.get("sub_groups"))
+            sg = next((s for s in sgs if s["id"] == sid), None)
+            if not sg:
+                return JSONResponse({"ok": False, "error": f"Sub-group not found: {sid}"}, status_code=404)
+            sub_tabs = [nt for rt in (match.get("tabs") or []) if _slug_subgroup_id(rt.get("sub_group")) == sid and (nt := _normalize_ghost_tab(rt))]
+            if not sub_tabs:
+                return JSONResponse({"ok": False, "error": f"Sub-group '{sg['title']}' has no saved tabs"}, status_code=400)
+            sg["compacted"] = False
+            sg["collapsed"] = False
+            match["sub_groups"] = sgs
+            match["updated_at"] = now
+            match["last_applied_at"] = now
+            target_wid = None if force_new_window else match.get("window_id")
+            ghost_title = str(match.get("title") or gid)[:100]
+            _write_ghost_windows(items)
+            record = dict(match)
+            sg_copy = dict(sg)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"Failed to reopen sub-group: {exc}"}, status_code=500)
+
+    with _OPEN_TABS_LOCK:
+        _OPEN_TABS_CMD_QUEUE.append({
+            "action": "reopen_subgroup",
+            "ghost_id": gid,
+            "sub_group_id": sid,
+            "ghost_title": ghost_title,
+            "sub_title": sg_copy["title"],
+            "color": sg_copy["color"],
+            "target_window_id": target_wid,
+            "force_new_window": force_new_window,
+            "tabs": sub_tabs,
+        })
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "ghost": record, "queued": {"action": "reopen_subgroup", "sub_group_id": sid, "tab_count": len(sub_tabs)}}
+
+
+@app.post("/api/open-tabs/handover")
+def api_handover_open_tab(payload: dict = Body(...)):
+    """Switch to an open AI tab and insert draft handover text (strictly insert-only, submit=False)."""
+    text = str(payload.get("text") or "")
+    if not text:
+        return JSONResponse({"ok": False, "error": "text is required"}, status_code=400)
+    tab_id = payload.get("tab_id")
+    window_id = payload.get("window_id")
+    chat_id = str(payload.get("chat_id") or "").strip()
+    url = str(payload.get("url") or "").strip()
+
+    matched = None
+    with _OPEN_TABS_LOCK:
+        tabs = list(_OPEN_TABS_STATE.get("tabs") or [])
+        if tab_id is not None:
+            matched = next((t for t in tabs if str(t.get("tab_id")) == str(tab_id)), None)
+        elif chat_id:
+            matched = next((t for t in tabs if t.get("chat_id") == chat_id), None)
+        elif url:
+            matched = next((t for t in tabs if t.get("url") == url or url in str(t.get("url") or "")), None)
+
+        if matched:
+            cmd = {
+                "action": "handover",
+                "tab_id": matched.get("tab_id"),
+                "window_id": matched.get("window_id"),
+                "text": text,
+                "submit": False,
+            }
+        elif tab_id is not None:
+            cmd = {
+                "action": "handover",
+                "tab_id": tab_id,
+                "window_id": window_id,
+                "text": text,
+                "submit": False,
+            }
+        else:
+            return JSONResponse({"ok": False, "error": "No matching open tab found"}, status_code=404)
+
+        _OPEN_TABS_CMD_QUEUE.append(cmd)
+        _OPEN_TABS_EVENT.set()
+    return {"ok": True, "queued": cmd, "tab": matched}
+
+
+@app.post("/api/open-tabs/read")
+async def api_read_open_tab(request: Request):
+    """Read visible text, Markdown, compact accessibility extract, or stripped DOM from an open Chrome tab."""
+    from .tab_reader import (
+        MAX_CHARS_DEFAULT,
+        MAX_DEPTH_DEFAULT,
+        VALID_FORMATS,
+        normalize_format,
+        request_tab_read_via_queue,
+    )
+
+    raw_bytes = await request.body()
+    if raw_bytes:
+        try:
+            body = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            raise HTTPException(400, "Invalid JSON payload")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Expected JSON object payload")
+    else:
+        body = {}
+
+    fmt = normalize_format(str(body.get("format") or "markdown"))
+    if fmt not in VALID_FORMATS:
+        return JSONResponse(
+            {"ok": False, "error": f"Unsupported format {fmt!r}. Choose one of: {', '.join(VALID_FORMATS)}"},
+            status_code=400,
+        )
+
+    raw_tab_id = body.get("tab_id")
+    tab_id: int | None = None
+    if raw_tab_id not in (None, ""):
+        try:
+            tab_id = int(raw_tab_id)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Invalid tab_id")
+
+    chat_id = str(body.get("chat_id") or "").strip()
+    url_filter = str(body.get("url") or body.get("url_filter") or "").strip()
+
+    if tab_id is None and chat_id:
+        with _OPEN_TABS_LOCK:
+            tabs = list(_OPEN_TABS_STATE.get("tabs") or [])
+            matched = next((t for t in tabs if t.get("chat_id") == chat_id), None)
+        if matched and matched.get("tab_id") is not None:
+            tab_id = int(matched["tab_id"])
+            if not url_filter:
+                url_filter = str(matched.get("url") or "")
+        else:
+            return JSONResponse({"ok": False, "error": f"No open tab matched chat_id={chat_id!r}"}, status_code=404)
+
+    raw_timeout = body.get("timeout_s")
+    if raw_timeout in (None, ""):
+        timeout_s = 8.0
+    else:
+        try:
+            timeout_s = float(raw_timeout)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Invalid timeout_s")
+        if not math.isfinite(timeout_s):
+            raise HTTPException(400, "Invalid timeout_s")
+
+    def _enqueue(cmd: dict[str, Any]) -> None:
+        with _OPEN_TABS_LOCK:
+            _OPEN_TABS_CMD_QUEUE.append(cmd)
+            _OPEN_TABS_EVENT.set()
+
+    return await asyncio.to_thread(
+        request_tab_read_via_queue,
+        _enqueue,
+        tab_id=tab_id,
+        url_filter=url_filter,
+        fmt=fmt,
+        selector=str(body.get("selector") or ""),
+        query=str(body.get("query") or body.get("search") or ""),
+        max_chars=body.get("max_chars", MAX_CHARS_DEFAULT),
+        max_depth=body.get("max_depth", MAX_DEPTH_DEFAULT),
+        include_links=bool(body.get("include_links", True)),
+        diff=bool(body.get("diff", False)),
+        offset=_parse_int(body.get("offset"), 0, min_val=0, name="offset"),
+        timeout_s=timeout_s,
+    )
+
+
+@app.post("/api/open-tabs/read-result")
+async def api_read_open_tab_result(request: Request):
+    """Receive an extracted lean tab snapshot posted back by the Chrome extension."""
+    from .tab_reader import complete_read_request
+
+    _max_bytes = 2 * 1024 * 1024
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > _max_bytes:
+                raise HTTPException(413, "Tab read payload too large")
+        except ValueError:
+            pass
+    raw_bytes = await request.body()
+    if len(raw_bytes) > _max_bytes:
+        raise HTTPException(413, "Tab read payload too large")
+    try:
+        body = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(400, "Invalid JSON payload")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object payload")
+    req_id = str(body.get("req_id") or "").strip()
+    if not req_id:
+        return JSONResponse({"ok": False, "error": "req_id is required"}, status_code=400)
+    res = complete_read_request(req_id, body)
+    if not res.get("ok"):
+        return JSONResponse(res, status_code=404)
+    return res
+
+
 @app.get("/api/continue")
 def api_continue_chat(
     chat_name: str = "",
@@ -8619,20 +10724,34 @@ def api_continue_chat(
     token_budget: int = 3500,
     workspace: str | None = None,
     engine: str = "paragon",
+    compact: bool = False,
 ):
     from .chat_continuation import ChatContinuationEngine
     related_limit = max(0, min(int(related_limit), 20))
     token_budget = max(256, min(int(token_budget), 32000))
+    eff_related = False if compact else include_related_sessions
+    eff_budget = min(token_budget, 1500) if compact else token_budget
     con = connect()
     try:
-        return ChatContinuationEngine(con).continue_chat(
+        res = ChatContinuationEngine(con).continue_chat(
             chat_name=chat_name,
-            include_related_sessions=include_related_sessions,
-            related_limit=related_limit,
-            token_budget=token_budget,
+            include_related_sessions=eff_related,
+            related_limit=0 if compact else related_limit,
+            token_budget=eff_budget,
             workspace=workspace,
             engine=engine,
         )
+        if compact and isinstance(res, dict) and isinstance(res.get("continuation_brief"), str):
+            brief = re.sub(
+                r"(?ms)^#{2,3}\s+(?:Linked Canvases|Sampled Turns|Related Sessions|Recent Raw Turns|Middle Arc Keyframes)\b.*?(?=^#{2,3}\s+|\Z)",
+                "",
+                res["continuation_brief"],
+            ).strip()
+            if len(brief) > 2200:
+                cid_hint = (res.get("chat") or {}).get("id") or res.get("chat_id") or chat_name
+                brief = brief[:2200].rstrip() + f"\n\n[Use get_chat(chat_id='{cid_hint}') for verbatim turns]"
+            res["continuation_brief"] = brief
+        return res
     finally:
         con.close()
 
@@ -8647,6 +10766,7 @@ def api_continue_chat_post(payload: dict = Body(default={})):
         token_budget=_parse_int(payload.get("token_budget"), 3500, min_val=256, max_val=32000, name="token_budget"),
         workspace=payload.get("workspace"),
         engine=str(payload.get("engine") or "paragon"),
+        compact=bool(payload.get("compact", False)),
     )
 
 
@@ -9183,7 +11303,7 @@ def api_get_chunk(chunk_id: int):
 
 
 @app.post("/api/triage")
-def api_triage_set(payload: dict):
+def api_triage_set(payload: dict = Body(default={})):
     from datetime import datetime, timedelta, timezone
     item_key = str(payload.get("item_key") or "").strip()
     state = str(payload.get("state") or "done").strip().lower()
@@ -9574,7 +11694,7 @@ def api_get_skill(skill_name: str, include_resources: bool = False, include_loca
 
 
 @app.post("/api/skills")
-def api_save_skill(payload: dict):
+def api_save_skill(payload: dict = Body(default={})):
     from . import skills_library
     res = skills_library.save_skill_to_library(
         name=str(payload.get("name") or ""),
@@ -9908,10 +12028,13 @@ if __name__ == "__main__":
         _log_fp = open(_log_path, "a", encoding="utf-8", buffering=1, errors="replace")
 
         class _TeeStream:
-            def __init__(self, orig, fp):
+            def __init__(self, orig, fp, is_err=False):
                 self._orig = orig
                 self._fp = fp
+                self._is_err = bool(is_err)
                 self._lock = threading.Lock()
+                self._dirty = False
+                self._has_nl = False
             def write(self, data):
                 with self._lock:
                     try:
@@ -9924,14 +12047,23 @@ if __name__ == "__main__":
                             _safe_data = re.sub(r"([?&]token=)[^&\s\"']+", r"\1***", data)
                             _safe_data = re.sub(r"\b(Bearer\s+)\S+", r"\1***", _safe_data, flags=re.IGNORECASE)
                             _safe_data = re.sub(r"\b(ctx_ro_|ctx_sess_)[A-Za-z0-9_-]+", r"\1***", _safe_data)
+                            if "\n" in data:
+                                self._has_nl = True
                         else:
                             _safe_data = data
+                            if b"\n" in data:
+                                self._has_nl = True
                         self._fp.write(_safe_data)
+                        self._dirty = True
                     except Exception:
                         pass
                 return len(data)
             def flush(self):
+                if not self._dirty or (not self._is_err and not self._has_nl):
+                    return
                 with self._lock:
+                    if not self._dirty or (not self._is_err and not self._has_nl):
+                        return
                     try:
                         if self._orig:
                             self._orig.flush()
@@ -9941,11 +12073,13 @@ if __name__ == "__main__":
                         self._fp.flush()
                     except Exception:
                         pass
+                    self._dirty = False
+                    self._has_nl = False
             def isatty(self):
                 return False
 
-        _sys.stdout = _TeeStream(_sys.stdout, _log_fp)
-        _sys.stderr = _TeeStream(_sys.stderr, _log_fp)
+        _sys.stdout = _TeeStream(_sys.stdout, _log_fp, is_err=False)
+        _sys.stderr = _TeeStream(_sys.stderr, _log_fp, is_err=True)
     except Exception:
         pass
 

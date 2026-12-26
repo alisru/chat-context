@@ -242,7 +242,8 @@ def queue_unsummarized(
     prev_cap = min(4000, max(200, int(preview_chars or 1200)))
 
     if k in ("canvas", "canvases"):
-        where = ["LOWER(COALESCE(type, '')) != 'gdrive_link'", "(COALESCE(summary, '') = '' OR COALESCE(tags_json, '{}') IN ('', '{}')" + (" OR (COALESCE(summarized_at, '') != '' AND updated > summarized_at))" if include_stale else ")")]
+        from .db import gdrive_stub_sql, resolve_canvas_content
+        where = [gdrive_stub_sql(""), "(COALESCE(summary, '') = '' OR COALESCE(tags_json, '{}') IN ('', '{}')" + (" OR (COALESCE(summarized_at, '') != '' AND updated > summarized_at))" if include_stale else ")")]
         params: list[Any] = []
         if project:
             where.append("LOWER(COALESCE(project_name, '')) = ?")
@@ -250,7 +251,6 @@ def queue_unsummarized(
         if workspace:
             where.append("workspace = ?")
             params.append(workspace.strip())
-        from .db import resolve_canvas_content
         raw_rows = con.execute(
             f"SELECT id, chat_id, title, type, workspace, project_name, updated, first_seen, summarized_at, "
             f"file_path, content "
@@ -413,10 +413,14 @@ def save_annotation(
         vals.append(now)
         vals.append(t_id)
 
-        con.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE id=?", vals)
+        from .db import CHATS_WRITE_LOCK
+        with CHATS_WRITE_LOCK:
+            con.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE id=?", vals)
         updated_items.append({"target_type": table, "target_id": t_id})
 
-    con.commit()
+    from .db import CHATS_WRITE_LOCK
+    with CHATS_WRITE_LOCK:
+        con.commit()
     return {
         "updated": len(updated_items),
         "items": updated_items,
@@ -682,26 +686,28 @@ def upload_zip_artifact(
     if norm_tags:
         _record_custom_subtags(root_dir, norm_tags)
 
-    con.execute(
-        "INSERT OR REPLACE INTO canvases "
-        "(id, chat_id, title, content, type, file_path, workspace, updated, summary, tags_json, project_name, first_seen, summarized_at) "
-        "VALUES (?, ?, ?, ?, 'zip_bundle', ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            canvas_id,
-            chat_id,
-            disp_title,
-            canvas_content,
-            str(zip_dest),
-            workspace,
-            now,
-            (summary or "").strip(),
-            json.dumps(norm_tags, ensure_ascii=False),
-            (project_name or "").strip(),
-            now,
-            now if (summary or norm_tags) else "",
-        ),
-    )
-    con.commit()
+    from .db import CHATS_WRITE_LOCK
+    with CHATS_WRITE_LOCK:
+        con.execute(
+            "INSERT OR REPLACE INTO canvases "
+            "(id, chat_id, title, content, type, file_path, workspace, updated, summary, tags_json, project_name, first_seen, summarized_at) "
+            "VALUES (?, ?, ?, ?, 'zip_bundle', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                canvas_id,
+                chat_id,
+                disp_title,
+                canvas_content,
+                str(zip_dest),
+                workspace,
+                now,
+                (summary or "").strip(),
+                json.dumps(norm_tags, ensure_ascii=False),
+                (project_name or "").strip(),
+                now,
+                now if (summary or norm_tags) else "",
+            ),
+        )
+        con.commit()
 
     return {
         "status": "uploaded",
@@ -950,11 +956,9 @@ def flatten_tags_list(raw_tags: Any) -> list[str]:
 
 def purge_gdrive_link_stubs(con: sqlite3.Connection) -> int:
     """Delete legacy gdrive_link stub canvases (and their orphaned stub files) so they never burn MCP tokens."""
-    rows = con.execute(
-        "SELECT id, file_path FROM canvases "
-        "WHERE LOWER(COALESCE(type, '')) = 'gdrive_link' "
-        "OR (id LIKE 'gdrive-%' AND content LIKE 'Google Workspace Artifact (%' AND LENGTH(content) < 450)"
-    ).fetchall()
+    from .db import gdrive_stub_sql
+    stub_where = gdrive_stub_sql("", exclude=False)
+    rows = con.execute(f"SELECT id, file_path FROM canvases WHERE {stub_where}").fetchall()
     if not rows:
         return 0
     for r in rows:
@@ -966,19 +970,13 @@ def purge_gdrive_link_stubs(con: sqlite3.Connection) -> int:
                     p.unlink(missing_ok=True)
             except Exception:
                 pass
-    con.execute(
-        "DELETE FROM canvases "
-        "WHERE LOWER(COALESCE(type, '')) = 'gdrive_link' "
-        "OR (id LIKE 'gdrive-%' AND content LIKE 'Google Workspace Artifact (%' AND LENGTH(content) < 450)"
-    )
+    con.execute(f"DELETE FROM canvases WHERE {stub_where}")
     con.commit()
     return len(rows)
 
 
-_GDRIVE_STUB_WHERE = (
-    "LOWER(COALESCE(type, '')) = 'gdrive_link' "
-    "OR (id LIKE 'gdrive-%' AND content LIKE 'Google Workspace Artifact (%' AND LENGTH(content) < 450)"
-)
+from .db import gdrive_stub_sql as _gdrive_stub_sql_fn
+_GDRIVE_STUB_WHERE = _gdrive_stub_sql_fn("", exclude=False)
 
 _GDRIVE_LOGIN_MARKERS = (
     "accounts.google.com/v3/signin",
@@ -1384,10 +1382,13 @@ def hydrate_gdrive_stubs(
             except Exception:
                 pass
 
-        con.execute(
-            "UPDATE canvases SET title=?, content=?, type=?, file_path=?, updated=? WHERE id=?",
-            (new_title, body, new_type, str(dest_path), now_iso, cid),
-        )
+        from .db import CHATS_WRITE_LOCK
+        with CHATS_WRITE_LOCK:
+            con.execute(
+                "UPDATE canvases SET title=?, content=?, type=?, file_path=?, updated=? WHERE id=?",
+                (new_title, body, new_type, str(dest_path), now_iso, cid),
+            )
+            con.commit()
         hydrated += 1
         results.append({
             "id": cid,
@@ -1400,8 +1401,7 @@ def hydrate_gdrive_stubs(
             "status": "hydrated",
         })
 
-    if hydrated:
-        con.commit()
+    # committed per item above under CHATS_WRITE_LOCK
 
     hint = ""
     if requires_auth > 0:

@@ -777,6 +777,8 @@ def list_skills(
     include_archive: bool = True,
     skills_dir: Optional[Path] = None,
     db_path: Optional[Path] = None,
+    limit: int = 50,
+    compact: bool = True,
 ) -> Dict[str, Any]:
     """Lists all skills in the central library, local agent folders, and archived canvases/chats."""
     lib_dir, raw_skills = _collect_all_skills(
@@ -793,12 +795,21 @@ def list_skills(
             s for s in skills
             if q in s["name"].lower() or q in s["slug"].lower() or q in s["description"].lower()
         ]
+    total_count = len(skills)
+    lim = min(200, max(1, int(limit or 50)))
+    skills = skills[:lim]
+    if compact:
+        skills = [{k: v for k, v in s.items() if k != "resource_files"} for s in skills]
 
-    return {
+    out: Dict[str, Any] = {
         "skills_dir": str(lib_dir),
-        "count": len(skills),
+        "count": total_count,
+        "returned": len(skills),
         "skills": skills,
     }
+    if total_count > len(skills):
+        out["truncated"] = True
+    return out
 
 
 def get_skill(
@@ -808,6 +819,8 @@ def get_skill(
     include_archive: bool = True,
     skills_dir: Optional[Path] = None,
     db_path: Optional[Path] = None,
+    max_chars: int = 24000,
+    max_resource_chars: int = 32000,
 ) -> Dict[str, Any]:
     """Returns verbatim SKILL.md content (+ optional bundled resources) ready to install."""
     target = (name or "").strip().lower()
@@ -839,6 +852,10 @@ def get_skill(
             "available": [s["name"] for s in all_skills],
         }
 
+    cap = min(48000, max(1000, int(max_chars or 24000)))
+    res_cap = min(64000, max(2000, int(max_resource_chars or 32000)))
+    used_res = 0
+    res_skipped = []
     resources_out: Dict[str, str] = {}
     if match["source"].startswith("archive:"):
         content = str(match.get("_content") or "")
@@ -851,11 +868,24 @@ def get_skill(
                 fp = skill_root / rel
                 if fp.is_file() and fp.suffix.lower() in TEXT_EXTS and fp.stat().st_size <= MAX_RESOURCE_BYTES:
                     try:
-                        resources_out[rel] = fp.read_text(encoding="utf-8", errors="replace")
+                        txt_r = fp.read_text(encoding="utf-8", errors="replace")
+                        rem = res_cap - used_res
+                        if rem <= 0:
+                            res_skipped.append(rel)
+                            continue
+                        if len(txt_r) > rem:
+                            txt_r = txt_r[:rem] + f"\n...[truncated at {res_cap} total resource chars]..."
+                            res_skipped.append(rel)
+                        resources_out[rel] = txt_r
+                        used_res += len(txt_r)
                     except OSError:
                         pass
 
-    return {
+    content_trunc = len(content) > cap
+    if content_trunc:
+        content = content[:cap] + f"\n...[SKILL.md truncated at {cap} chars]..."
+
+    res_out: Dict[str, Any] = {
         "ok": True,
         "name": match["name"],
         "slug": match["slug"],
@@ -863,6 +893,7 @@ def get_skill(
         "source": match["source"],
         "uri": match["uri"],
         "content": content,
+        "truncated": content_trunc,
         "resource_files": match["resource_files"],
         "resources": resources_out if include_resources else {},
         "install_hint": (
@@ -871,6 +902,9 @@ def get_skill(
             "or call harvest_skills to materialize all skills into the central skills/ folder."
         ),
     }
+    if res_skipped:
+        res_out["resources_skipped"] = res_skipped
+    return res_out
 
 
 def save_skill_to_library(

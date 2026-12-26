@@ -309,10 +309,14 @@
     }
 
     _attachListeners() {
+      this._draftTimer = null;
       this._onRecordDraft = (e) => {
         if (e.target && e.target.closest && e.target.closest('#chat-context-drawer')) return;
-        const txt = this._readActiveInputText();
-        if (txt) this.lastDraft = { text: txt, ts: Date.now() };
+        if (this._draftTimer) clearTimeout(this._draftTimer);
+        this._draftTimer = setTimeout(() => {
+          const txt = this._readActiveInputText();
+          if (txt) this.lastDraft = { text: txt, ts: Date.now() };
+        }, 180);
       };
       this._onKeydown = (e) => {
         if (e.target && e.target.closest && e.target.closest('#chat-context-drawer')) return;
@@ -355,6 +359,7 @@
 
     cleanup() {
       if (this.learnTimer) { clearTimeout(this.learnTimer); this.learnTimer = null; }
+      if (this._draftTimer) { clearTimeout(this._draftTimer); this._draftTimer = null; }
       if (this._dirtyFlushTimer) { clearTimeout(this._dirtyFlushTimer); this._dirtyFlushTimer = null; }
       if (this.observer) {
         try { this.observer.disconnect(); } catch (_) {}
@@ -434,6 +439,7 @@
       const age = Date.now() - this.pendingPrompt.ts;
       if (age > 25000) {
         this.pendingPrompt = null;
+        this.assistantStats.clear();
         return;
       }
       if (!this._isEligibleNode(el)) return;
@@ -758,7 +764,7 @@
             title: title || 'Grok Chat',
             url,
             messages: grokMsgs,
-            learned: false
+            _learned: false
           };
         }
       }

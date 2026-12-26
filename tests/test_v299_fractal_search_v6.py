@@ -206,24 +206,24 @@ def test_mcp_context_window_circuit_breakers():
             con.commit()
             con.close()
 
-            # 1. get_canvas must cap at 32k default and paginate cleanly
+            # 1. get_canvas must cap at 16k default and paginate cleanly
             c1 = _call_tool("get_canvas", {"canvas_id": "mega_cv"})
             assert c1["truncated"] is True
             assert c1["total_chars"] == 90000
-            assert c1["next_offset"] == 32000
-            assert len(c1["content"]) < 33000
+            assert c1["next_offset"] == 16000
+            assert len(c1["content"]) < 17000
 
-            c2 = _call_tool("get_canvas", {"canvas_id": "mega_cv", "offset": 64000})
+            c2 = _call_tool("get_canvas", {"canvas_id": "mega_cv", "offset": 80000})
             assert c2["truncated"] is False
             assert c2["next_offset"] is None
-            assert len(c2["content"]) == 26000
+            assert len(c2["content"]) == 10000
 
-            # 2. get_chat must cap total chars (40k default) instead of dumping all 150k chars
+            # 2. get_chat must cap total chars (16k default) instead of dumping all 150k chars
             g1 = _call_tool("get_chat", {"chat_id": "mega_chat"})
             assert g1["truncated"] is True
-            assert g1["returned"] == 2
-            assert g1["next_offset"] == 2
-            assert g1["chars_returned"] <= 40000
+            assert g1["returned"] == 1
+            assert g1["next_offset"] == 1
+            assert g1["chars_returned"] <= 16000
 
             # 3. get_chats_bulk inline must cap total chars (48k default) and return hint
             b1 = _call_tool("get_chats_bulk", {"chat_ids": ["mega_chat"]})

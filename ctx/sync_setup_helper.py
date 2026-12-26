@@ -684,18 +684,19 @@ def hydrate_gdrive_stubs(con: Any = None) -> dict[str, Any]:
     if not CANVASES_DIR.exists():
         return {"ok": True, "hydrated": 0, "skipped": 0, "total": 0}
 
+    from .db import is_gdrive_stub
     jobs: list[tuple[Path, Path, dict[str, Any], str, str]] = []
     for meta_path in CANVASES_DIR.rglob("*.meta.json"):
         try:
             meta = _json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        if (meta.get("type") or "").lower() != "gdrive_link":
-            continue
         md_path = meta_path.with_name(meta_path.name[:-len(".meta.json")] + ".md")
         if not md_path.exists():
             continue
         stub_txt = md_path.read_text(encoding="utf-8", errors="replace")
+        if not is_gdrive_stub(meta.get("type"), stub_txt, meta.get("id")):
+            continue
         m_id = re.search(r"^Drive ID:\s*([A-Za-z0-9_-]+)", stub_txt, re.MULTILINE)
         m_kind = re.search(r"^Google Workspace Artifact \(([^)]+)\)", stub_txt)
         if not m_id:

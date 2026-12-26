@@ -92,7 +92,7 @@ class TestV281FilesAndBackfill(unittest.TestCase):
         config.save_config({"allowed_folders": [str(allowed)]})
 
         listed = mcp_server._call_tool("canvases", {"mode": "list_files"})
-        names = [f["name"] for f in listed["files"]]
+        names = [Path(f["path"]).name for f in listed["files"]]
         self.assertIn("notes.txt", names)
         self.assertIn("bundle.zip", names)
 

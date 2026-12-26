@@ -13,11 +13,27 @@ Unified retrieval spine adapted to Chat Context's SQLite schema (`chats`, `chunk
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import sqlite3
 import threading
 import time
+
+_logger = logging.getLogger(__name__)
+_FTS_LOGGED_KEYS: Set[Tuple[str, str]] = set()
+
+
+def _log_fts_error_once(con: sqlite3.Connection, table: str, exc: Exception) -> None:
+    try:
+        db_row = con.execute("PRAGMA database_list").fetchone()
+        db_name = str(db_row[2] or db_row[1]) if db_row else "unknown"
+    except Exception:
+        db_name = "unknown"
+    key = (table, f"{type(exc).__name__}:{exc}")
+    if key not in _FTS_LOGGED_KEYS:
+        _FTS_LOGGED_KEYS.add(key)
+        _logger.warning("FTS5 MATCH degraded (%s :: %s): %s: %s", db_name, table, type(exc).__name__, exc)
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -148,7 +164,7 @@ WORKFLOW_META_WORDS: Set[str] = {
 
 _VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.I)
 _CODE_CUE_RE = re.compile(
-    r"(?:[A-Za-z0-9_]+/[A-Za-z0-9_./-]+|_[a-z0-9]+_[a-z0-9_]+|\.[a-z]{2,3}\b|::|\(\))"
+    r"(?:[A-Za-z0-9_]+/[A-Za-z0-9_./-]+|_[a-z0-9]+_[a-z0-9_]+|\.[a-z]{2,3}\b|::|\(\)|\b[A-Z]{2,4}\d{2,4}\b)"
 )
 _CODE_IDENT_RE = re.compile(r"[A-Za-z0-9_]+(?:[/.:-][A-Za-z0-9_]+)+")
 _TEMPORAL_CUE_RE = re.compile(
@@ -722,22 +738,36 @@ class ProductionSearchEngine:
         return None
 
     @staticmethod
-    def _db_data_version(con: sqlite3.Connection) -> Tuple[int, int, int]:
+    def _db_data_version(con: sqlite3.Connection) -> Tuple[int, int, int, int, int]:
         try:
             row = con.execute("PRAGMA data_version").fetchone()
             dv = int(row[0]) if row else 0
             mtime_ns = 0
+            wal_mtime_ns = 0
             try:
                 dl = con.execute("PRAGMA database_list").fetchone()
                 db_file = str(dl[2] or "") if dl else ""
                 if db_file:
                     import os as _os
                     mtime_ns = _os.stat(db_file).st_mtime_ns
+                    try:
+                        wal_mtime_ns = _os.stat(db_file + "-wal").st_mtime_ns
+                    except OSError:
+                        wal_mtime_ns = 0
             except OSError:
                 mtime_ns = 0
-            return (dv, int(getattr(con, "total_changes", 0)), mtime_ns)
+            max_rid = 0
+            cnt = 0
+            try:
+                cr = con.execute("SELECT MAX(rowid), COUNT(*) FROM chats").fetchone()
+                if cr:
+                    max_rid = int(cr[0] or 0)
+                    cnt = int(cr[1] or 0)
+            except sqlite3.Error:
+                pass
+            return (dv, wal_mtime_ns, mtime_ns, max_rid, cnt)
         except sqlite3.Error:
-            return (0, 0, 0)
+            return (0, 0, 0, 0, 0)
 
     @staticmethod
     def _build_phonetic_vocab(
@@ -936,8 +966,8 @@ class ProductionSearchEngine:
             try:
                 for (hit_idx,) in con.execute(union_sql, tuple(params)).fetchall():
                     present.add(batch[int(hit_idx)][1])
-            except sqlite3.OperationalError:
-                pass
+            except (sqlite3.OperationalError, sqlite3.DatabaseError) as _fts_exc:
+                _log_fts_error_once(con, "chunks_fts", _fts_exc)
         return present
 
     def _fts_has_token(self, con: sqlite3.Connection, tok: str) -> bool:
@@ -1182,8 +1212,8 @@ class ProductionSearchEngine:
                         if irid not in seen_chunk_ids:
                             seen_chunk_ids.add(irid)
                             cand_chunk_ids.append(irid)
-                except sqlite3.OperationalError:
-                    pass
+                except (sqlite3.OperationalError, sqlite3.DatabaseError) as _fts_exc:
+                    _log_fts_error_once(con, "chunks_fts", _fts_exc)
 
         if fts_terms:
             # Tier 1: AND query for high precision
@@ -1199,8 +1229,8 @@ class ProductionSearchEngine:
                             if rid not in seen_chunk_ids:
                                 seen_chunk_ids.add(rid)
                                 cand_chunk_ids.append(int(rid))
-                    except sqlite3.OperationalError:
-                        pass
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError) as _fts_exc:
+                        _log_fts_error_once(con, "chunks_fts", _fts_exc)
 
             # Tier 2: OR query for recall (skip expensive full-posting OR sort when Tier 0/1 already hit plenty)
             if len(cand_chunk_ids) < 40:
@@ -1214,8 +1244,8 @@ class ProductionSearchEngine:
                         if rid not in seen_chunk_ids:
                             seen_chunk_ids.add(int(rid))
                             cand_chunk_ids.append(int(rid))
-                except sqlite3.OperationalError:
-                    pass
+                except (sqlite3.OperationalError, sqlite3.DatabaseError) as _fts_exc:
+                    _log_fts_error_once(con, "chunks_fts", _fts_exc)
 
         # Also check canvases_fts and chat titles for matches whose chunks might be sparse
         extra_title_cids: Set[str] = set()
@@ -1228,8 +1258,8 @@ class ProductionSearchEngine:
                 ).fetchall():
                     if cv_cid and str(cv_cid) in allowed_cids:
                         extra_title_cids.add(str(cv_cid))
-            except sqlite3.OperationalError:
-                pass
+            except (sqlite3.OperationalError, sqlite3.DatabaseError) as _fts_exc:
+                _log_fts_error_once(con, "canvases_fts", _fts_exc)
 
         sub_raw_set = {c[0] for c in concepts if c[3] >= 0.5} or {c[0] for c in concepts}
         short_title_res = [re.compile(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])") for t in sub_raw_set if len(t) <= 3]
@@ -1663,8 +1693,7 @@ class ProductionSearchEngine:
         def _chunk_matches_role(txt: str) -> bool:
             if not role_filter:
                 return True
-            c_role = _infer_chunk_role(txt)
-            return c_role == role_filter or f"[{role_filter}]" in txt.lower()
+            return _infer_chunk_role(txt) == role_filter
 
         # Helper to build final formatted results with must_contain / min_score / offset / limit
         def _finalize(
@@ -2208,10 +2237,14 @@ class ProductionSearchEngine:
         fused_scores: Dict[str, float] = {}
         for cid in cand_cids:
             ls_norm = lex_scores.get(cid, 0.0) / lex_scale
-            if (not chat_meta[cid]["has_emb"]) or (cid not in dense_by_cid):
-                # Un-embedded passthrough: never penalize emb IS NULL chats by multiplying by alpha_lex
+            if not chat_meta[cid]["has_emb"]:
+                # True un-embedded passthrough (emb IS NULL): do not crush un-embedded chats to 0
                 base_sc = ls_norm if ls_norm > 0.0 else 0.0
-                ds_norm = ls_norm
+                ds_norm = 0.0
+            elif cid not in dense_by_cid:
+                # Embedded chat that missed dense candidates: scale by alpha_lex instead of granting passthrough
+                ds_norm = 0.0
+                base_sc = alpha_lex * ls_norm
             else:
                 ds_norm = max(0.0, (dense_by_cid[cid] - d_med) / d_span)
                 base_sc = alpha_lex * ls_norm + alpha_dense * ds_norm

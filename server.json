@@ -1,17 +1,31 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.alisru/chat-context",
-  "description": "Local-first AI conversation memory, hybrid search, knowledge graph, skills library, and Living Canvases.",
+  "title": "Chat Context",
+  "description": "Local-first AI memory, hybrid search, knowledge graph, skills library, and Living Canvases.",
+  "websiteUrl": "https://github.com/alisru/chat-context",
   "repository": {
     "url": "https://github.com/alisru/chat-context",
     "source": "github"
   },
-  "version": "2.11.7",
+  "version": "2.11.9",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/alisru/chat-context/main/ui/icon.png",
+      "mimeType": "image/png",
+      "sizes": ["128x128"]
+    },
+    {
+      "src": "https://raw.githubusercontent.com/alisru/chat-context/main/ui/icon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "chat-context-mcp",
-      "version": "2.11.7",
+      "version": "2.11.9",
       "transport": {
         "type": "stdio"
       }

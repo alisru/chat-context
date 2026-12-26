@@ -377,7 +377,7 @@ class OpenLoopExtractor(SignalExtractor):
             rows = self.conn.execute(
                 f"SELECT c.id, c.source, c.title, c.updated, c.n_msgs, {ws_col}, {url_col}, {topic_col} "
                 f"FROM chats c WHERE c.updated >= ?{ws_sql} ORDER BY c.updated DESC LIMIT ?",
-                [since_iso, *ws_params, max(limit * 8, 120)],
+                [since_iso, *ws_params, max(limit * 4, 60)],
             ).fetchall()
         except sqlite3.OperationalError:
             return []
@@ -417,18 +417,28 @@ class OpenLoopExtractor(SignalExtractor):
             stripped_title = _clean_open_loop_text(title) if title else ""
             clean_title = sanitize_title(stripped_title) if stripped_title else "(Untitled Chat)"
             room_id = (int(topic_id) % 49) if topic_id is not None else None
-            scored_results.append((
-                prio,
-                {
-                    "chat_id": cid, "title": clean_title, "source": src or "",
-                    "url": row_url or "", "workspace": ws, "updated": upd, "n_msgs": mc,
-                    "room_id": room_id,
-                    "last_role": role, "last_message_ts": ts, "reasons": reasons,
-                    "reason_labels": _humanize_reasons(reasons),
-                    "priority_score": round(prio, 2),
-                    "last_turn_preview": _truncate_preview(clean_text),
-                },
-            ))
+            loop_item: dict[str, Any] = {
+                "chat_id": cid, "title": clean_title,
+                "n_msgs": mc,
+                "last_role": role, "reasons": reasons,
+                "priority_score": round(prio, 2),
+            }
+            if src:
+                loop_item["source"] = src
+            if row_url:
+                loop_item["url"] = row_url
+            if upd:
+                loop_item["updated"] = upd
+            if room_id is not None:
+                loop_item["room_id"] = room_id
+            preview = _truncate_preview(clean_text)
+            if preview:
+                loop_item["last_turn_preview"] = preview
+            if ws and ws != "default":
+                loop_item["workspace"] = ws
+            if ts is not None:
+                loop_item["last_message_ts"] = ts
+            scored_results.append((prio, loop_item))
         scored_results.sort(key=lambda x: (x[0], x[1]["updated"] or ""), reverse=True)
         room_cap = max(1, int(max_per_room))
         room_counts: dict[int, int] = {}
@@ -561,6 +571,16 @@ class TopicBurstExtractor(SignalExtractor):
                     continue
             kept_cids.append(set(cids))
             b.pop("_cids", None)
+            if b.get("topic_id") is None:
+                b.pop("topic_id", None)
+            if not b.get("latest_updated"):
+                b.pop("latest_updated", None)
+            if not b.get("sample_titles"):
+                b.pop("sample_titles", None)
+            if b.get("source_kind") == "topic":
+                b.pop("source_kind", None)
+            if not b.get("user_named"):
+                b.pop("user_named", None)
             deduped.append(b)
             if len(deduped) >= limit:
                 break
@@ -570,16 +590,26 @@ class TopicBurstExtractor(SignalExtractor):
 class OrphanCanvasExtractor(SignalExtractor):
     signal_name = "orphan_canvases"
 
-    def extract(self, since_iso: str, workspace: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
+    def extract(
+        self,
+        since_iso: str,
+        workspace: str | None = None,
+        limit: int = 10,
+        max_gdrive_per_chat: int = 1,
+        include_file_path: bool = False,
+        include_stubs: bool = False,
+    ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
+        from .db import gdrive_stub_sql, is_gdrive_stub
         ws_sql, ws_params = self._ws_clause(workspace, "cv.workspace")
+        stub_sql = "" if include_stubs else f" AND {gdrive_stub_sql('cv', exclude=True)}"
         try:
             rows = self.conn.execute(
                 f"SELECT cv.id, cv.chat_id, cv.title, cv.content, cv.type, cv.file_path, cv.workspace, cv.updated, c.title "
                 f"FROM canvases cv LEFT JOIN chats c ON cv.chat_id = c.id "
-                f"WHERE cv.updated >= ?{ws_sql} ORDER BY cv.updated DESC",
-                [since_iso, *ws_params],
+                f"WHERE cv.updated >= ?{ws_sql}{stub_sql} ORDER BY cv.updated DESC LIMIT ?",
+                [since_iso, *ws_params, max(limit * 6, 80)],
             ).fetchall()
         except sqlite3.OperationalError:
             return []
@@ -598,24 +628,49 @@ class OrphanCanvasExtractor(SignalExtractor):
         corpus = "\n".join(f"{decompress_text(r[0])} {decompress_text(r[1])} {decompress_text(r[2])}" for r in m_rows).lower()
         results: list[dict[str, Any]] = []
         hidden = _get_hidden_triage_keys(self.conn)
+        gdrive_counts: dict[str, int] = {}
+        gdrive_cap = max(1, int(max_gdrive_per_chat))
         for cvid, cid, title, content, ctype, fp, ws, upd, ctitle in rows:
             if f"canvas:{cvid}" in hidden:
+                continue
+            dec_content = decompress_text(content)
+            is_stub = is_gdrive_stub(ctype, dec_content, cvid)
+            if is_stub and not include_stubs:
+                continue
+            if not include_stubs and "Let Gemini use **save skill to library**?" in dec_content[:400]:
                 continue
             reasons: list[str] = []
             if not (fp and str(fp).strip()):
                 reasons.append("missing_file_path")
             cands = [str(s).strip().lower() for s in (cvid, title, fp) if s and len(str(s).strip()) >= 4]
-            if not any(re.search(rf"(?<!\w){re.escape(c)}(?!\w)", corpus) for c in cands):
+            if not any((c in corpus) and (re.search(rf"(?<!\w){re.escape(c)}(?!\w)", corpus) is not None) for c in cands):
                 reasons.append("unreferenced_in_memory")
             if reasons:
-                results.append(
-                    {
-                        "canvas_id": cvid, "chat_id": cid, "chat_title": ctitle or "",
-                        "title": title or "(Untitled Canvas)", "type": ctype or "",
-                        "file_path": fp or "", "workspace": ws, "updated": upd,
-                        "reasons": reasons, "reason_labels": _humanize_reasons(reasons), "preview": _truncate_preview(decompress_text(content), 140),
-                    }
-                )
+                is_gdrive = is_stub or str(cvid or "").startswith("gdrive-")
+                if is_gdrive:
+                    cid_key = str(cid or "")
+                    if gdrive_counts.get(cid_key, 0) >= gdrive_cap:
+                        continue
+                    gdrive_counts[cid_key] = gdrive_counts.get(cid_key, 0) + 1
+                item: dict[str, Any] = {
+                    "canvas_id": cvid, "chat_id": cid,
+                    "title": title or "(Untitled Canvas)",
+                    "reasons": reasons,
+                }
+                if ctitle:
+                    item["chat_title"] = ctitle
+                if ctype:
+                    item["type"] = ctype
+                if upd:
+                    item["updated"] = upd
+                preview = _truncate_preview(dec_content, 140)
+                if preview:
+                    item["preview"] = preview
+                if ws and ws != "default":
+                    item["workspace"] = ws
+                if include_file_path and fp:
+                    item["file_path"] = fp
+                results.append(item)
                 if len(results) >= limit:
                     break
         return results
@@ -633,7 +688,13 @@ class MorningRadarCompiler:
         )
 
     def compile_window(
-        self, hours: int = 72, workspace: str | None = None, limit: int = 10, now: datetime | None = None
+        self,
+        hours: int = 72,
+        workspace: str | None = None,
+        limit: int = 10,
+        now: datetime | None = None,
+        include_file_path: bool = False,
+        include_stubs: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         end_dt = now or _utc_now()
@@ -643,8 +704,21 @@ class MorningRadarCompiler:
         generated_at = _format_iso_utc(end_dt)
 
         safe_limit = max(0, int(limit))
-        probe_limit = max(safe_limit, 50)
-        raw_signals = {ext.signal_name: ext.extract(since_iso=since_iso, workspace=workspace, limit=probe_limit) for ext in self.extractors}
+        probe_limit = min(50, max(safe_limit * 3, 15))
+        raw_signals = {
+            ext.signal_name: (
+                ext.extract(
+                    since_iso=since_iso,
+                    workspace=workspace,
+                    limit=probe_limit,
+                    include_file_path=include_file_path,
+                    include_stubs=include_stubs,
+                )
+                if isinstance(ext, OrphanCanvasExtractor)
+                else ext.extract(since_iso=since_iso, workspace=workspace, limit=probe_limit)
+            )
+            for ext in self.extractors
+        }
         raw_ol = raw_signals.get("open_loops", [])
         raw_tb = raw_signals.get("topic_bursts", [])
         raw_oc = raw_signals.get("orphan_canvases", [])

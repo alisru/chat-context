@@ -92,6 +92,9 @@ def ensure_task_columns(con: sqlite3.Connection) -> None:
         ("priority", "TEXT DEFAULT 'p2'"),
         ("gluon_vertex", "TEXT DEFAULT ''"),
         ("depends_on_json", "TEXT DEFAULT '[]'"),
+        ("sem_id", "TEXT DEFAULT ''"),
+        ("parent_id", "INTEGER DEFAULT 0"),
+        ("author", "TEXT DEFAULT ''"),
     ]
     changed = False
     for col, col_def in additions:
@@ -102,10 +105,321 @@ def ensure_task_columns(con: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_memory_notes_project_task "
         "ON memory_notes(project_name, sub_project, task_status, status)"
     )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_notes_forum "
+        "ON memory_notes(project_name, sub_project, parent_id, status)"
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_notes_sem_id "
+        "ON memory_notes(sem_id)"
+    )
     if changed:
         con.commit()
     if db_path:
         _ENSURED_TASK_DB_PATHS.add(db_path)
+
+
+def slugify_board_segment(name: str, max_len: int = 48) -> str:
+    """Short lowercase semantic slug for project/sub-project board IDs."""
+    s = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+    if len(s) > max_len:
+        cut = s[:max_len].rstrip("-")
+        if "-" in cut and len(cut.rsplit("-", 1)[0]) >= 6:
+            cut = cut.rsplit("-", 1)[0]
+        s = cut
+    return s
+
+
+def format_sem_id(project_name: str, sub_project: str, note_id: int) -> str:
+    """Deterministic compact semantic ID: '<proj_slug>[/<sub_slug>]:<id>'."""
+    p_slug = slugify_board_segment(project_name) or "general"
+    s_slug = slugify_board_segment(sub_project)
+    base = f"{p_slug}/{s_slug}" if s_slug else p_slug
+    return f"{base}:{int(note_id)}"
+
+
+def _short_ts(ts: str) -> str:
+    s = str(ts or "").strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return s[2:10]
+    return s[:10]
+
+
+def resolve_board_name(con: sqlite3.Connection, project_name: str = "", sub_project: str = "") -> tuple[str, str]:
+    """Resolve exact name, 'Parent/Sub', or slug IDs to existing canonical project/sub-project names."""
+    ensure_task_columns(con)
+    p_in, s_in = split_project_path(project_name, sub_project)
+    if not p_in:
+        return "", s_in
+    rows = con.execute(
+        "SELECT DISTINCT project_name, sub_project FROM memory_notes "
+        "WHERE COALESCE(project_name, '') != ''"
+    ).fetchall()
+    p_low = p_in.lower()
+    p_slug_in = slugify_board_segment(p_in)
+    matched_proj = ""
+    subs_for_proj: list[str] = []
+    for r in rows:
+        rp = str(_col(r, "project_name", 0) or "")
+        rs = str(_col(r, "sub_project", 1) or "")
+        if rp.lower() == p_low or (p_slug_in and slugify_board_segment(rp) == p_slug_in):
+            if not matched_proj or rp.lower() == p_low:
+                matched_proj = rp
+            if rs and rs not in subs_for_proj:
+                subs_for_proj.append(rs)
+    final_proj = matched_proj or p_in
+    final_sub = s_in
+    if s_in and subs_for_proj:
+        s_low = s_in.lower()
+        s_slug_in = slugify_board_segment(s_in)
+        for rs in subs_for_proj:
+            if rs.lower() == s_low or (s_slug_in and slugify_board_segment(rs) == s_slug_in):
+                final_sub = rs
+                break
+    return final_proj, final_sub
+
+
+def resolve_note_id(con: sqlite3.Connection, ref: Any) -> int:
+    """Resolve integer ID, '#123', '123', or semantic ID 'proj/sub:123' to row id (or 0 if invalid)."""
+    if ref is None or isinstance(ref, bool):
+        return 0
+    if isinstance(ref, int):
+        return ref if ref > 0 else 0
+    raw = str(ref).strip()
+    if not raw:
+        return 0
+    if raw.startswith("#") and raw[1:].isdigit():
+        return int(raw[1:])
+    if raw.isdigit():
+        return int(raw)
+    if ":" in raw:
+        tail = raw.rsplit(":", 1)[1].strip()
+        if tail.isdigit():
+            return int(tail)
+    ensure_task_columns(con)
+    row = con.execute("SELECT id FROM memory_notes WHERE sem_id = ? LIMIT 1", (raw,)).fetchone()
+    return int(_col(row, "id", 0)) if row else 0
+
+
+def get_forum_view(
+    con: sqlite3.Connection,
+    *,
+    project_name: str = "",
+    sub_project: str = "",
+    note_ref: Any = None,
+    query: str = "",
+    include_done: bool = False,
+    limit: int = 30,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Token-lite project-indexed agent forum returning nested arrays with semantic IDs.
+
+    - No project_name & no note_ref: compact board/sub-board directory.
+    - project_name (or 'Parent/Sub' / slug): compact top-level posts (tasks + plain notes/posts) on that board.
+    - note_ref (id or sem_id): single thread post + chronological reply array.
+    """
+    ensure_task_columns(con)
+    lim = min(100, max(1, int(limit or 30)))
+    off = max(0, int(offset or 0))
+
+    # 1. Single thread + replies
+    if note_ref not in (None, "", 0, "0"):
+        nid = resolve_note_id(con, note_ref)
+        if nid <= 0:
+            return {"error": f"Invalid thread reference: {note_ref}"}
+        head = con.execute(
+            "SELECT id, sem_id, title, content, tags, category, project_name, sub_project, "
+            "task_status, priority, gluon_vertex, depends_on_json, author, parent_id, "
+            "status, superseded_by, updated FROM memory_notes WHERE id = ?",
+            (nid,),
+        ).fetchone()
+        if not head:
+            return {"error": f"Post not found: {note_ref}"}
+        p_name = str(_col(head, "project_name", 6) or "")
+        s_name = str(_col(head, "sub_project", 7) or "")
+        sid = str(_col(head, "sem_id", 1) or "") or format_sem_id(p_name, s_name, int(_col(head, "id", 0)))
+        tags_raw = str(_col(head, "tags", 4) or "")
+        tags_list = [t.strip() for t in tags_raw.split(",") if t.strip()]
+        deps = normalize_depends_on(_col(head, "depends_on_json", 11))
+        rep_rows = con.execute(
+            "SELECT id, author, updated, content FROM memory_notes "
+            "WHERE parent_id = ? AND status = 'active' ORDER BY id ASC LIMIT ? OFFSET ?",
+            (nid, lim + 1, off),
+        ).fetchall()
+        has_more = len(rep_rows) > lim
+        rep_rows = rep_rows[:lim]
+        head_body = decompress_text(_col(head, "content", 3))
+        max_thread_chars = 16000
+        used_chars = len(head_body)
+        if used_chars > max_thread_chars:
+            head_body = head_body[:max_thread_chars] + "...[truncated]"
+            used_chars = len(head_body)
+        replies = []
+        trunc_replies = False
+        for r in rep_rows:
+            r_body = decompress_text(_col(r, "content", 3))
+            if used_chars + len(r_body) > max_thread_chars and replies:
+                trunc_replies = True
+                has_more = True
+                break
+            if len(r_body) > 4000:
+                r_body = r_body[:4000] + "...[truncated]"
+            replies.append([str(_col(r, "id", 0)), str(_col(r, "author", 1) or ""), _short_ts(_col(r, "updated", 2)), r_body])
+            used_chars += len(r_body)
+        out: dict[str, Any] = {
+            "tf": ["sem_id", "title", "st", "pri", "v", "by", "upd", "tags"],
+            "t": [
+                sid,
+                str(_col(head, "title", 2) or ""),
+                str(_col(head, "task_status", 8) or ""),
+                str(_col(head, "priority", 9) or ""),
+                str(_col(head, "gluon_vertex", 10) or ""),
+                str(_col(head, "author", 12) or ""),
+                _short_ts(_col(head, "updated", 16)),
+                tags_list,
+            ],
+            "body": head_body,
+            "f": ["id", "by", "upd", "body"],
+            "r": replies,
+        }
+        if trunc_replies:
+            out["truncated"] = True
+        pid_val = int(_col(head, "parent_id", 13) or 0)
+        if pid_val > 0:
+            out["parent_id"] = pid_val
+        if deps:
+            out["deps"] = deps
+        sup_by = _col(head, "superseded_by", 15)
+        if sup_by is not None:
+            out["sup"] = sup_by
+        if has_more:
+            out["next"] = off + lim
+        return out
+
+    # 2. Board directory (all project/sub-project boards as nested arrays)
+    proj, sub = resolve_board_name(con, project_name, sub_project)
+    if not proj:
+        dir_rows = con.execute(
+            "SELECT COALESCE(NULLIF(project_name, ''), '(Unassigned)') AS proj, "
+            "COALESCE(sub_project, '') AS sub, "
+            "SUM(CASE WHEN COALESCE(parent_id, 0) = 0 THEN 1 ELSE 0 END) AS posts, "
+            "SUM(CASE WHEN COALESCE(parent_id, 0) > 0 THEN 1 ELSE 0 END) AS replies "
+            "FROM memory_notes WHERE status = 'active' "
+            "AND (COALESCE(project_name, '') != '' OR COALESCE(task_status, '') != '' "
+            "OR COALESCE(gluon_vertex, '') != '' OR COALESCE(parent_id, 0) > 0) "
+            "GROUP BY proj, sub ORDER BY proj ASC, sub ASC"
+        ).fetchall()
+        boards_map: dict[str, dict[str, Any]] = {}
+        for dr in dir_rows:
+            pk = str(_col(dr, "proj", 0))
+            sk = str(_col(dr, "sub", 1))
+            pc = int(_col(dr, "posts", 2) or 0)
+            rc = int(_col(dr, "replies", 3) or 0)
+            node = boards_map.setdefault(
+                pk,
+                {"slug": slugify_board_segment(pk) or "unassigned", "name": pk, "posts": 0, "replies": 0, "subs": []},
+            )
+            node["posts"] += pc
+            node["replies"] += rc
+            if sk:
+                node["subs"].append([slugify_board_segment(sk), sk, pc, rc])
+        boards = [
+            [n["slug"], n["name"], n["posts"], n["replies"], n["subs"]]
+            for n in boards_map.values()
+        ]
+        return {
+            "f": ["slug", "name", "posts", "rep", "subs"],
+            "sf": ["slug", "name", "posts", "rep"],
+            "b": boards,
+        }
+
+    # 3. Posts listing for a single project (and optional sub-project)
+    base_where = ["status = 'active'", "COALESCE(parent_id, 0) = 0", "LOWER(COALESCE(project_name, '')) = ?"]
+    base_params: list[Any] = [proj.lower()]
+    if sub:
+        base_where.append("LOWER(COALESCE(sub_project, '')) = ?")
+        base_params.append(sub.lower())
+    q_str = (query or "").strip()
+    if q_str:
+        like = f"%{q_str}%"
+        base_where.append("(title LIKE ? OR content LIKE ? OR tags LIKE ? OR sem_id LIKE ?)")
+        base_params.extend([like, like, like, like])
+
+    where = list(base_where)
+    params = list(base_params)
+    hidden_done = 0
+    if not include_done:
+        where.append("LOWER(COALESCE(task_status, '')) NOT IN ('done', 'cancelled')")
+        hidden_done = int(
+            con.execute(
+                f"SELECT COUNT(*) FROM memory_notes WHERE {' AND '.join(base_where)} "
+                "AND LOWER(COALESCE(task_status, '')) IN ('done', 'cancelled')",
+                base_params,
+            ).fetchone()[0]
+        )
+
+    total_n = int(
+        con.execute(f"SELECT COUNT(*) FROM memory_notes WHERE {' AND '.join(where)}", params).fetchone()[0]
+    )
+    rows = con.execute(
+        f"SELECT id, sem_id, title, sub_project, task_status, priority, gluon_vertex, author, updated "
+        f"FROM memory_notes WHERE {' AND '.join(where)} "
+        f"ORDER BY CASE LOWER(COALESCE(priority, 'p2')) WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2 ELSE 3 END, "
+        f"id DESC LIMIT ? OFFSET ?",
+        (*params, lim, off),
+    ).fetchall()
+
+    post_ids = [int(_col(r, "id", 0)) for r in rows]
+    rep_counts: dict[int, int] = {}
+    if post_ids:
+        ph = ",".join("?" for _ in post_ids)
+        for rc in con.execute(
+            f"SELECT parent_id, COUNT(*) FROM memory_notes "
+            f"WHERE status = 'active' AND parent_id IN ({ph}) GROUP BY parent_id",
+            tuple(post_ids),
+        ).fetchall():
+            rep_counts[int(_col(rc, 0, 0))] = int(_col(rc, 1, 1))
+
+    posts_out = []
+    for r in rows:
+        rid = int(_col(r, "id", 0))
+        r_sub = str(_col(r, "sub_project", 3) or "")
+        tail_id = f"{slugify_board_segment(r_sub)}:{rid}" if (r_sub and not sub) else str(rid)
+        posts_out.append([
+            tail_id,
+            str(_col(r, "title", 2) or ""),
+            str(_col(r, "task_status", 4) or ""),
+            str(_col(r, "priority", 5) or ""),
+            str(_col(r, "gluon_vertex", 6) or ""),
+            str(_col(r, "author", 7) or ""),
+            rep_counts.get(rid, 0),
+            _short_ts(_col(r, "updated", 8)),
+        ])
+
+    p_slug = slugify_board_segment(proj)
+    board_key = f"{p_slug}/{slugify_board_segment(sub)}" if sub else p_slug
+    resp: dict[str, Any] = {
+        "b": board_key,
+        "name": f"{proj}/{sub}" if sub else proj,
+        "n": total_n,
+        "f": ["id", "title", "st", "pri", "v", "by", "rep", "upd"],
+        "p": posts_out,
+    }
+    if not include_done and hidden_done > 0:
+        resp["hidden_done"] = hidden_done
+    if not sub:
+        sub_rows = con.execute(
+            "SELECT sub_project, COUNT(*) FROM memory_notes "
+            "WHERE status = 'active' AND COALESCE(parent_id, 0) = 0 "
+            "AND LOWER(COALESCE(project_name, '')) = ? AND COALESCE(sub_project, '') != '' "
+            "GROUP BY sub_project ORDER BY sub_project ASC",
+            (proj.lower(),),
+        ).fetchall()
+        if sub_rows:
+            resp["s"] = [[slugify_board_segment(_col(sr, 0, 0)), str(_col(sr, 0, 0)), int(_col(sr, 1, 1))] for sr in sub_rows]
+    if (off + lim) < total_n:
+        resp["next"] = off + lim
+    return resp
 
 
 def normalize_depends_on(raw: Any) -> list[int]:
@@ -235,18 +549,22 @@ def get_trello_board(
     ready_only: bool = False,
     include_done: bool = False,
     limit: int = 100,
+    compact: bool = False,
+    full: bool = False,
+    include_markdown: bool = False,
 ) -> dict[str, Any]:
     """Return a Trello-style Kanban board + 8-Vertex Semantic Gluon guardrails + project/sub-project tree."""
     ensure_task_columns(con)
-    proj, sub = split_project_path(project_name, sub_project)
+    proj, sub = resolve_board_name(con, project_name, sub_project)
     proj_low = proj.lower()
     sub_low = sub.lower()
 
-    # Build global project -> sub_project tree counts across active notes with project or task fields
+    # Build global project -> sub_project tree counts across active root notes with project or task fields
     tree_rows = con.execute(
         "SELECT COALESCE(NULLIF(project_name, ''), '(Unassigned)') AS proj, "
         "COALESCE(sub_project, '') AS sub, COUNT(*) AS cnt "
-        "FROM memory_notes WHERE status='active' AND (project_name != '' OR task_status != '' OR gluon_vertex != '') "
+        "FROM memory_notes WHERE status='active' AND COALESCE(parent_id, 0) = 0 "
+        "AND (project_name != '' OR task_status != '' OR gluon_vertex != '') "
         "GROUP BY proj, sub ORDER BY proj ASC, sub ASC"
     ).fetchall()
     project_tree: dict[str, dict[str, Any]] = {}
@@ -258,8 +576,12 @@ def get_trello_board(
         if s_key:
             node["sub_projects"][s_key] = node["sub_projects"].get(s_key, 0) + int(_col(tr, "cnt", 2))
 
-    # Fetch matching active notes
-    where = ["status = 'active'", "(task_status != '' OR gluon_vertex != '' OR LOWER(category) = 'task')"]
+    # Fetch matching active root notes (replies with parent_id > 0 are excluded from cards)
+    where = [
+        "status = 'active'",
+        "COALESCE(parent_id, 0) = 0",
+        "(task_status != '' OR gluon_vertex != '' OR LOWER(category) = 'task')",
+    ]
     params: list[Any] = []
     if proj_low:
         where.append("LOWER(COALESCE(project_name, '')) = ?")
@@ -302,6 +624,7 @@ def get_trello_board(
                 all_status_map[int(_col(r, "id", 0))] = str(_col(r, "task_status", 1) or "").lower()
 
     columns: dict[str, list[dict[str, Any]]] = {
+        "untriaged": [],
         "backlog": [],
         "todo": [],
         "in_progress": [],
@@ -320,10 +643,11 @@ def get_trello_board(
         # Deleted/archived dependencies absent from all_status_map do not permanently lock dependents
         unmet_deps = [d for d in deps if d in all_status_map and all_status_map[d] != "done"]
 
+        raw_content = decompress_text(_col(r, "content", 2))
         item = {
             "id": r_id,
             "title": _col(r, "title", 1),
-            "content": decompress_text(_col(r, "content", 2)),
+            "content": raw_content if full else (raw_content[:200] + "..." if len(raw_content) > 200 else raw_content),
             "project_name": _col(r, "project_name", 6) or "",
             "sub_project": _col(r, "sub_project", 7) or "",
             "task_status": st,
@@ -340,8 +664,14 @@ def get_trello_board(
             guardrails.append(item)
             continue
 
-        col = st if st in columns else ("backlog" if gv == "may_be" else "todo")
-        if col == "done" and not include_done:
+        if st in VALID_TASK_STATUSES:
+            col = st
+        elif gv == "may_be":
+            col = "backlog"
+        else:
+            col = "untriaged"
+            item["effective_column"] = "untriaged"
+        if col in ("done", "cancelled") and not include_done:
             continue
         if unmet_deps and col in ("todo", "in_progress"):
             col = "blocked"
@@ -361,7 +691,7 @@ def get_trello_board(
             sp = f" [{g['sub_project']}]" if g["sub_project"] else " [Project-Wide]"
             md_lines.append(f"- **#{g['id']} [{g['gluon_vertex']}]**{sp} {g['title']}")
         md_lines.append("")
-    for col_name in ("in_progress", "todo", "blocked", "backlog", "done", "cancelled"):
+    for col_name in ("in_progress", "todo", "blocked", "backlog", "untriaged", "done", "cancelled"):
         col_items = columns[col_name]
         if not col_items:
             continue
@@ -373,12 +703,112 @@ def get_trello_board(
             md_lines.append(f"- **#{it['id']}** ({it['priority']}){v_tag}{sub_tag} {it['title']}{dep_tag}")
         md_lines.append("")
 
-    return {
+    if compact:
+        compact_guards = [
+            [str(g["id"]), g["title"], g["gluon_vertex"], slugify_board_segment(g["sub_project"])]
+            if g["sub_project"]
+            else [str(g["id"]), g["title"], g["gluon_vertex"]]
+            for g in guardrails
+        ]
+        # Unscoped compact board: return per-project status summary counts + top actionable P0/P1 IDs
+        if not proj_low and not sub_low:
+            counts_rows = con.execute(
+                "SELECT COALESCE(NULLIF(project_name, ''), '(Unassigned)') AS proj, "
+                "LOWER(COALESCE(task_status, '')) AS st, COUNT(*) AS cnt "
+                "FROM memory_notes WHERE status='active' AND COALESCE(parent_id, 0) = 0 "
+                "AND (task_status != '' OR gluon_vertex != '' OR LOWER(category) = 'task') "
+                "GROUP BY proj, st ORDER BY proj ASC"
+            ).fetchall()
+            board_counts: dict[str, dict[str, int]] = {}
+            for cr in counts_rows:
+                p_slug = slugify_board_segment(str(_col(cr, "proj", 0)))
+                st_key = str(_col(cr, "st", 1) or "")
+                cnt_val = int(_col(cr, "cnt", 2))
+                if st_key in ("todo", "in_progress", "blocked", "done") and cnt_val > 0:
+                    b_entry = board_counts.setdefault(p_slug, {})
+                    b_entry[st_key] = b_entry.get(st_key, 0) + cnt_val
+            top_items: list[list[Any]] = []
+            for col_name in ("in_progress", "todo"):
+                for it in columns[col_name]:
+                    if it["priority"] not in ("p0", "p1"):
+                        continue
+                    sub_s = slugify_board_segment(it["sub_project"])
+                    p_s = slugify_board_segment(it["project_name"])
+                    sid = (
+                        f"{p_s}/{sub_s}:{it['id']}"
+                        if (p_s and sub_s)
+                        else (f"{p_s}:{it['id']}" if p_s else str(it["id"]))
+                    )
+                    row: list[Any] = [sid, it["title"], it["priority"]]
+                    if col_name != "todo":
+                        row.append(col_name)
+                    top_items.append(row)
+                    if len(top_items) >= 12:
+                        break
+                if len(top_items) >= 12:
+                    break
+            total_tasks = sum(
+                len(columns[c])
+                for c in ("in_progress", "todo", "blocked", "backlog", "untriaged", "done", "cancelled")
+            )
+            omitted = max(0, total_tasks - len(top_items))
+            out_u: dict[str, Any] = {
+                "scope": "*",
+                "ready": len(ready_tasks),
+                "total": total_tasks,
+                "boards": board_counts,
+                "top_f": ["id", "title", "pri"],
+                "top": top_items,
+            }
+            if compact_guards:
+                out_u["gf"] = ["id", "title", "v", "sub?"]
+                out_u["g"] = compact_guards
+            if omitted:
+                out_u["omitted"] = omitted
+            out_u["hint"] = "Pass scope=<board> or compact=False for full rows."
+            return out_u
+
+        compact_tasks: list[list[Any]] = []
+        for col_name in ("in_progress", "todo", "blocked", "backlog", "untriaged", "done", "cancelled"):
+            for it in columns[col_name]:
+                sub_s = slugify_board_segment(it["sub_project"])
+                p_s = slugify_board_segment(it["project_name"])
+                sid = f"{p_s}/{sub_s}:{it['id']}" if (not proj and sub_s) else (f"{sub_s}:{it['id']}" if (not sub and sub_s) else str(it["id"]))
+                t_row: list[Any] = [sid, it["title"], col_name, it["priority"]]
+                if it["gluon_vertex"]:
+                    t_row.append(it["gluon_vertex"])
+                if it["unmet_dependencies"]:
+                    if not it["gluon_vertex"]:
+                        t_row.append("")
+                    t_row.append(it["unmet_dependencies"])
+                compact_tasks.append(t_row)
+        out_s: dict[str, Any] = {
+            "scope": f"{proj}/{sub}" if sub else proj,
+            "ready": len(ready_tasks),
+            "tf": ["id", "title", "col", "pri", "v?", "wait?"],
+            "t": compact_tasks,
+        }
+        if compact_guards:
+            out_s["gf"] = ["id", "title", "v", "sub?"]
+            out_s["g"] = compact_guards
+        scoped_pv = project_tree.get(proj)
+        if scoped_pv:
+            subs = {slugify_board_segment(sk): sc for sk, sc in scoped_pv["sub_projects"].items() if sc}
+            p_entry: dict[str, Any] = {"n": scoped_pv["total"]}
+            if subs:
+                p_entry["subs"] = subs
+            out_s["p"] = p_entry
+        return out_s
+
+    board_out: dict[str, Any] = {
         "scope": {"project_name": proj, "sub_project": sub},
         "projects": project_tree,
         "ready_count": len(ready_tasks),
-        "ready_tasks": ready_tasks[:30],
+        "untriaged_count": len(columns["untriaged"]),
+        "ready_tasks": [{"id": t["id"], "title": t["title"], "priority": t["priority"]} for t in ready_tasks[:30]],
         "guardrails": guardrails,
         "columns": columns,
-        "markdown": "\n".join(md_lines).strip(),
     }
+    if include_markdown:
+        board_out["markdown"] = "\n".join(md_lines).strip()
+    return board_out

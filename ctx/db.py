@@ -90,7 +90,6 @@ CREATE TABLE IF NOT EXISTS chunks (
     text TEXT NOT NULL,
     emb BLOB
 );
-CREATE INDEX IF NOT EXISTS chunks_chat ON chunks(chat_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_chat_idx ON chunks(chat_id, idx);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -370,7 +369,14 @@ def _rebuild_chunks_fts(con: sqlite3.Connection) -> None:
             is not None
         )
 
-    if not has_deduped:
+    has_blob_text = (
+        con.execute(
+            "SELECT 1 FROM chunks WHERE typeof(text) = 'blob' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+    if not has_deduped and not has_blob_text:
         con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
         return
 
@@ -392,6 +398,28 @@ def _rebuild_chunks_fts(con: sqlite3.Connection) -> None:
             "INSERT INTO chunks_fts(rowid, text, chat_id) VALUES(?, ?, ?)",
             [(int(r[0]), texts.get(int(r[0]), ""), r[1]) for r in rows],
         )
+
+
+def repair_chunks_fts(con: sqlite3.Connection) -> None:
+    """Drop, recreate, and rebuild chunks_fts cleanly under CHATS_WRITE_LOCK."""
+    with CHATS_WRITE_LOCK:
+        con.execute("DROP TRIGGER IF EXISTS chunks_ai")
+        con.execute("DROP TRIGGER IF EXISTS chunks_ad")
+        con.execute("DROP TRIGGER IF EXISTS chunks_au")
+        con.execute("DROP TABLE IF EXISTS chunks_fts")
+        con.execute(
+            """
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                text,
+                chat_id UNINDEXED,
+                content='chunks',
+                content_rowid='id',
+                tokenize="porter unicode61 remove_diacritics 1"
+            )
+            """
+        )
+        _rebuild_chunks_fts(con)
+        con.commit()
 
 
 def migrate_fts_tokenizers(con: sqlite3.Connection) -> dict[str, bool]:
@@ -731,10 +759,33 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
         ensure_organize_columns(con)
         from .task_board import ensure_task_columns
         ensure_task_columns(con)
+        from .share_comments import ensure_share_comments_schema
+        ensure_share_comments_schema(con)
         con.execute("CREATE INDEX IF NOT EXISTS idx_chats_url ON chats(url)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_chats_topic ON chats(topic_id, updated DESC)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_chats_updated ON chats(updated DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_src_path ON chats(src_path)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chats_source_mtime ON chats(source, src_mtime)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_chunks_chat_idx ON chunks(chat_id, idx)")
+        con.execute("DROP INDEX IF EXISTS chunks_chat")
+        try:
+            _chat_cols_set = {r[1] for r in con.execute("PRAGMA table_info(chats)")}
+            if "sync_status" in _chat_cols_set:
+                con.execute("CREATE INDEX IF NOT EXISTS idx_chats_sync_status ON chats(sync_status) WHERE sync_status IN ('out_of_sync', 'mcp_snapshot')")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            con.execute("CREATE INDEX IF NOT EXISTS idx_canvases_file_path ON canvases(file_path)")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            con.execute("CREATE INDEX IF NOT EXISTS idx_memory_notes_parent_status ON memory_notes(parent_id, status)")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            con.execute("CREATE INDEX IF NOT EXISTS idx_scribe_chat_updated ON scribe_entries(chat_id, updated)")
+        except sqlite3.OperationalError:
+            pass
         # Ensure memory_notes has bi-temporal columns on existing DBs
         note_cols = [r[1] for r in con.execute("PRAGMA table_info(memory_notes)")]
         for col_name, col_def in [
@@ -794,13 +845,20 @@ def init_db(db_path: Path | None = None, workspace: str | None = None):
         con.execute("DROP TRIGGER IF EXISTS chunks_au")
         con.commit()
 
-        # Verify chunks_fts is populated
+        # Verify chunks_fts is populated AND passes a fast bm25 health probe
         try:
             fts_count = _fts_indexed_count(con, "chunks_fts")
             chunks_count = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
-            if fts_count != chunks_count:
-                _rebuild_chunks_fts(con)
-                con.commit()
+            fts_healthy = (fts_count == chunks_count)
+            if fts_healthy and chunks_count > 0:
+                try:
+                    con.execute(
+                        'SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH \'"the" OR "chat"\' ORDER BY bm25(chunks_fts) LIMIT 1'
+                    ).fetchall()
+                except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                    fts_healthy = False
+            if not fts_healthy:
+                repair_chunks_fts(con)
         except Exception as e:
             print(f"[db] FTS5 check notice: {e}")
     finally:
@@ -937,8 +995,8 @@ def is_separate_canvases_db() -> bool:
         cfg = load_config()
         if isinstance(cfg, dict) and "separate_canvases_db" in cfg:
             return bool(cfg["separate_canvases_db"])
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[db] is_separate_canvases_db config read failed: {exc}", flush=True)
     return False
 
 
@@ -1135,6 +1193,8 @@ import time as _time
 # Shared in-process write lock so background threads (ingest_antigravity, watchers,
 # API ingest) queue up cleanly instead of colliding on SQLite's busy_timeout.
 CHATS_WRITE_LOCK = _threading.RLock()
+SCRIBE_WRITE_LOCK = _threading.RLock()
+_SCRIBE_READY_PATHS: set[tuple[str, int]] = set()
 
 
 def run_with_sqlite_retry(fn, *, con=None, lock=None, delays=(0.3, 0.8, 1.5, 3.0)):
@@ -1181,8 +1241,8 @@ def get_write_mode(scope: str = "memory", root_dir: Path | None = None) -> str:
                 raw = str(cfg.get(key) or "").strip().lower()
                 if raw in ("auto", "review"):
                     return raw
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[db] get_write_mode({scope}) config read failed: {exc}", flush=True)
         return "auto"
     cfg_path = Path(root_dir) / "config.json"
     if cfg_path.is_file():
@@ -1192,8 +1252,8 @@ def get_write_mode(scope: str = "memory", root_dir: Path | None = None) -> str:
                 raw = str(cfg.get(key) or "").strip().lower()
                 if raw in ("auto", "review"):
                     return raw
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[db] get_write_mode({scope}) file read failed: {exc}", flush=True)
     return "auto"
 
 
@@ -1294,15 +1354,16 @@ def stage_pending_memory_write(
     payload: dict | None = None,
 ) -> dict:
     from datetime import datetime, timezone
-    ensure_pending_memory_writes_schema(con)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    pj = json.dumps(payload or {"title": title, "content": content, "tags": tags, "category": category, "entity_key": entity_key, "workspace": workspace})
-    cur = con.execute(
-        """INSERT INTO pending_memory_writes(title, content, tags, category, entity_key, workspace, payload_json, status, created)
-           VALUES(?,?,?,?,?,?,?, 'pending', ?)""",
-        (title, content, tags, category, entity_key, workspace, pj, now),
-    )
-    con.commit()
+    with CHATS_WRITE_LOCK:
+        ensure_pending_memory_writes_schema(con)
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pj = json.dumps(payload or {"title": title, "content": content, "tags": tags, "category": category, "entity_key": entity_key, "workspace": workspace})
+        cur = con.execute(
+            """INSERT INTO pending_memory_writes(title, content, tags, category, entity_key, workspace, payload_json, status, created)
+               VALUES(?,?,?,?,?,?,?, 'pending', ?)""",
+            (title, content, tags, category, entity_key, workspace, pj, now),
+        )
+        con.commit()
     return {"id": int(cur.lastrowid), "status": "pending", "created": now}
 
 
@@ -1398,22 +1459,23 @@ def migrate_canvases_db(enable: bool = True, trim_pointers: bool = True) -> dict
         if src is not None:
             src.row_factory = DecompressingRow
             rows = src.execute("SELECT * FROM canvases").fetchall()
-            for row in rows:
-                d = dict(row)
-                dst.execute(
-                    """INSERT OR REPLACE INTO canvases(
-                           id, chat_id, title, content, type, file_path, workspace, updated,
-                           summary, tags_json, project_name, first_seen, summarized_at
-                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        d.get("id"), d.get("chat_id") or "", d.get("title") or "", d.get("content") or "",
-                        d.get("type") or "", d.get("file_path") or "", d.get("workspace") or "default",
-                        d.get("updated") or "", d.get("summary") or "", d.get("tags_json") or "{}",
-                        d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
-                    ),
-                )
-                restored += 1
-            dst.commit()
+            with CHATS_WRITE_LOCK:
+                for row in rows:
+                    d = dict(row)
+                    dst.execute(
+                        """INSERT OR REPLACE INTO canvases(
+                               id, chat_id, title, content, type, file_path, workspace, updated,
+                               summary, tags_json, project_name, first_seen, summarized_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            d.get("id"), d.get("chat_id") or "", d.get("title") or "", d.get("content") or "",
+                            d.get("type") or "", d.get("file_path") or "", d.get("workspace") or "default",
+                            d.get("updated") or "", d.get("summary") or "", d.get("tags_json") or "{}",
+                            d.get("project_name") or "", d.get("first_seen") or "", d.get("summarized_at") or "",
+                        ),
+                    )
+                    restored += 1
+                dst.commit()
     finally:
         if src is not None:
             src.close()
@@ -1449,6 +1511,60 @@ def get_scribe_db_path() -> Path:
 def connect_scribe(init: bool = False):
     """Open a connection to the dedicated Auto-Scribe SQLite database."""
     target_db = get_scribe_db_path()
-    if init or not target_db.exists():
-        init_db(db_path=target_db)
+    try:
+        resolved_str = str(target_db.resolve())
+    except OSError:
+        resolved_str = str(target_db)
+    exists = target_db.exists()
+    key: tuple[str, int] | None = None
+    if exists:
+        try:
+            key = (resolved_str, int(target_db.stat().st_ctime_ns))
+        except OSError:
+            key = None
+    needs_init = (not exists) or (init and (key is None or key not in _SCRIBE_READY_PATHS))
+    if needs_init:
+        with SCRIBE_WRITE_LOCK:
+            exists_now = target_db.exists()
+            key_now: tuple[str, int] | None = None
+            if exists_now:
+                try:
+                    key_now = (resolved_str, int(target_db.stat().st_ctime_ns))
+                except OSError:
+                    key_now = None
+            if (not exists_now) or (init and (key_now is None or key_now not in _SCRIBE_READY_PATHS)):
+                init_db(db_path=target_db)
+                try:
+                    _SCRIBE_READY_PATHS.add((resolved_str, int(target_db.stat().st_ctime_ns)))
+                except OSError:
+                    pass
     return connect(db_path=target_db)
+
+
+def is_gdrive_stub(
+    canvas_type: str | None = "",
+    content: str | None = "",
+    canvas_id: str | None = "",
+) -> bool:
+    """Return True if a canvas record is an unhydrated Google Drive / Workspace link stub."""
+    if str(canvas_type or "").strip().lower() == "gdrive_link":
+        return True
+    body = str(content or "").lstrip()
+    if not body:
+        return False
+    head = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", body[:600])
+    if head.startswith("Google Workspace Artifact (") and (
+        len(body) < 450 or str(canvas_id or "").startswith("gdrive-") or not canvas_id
+    ):
+        return True
+    return False
+
+
+def gdrive_stub_sql(alias: str = "cv", *, exclude: bool = True) -> str:
+    """Return SQL predicate matching (or excluding) unhydrated Google Drive link stubs."""
+    p = f"{alias}." if alias else ""
+    match = (
+        f"(LOWER(COALESCE({p}type, '')) = 'gdrive_link' "
+        f"OR (typeof({p}content) = 'text' AND {p}content LIKE 'Google Workspace Artifact (%' AND LENGTH({p}content) < 450))"
+    )
+    return f"NOT {match}" if exclude else match

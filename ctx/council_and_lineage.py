@@ -571,7 +571,14 @@ class CouncilComparator:
                 batch = chat_ids[off : off + 500]
                 placeholders = ",".join("?" for _ in batch)
                 rows = self.con.execute(
-                    f"SELECT chat_id, role, text FROM messages WHERE chat_id IN ({placeholders}) ORDER BY idx ASC",
+                    f"""SELECT m.chat_id, m.role, m.text
+                        FROM messages m
+                        JOIN (
+                            SELECT chat_id, MIN(idx) AS min_idx
+                            FROM messages
+                            WHERE chat_id IN ({placeholders}) AND LOWER(role) IN ('user', 'human')
+                            GROUP BY chat_id
+                        ) fm ON m.chat_id = fm.chat_id AND m.idx = fm.min_idx""",
                     batch,
                 ).fetchall()
                 for cid, role, text in rows:
@@ -579,7 +586,7 @@ class CouncilComparator:
                     if cid_s in prompts:
                         continue
                     txt = decompress_text(text).strip()
-                    if str(role or "").lower() in _USER_ROLES and txt:
+                    if txt:
                         prompts[cid_s] = txt[:600]
         except sqlite3.OperationalError:
             return prompts
